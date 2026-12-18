@@ -1,5 +1,4 @@
-// Vertex-lit cutout course shader (foliage/fences only). Isolated from `mesh_course.wgsl`
-// so `discard` does not disable hardware Early-Z / HSR for opaque geometry.
+// Fast vertex-lit cutout course shader (32 B vertex, pure implicit-LOD `textureSample`).
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,

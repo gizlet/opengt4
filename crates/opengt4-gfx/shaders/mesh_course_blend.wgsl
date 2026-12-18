@@ -1,5 +1,4 @@
-// Vertex-lit alpha-blended course shader (skidmarks, rubber grooves, painted decals).
-// No `discard`, no DrawUniforms, zero branches.
+// Fast vertex-lit alpha-blended course shader (32 B vertex, pure implicit-LOD `textureSample`).
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,

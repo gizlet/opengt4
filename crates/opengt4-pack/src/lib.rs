@@ -60,7 +60,7 @@ pub struct PackOptions {
     pub max_paints: usize,
     /// Generate QEM-decimated distant-car `lod1` meshes in `og4-v2` (default `true`).
     pub generate_lod: bool,
-    /// QEM triangle retention ratio for opaque course geometry in `og4-v2` (`0.25..=1.0`, default `0.60`).
+    /// QEM triangle retention ratio for course geometry in `og4-v2` (`0.20..=1.0`, default `0.45`).
     pub course_lod_ratio: f32,
 }
 
@@ -80,7 +80,7 @@ impl Default for PackOptions {
             max_texture_dim: 512,
             max_paints: 1,
             generate_lod: true,
-            course_lod_ratio: 0.60,
+            course_lod_ratio: 0.35,
         }
     }
 }

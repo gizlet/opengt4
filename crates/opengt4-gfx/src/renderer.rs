@@ -2,8 +2,6 @@
 //! showroom presentation, multi-car racing, particles, 2D HUD, and PPM capture.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
-use std::io::Write;
 use std::os::raw::c_void;
 use std::path::Path;
 
@@ -171,23 +169,23 @@ impl Renderer {
             (gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 1);
             (gl.PixelStorei)(GL_PACK_ALIGNMENT, 1);
         }
-        let u_view_proj = gl.uniform_loc(mesh_prog, "uViewProj");
-        let u_model = gl.uniform_loc(mesh_prog, "uModel");
-        let u_tex = gl.uniform_loc(mesh_prog, "uTex");
-        let u_use_tex = gl.uniform_loc(mesh_prog, "uUseTex");
-        let u_alpha_mode = gl.uniform_loc(mesh_prog, "uAlphaMode");
-        let u_mode = gl.uniform_loc(mesh_prog, "uMode");
-        let u_is_course = gl.uniform_loc(mesh_prog, "uIsCourse");
-        let u_unlit = gl.uniform_loc(mesh_prog, "uUnlit");
-        let u_eye_pos = gl.uniform_loc(mesh_prog, "uEyePos");
-        let u_sun_dir = gl.uniform_loc(mesh_prog, "uSunDir");
-        let u_diffuse = gl.uniform_loc(mesh_prog, "uDiffuse");
-        let u_specular = gl.uniform_loc(mesh_prog, "uSpecular");
-        let u_emissive = gl.uniform_loc(mesh_prog, "uEmissive");
-        let u_fog_range = gl.uniform_loc(mesh_prog, "uFogRange");
-        let u_sky_top = gl.uniform_loc(sky_prog, "uTop");
-        let u_sky_bottom = gl.uniform_loc(sky_prog, "uBottom");
-        let u_sky_horizon = gl.uniform_loc(sky_prog, "uHorizon");
+        let u_view_proj = gl.uniform_location(mesh_prog, "uViewProj");
+        let u_model = gl.uniform_location(mesh_prog, "uModel");
+        let u_tex = gl.uniform_location(mesh_prog, "uTex");
+        let u_use_tex = gl.uniform_location(mesh_prog, "uUseTex");
+        let u_alpha_mode = gl.uniform_location(mesh_prog, "uAlphaMode");
+        let u_mode = gl.uniform_location(mesh_prog, "uMode");
+        let u_is_course = gl.uniform_location(mesh_prog, "uIsCourse");
+        let u_unlit = gl.uniform_location(mesh_prog, "uUnlit");
+        let u_eye_pos = gl.uniform_location(mesh_prog, "uEyePos");
+        let u_sun_dir = gl.uniform_location(mesh_prog, "uSunDir");
+        let u_diffuse = gl.uniform_location(mesh_prog, "uDiffuse");
+        let u_specular = gl.uniform_location(mesh_prog, "uSpecular");
+        let u_emissive = gl.uniform_location(mesh_prog, "uEmissive");
+        let u_fog_range = gl.uniform_location(mesh_prog, "uFogRange");
+        let u_sky_top = gl.uniform_location(sky_prog, "uTop");
+        let u_sky_bottom = gl.uniform_location(sky_prog, "uBottom");
+        let u_sky_horizon = gl.uniform_location(sky_prog, "uHorizon");
 
         let hud = Hud2D::new(&gl, hud_prog);
         let unit_wheel = build_procedural_wheel(&gl);
@@ -505,10 +503,11 @@ impl Renderer {
     where
         F: FnOnce(&mut Hud2D),
     {
-        let (fbo, color_tex, depth_rb) = self.create_fbo(width, height)?;
+        let target = OffscreenTarget::create(&self.gl, width, height, GL_LINEAR)?;
+        target.bind(&self.gl);
         self.render_race_frame(width, height, view, proj, eye, cars, particles, is_showroom, draw_hud);
-        let res = self.read_fbo_ppm(width, height, out_path);
-        self.destroy_fbo(fbo, color_tex, depth_rb);
+        let res = target.save_ppm(&self.gl, out_path);
+        target.destroy(&self.gl);
         res
     }
 
@@ -521,86 +520,12 @@ impl Renderer {
         eye: Vec3,
         out_path: &Path,
     ) -> Result<(), String> {
-        let (fbo, color_tex, depth_rb) = self.create_fbo(width, height)?;
+        let target = OffscreenTarget::create(&self.gl, width, height, GL_LINEAR)?;
+        target.bind(&self.gl);
         self.render(width, height, view, proj, eye);
-        let res = self.read_fbo_ppm(width, height, out_path);
-        self.destroy_fbo(fbo, color_tex, depth_rb);
+        let res = target.save_ppm(&self.gl, out_path);
+        target.destroy(&self.gl);
         res
-    }
-
-    fn create_fbo(&self, width: i32, height: i32) -> Result<(GLuint, GLuint, GLuint), String> {
-        unsafe {
-            let (mut fbo, mut color_tex, mut depth_rb) = (0, 0, 0);
-            (self.gl.GenFramebuffers)(1, &mut fbo);
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, fbo);
-            (self.gl.GenTextures)(1, &mut color_tex);
-            (self.gl.BindTexture)(GL_TEXTURE_2D, color_tex);
-            (self.gl.TexImage2D)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA8 as GLint,
-                width,
-                height,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                std::ptr::null(),
-            );
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            (self.gl.FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex, 0);
-            (self.gl.GenRenderbuffers)(1, &mut depth_rb);
-            (self.gl.BindRenderbuffer)(GL_RENDERBUFFER, depth_rb);
-            (self.gl.RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
-            (self.gl.FramebufferRenderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth_rb);
-            let status = (self.gl.CheckFramebufferStatus)(GL_FRAMEBUFFER);
-            if status != GL_FRAMEBUFFER_COMPLETE {
-                self.destroy_fbo(fbo, color_tex, depth_rb);
-                return Err(format!("offscreen framebuffer incomplete: {status:#x}"));
-            }
-            Ok((fbo, color_tex, depth_rb))
-        }
-    }
-
-    fn destroy_fbo(&self, fbo: GLuint, color_tex: GLuint, depth_rb: GLuint) {
-        unsafe {
-            (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
-            (self.gl.DeleteRenderbuffers)(1, &depth_rb);
-            (self.gl.DeleteTextures)(1, &color_tex);
-            (self.gl.DeleteFramebuffers)(1, &fbo);
-        }
-    }
-
-    fn read_fbo_ppm(&self, width: i32, height: i32, out_path: &Path) -> Result<(), String> {
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-        unsafe {
-            (self.gl.ReadPixels)(
-                0,
-                0,
-                width,
-                height,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                pixels.as_mut_ptr() as *mut c_void,
-            );
-        }
-        let mut file = File::create(out_path)
-            .map_err(|e| format!("failed to create {}: {e}", out_path.display()))?;
-        write!(file, "P6\n{width} {height}\n255\n")
-            .map_err(|e| format!("failed to write PPM header: {e}"))?;
-        let w = width as usize;
-        let mut rgb_row = vec![0u8; w * 3];
-        for y in (0..height as usize).rev() {
-            let row_start = y * w * 4;
-            for x in 0..w {
-                rgb_row[x * 3] = pixels[row_start + x * 4];
-                rgb_row[x * 3 + 1] = pixels[row_start + x * 4 + 1];
-                rgb_row[x * 3 + 2] = pixels[row_start + x * 4 + 2];
-            }
-            file.write_all(&rgb_row)
-                .map_err(|e| format!("failed to write PPM row: {e}"))?;
-        }
-        Ok(())
     }
 
     fn begin_frame(&self, width: i32, height: i32, is_day_sky: bool, is_showroom: bool) {

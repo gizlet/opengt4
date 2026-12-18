@@ -35,6 +35,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "game-kit-host"
+version = "0.1.0"
+source = "git+https://github.com/gizlet/game-kit?tag=v0.1.0#cc7b6fca5105c6a769903675ec1501bdad551510"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -71,7 +79,7 @@ dependencies = [
 name = "opengt4-gfx"
 version = "0.1.0"
 dependencies = [
- "libc",
+ "game-kit-host",
  "opengt4-formats",
 ]
 

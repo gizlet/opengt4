@@ -30,7 +30,7 @@ impl Hud2D {
             (gl.VertexAttribPointer)(1, 4, GL_FLOAT, GL_FALSE, stride, 8 as *const c_void);
             (gl.BindVertexArray)(0);
         }
-        let u_screen = gl.uniform_loc(prog, "uScreen");
+        let u_screen = gl.uniform_location(prog, "uScreen");
         Self {
             verts: Vec::with_capacity(65_536),
             vao,

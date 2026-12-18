@@ -616,12 +616,13 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
     let mut pause_sel = 0usize;
 
     let hidden = cfg.screenshot.is_some();
-    let mut win = SdlWindow::new("opengt4", cfg.width, cfg.height, hidden)?;
-    let audio_ok = if !cfg.no_audio && !hidden {
-        win.open_audio(SAMPLE_RATE as i32)
+    let mut win = open_window("opengt4", cfg.width, cfg.height, hidden)?;
+    let audio_dev = if !cfg.no_audio && !hidden {
+        win.open_audio_device(SAMPLE_RATE as i32, 2, 1024)
     } else {
-        false
+        None
     };
+    let audio_ok = audio_dev.is_some();
     let mut mixer = AudioMixer::new();
     mixer.muted = cfg.no_audio || !audio_ok;
     mixer.bgm_enabled = !cfg.no_bgm;
@@ -732,12 +733,12 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
     }
 
     let mut keys = [false; 512];
-    let mut last_t = win.now_sec();
+    let mut last_t = win.now_seconds();
     let mut running = true;
     let mut status_msg: Option<String> = None;
 
     while running {
-        let now = win.now_sec();
+        let now = win.now_seconds();
         let dt = (now - last_t).clamp(0.0005, 0.05) as f32;
         last_t = now;
 
@@ -755,29 +756,30 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
         let mut next_bgm = false;
 
         while let Some(ev) = win.poll_event() {
-            match ev.kind() {
-                SDL_QUIT => running = false,
-                SDL_CONTROLLERDEVICEADDED => win.try_open_controller(ev.controller_which()),
-                SDL_CONTROLLERBUTTONDOWN => match ev.controller_button() {
-                    SDL_CONTROLLER_BUTTON_DPAD_UP => nav_up = true,
-                    SDL_CONTROLLER_BUTTON_DPAD_DOWN => nav_down = true,
-                    SDL_CONTROLLER_BUTTON_DPAD_LEFT => nav_left = true,
-                    SDL_CONTROLLER_BUTTON_DPAD_RIGHT => nav_right = true,
-                    SDL_CONTROLLER_BUTTON_A => confirm = true,
-                    SDL_CONTROLLER_BUTTON_B => {
+            match ev {
+                SdlEvent::Quit => running = false,
+                SdlEvent::ControllerAdded { index } => win.open_controller(index),
+                SdlEvent::ControllerRemoved { .. } => win.prune_detached_controllers(),
+                SdlEvent::ControllerButtonDown { button } => match i32::from(button) {
+                    CONTROLLER_BUTTON_DPAD_UP => nav_up = true,
+                    CONTROLLER_BUTTON_DPAD_DOWN => nav_down = true,
+                    CONTROLLER_BUTTON_DPAD_LEFT => nav_left = true,
+                    CONTROLLER_BUTTON_DPAD_RIGHT => nav_right = true,
+                    CONTROLLER_BUTTON_A => confirm = true,
+                    CONTROLLER_BUTTON_B => {
                         if matches!(screen, Screen::Showroom) {
                             back_pause = true;
                         }
                     }
-                    SDL_CONTROLLER_BUTTON_START => back_pause = true,
-                    SDL_CONTROLLER_BUTTON_Y | SDL_CONTROLLER_BUTTON_BACK => cam_cycle = true,
-                    SDL_CONTROLLER_BUTTON_RIGHTSHOULDER => {
+                    CONTROLLER_BUTTON_START => back_pause = true,
+                    CONTROLLER_BUTTON_Y | CONTROLLER_BUTTON_BACK => cam_cycle = true,
+                    CONTROLLER_BUTTON_RIGHTSHOULDER => {
                         shift_up = true;
                         if matches!(screen, Screen::Showroom) {
                             nav_right = true;
                         }
                     }
-                    SDL_CONTROLLER_BUTTON_LEFTSHOULDER => {
+                    CONTROLLER_BUTTON_LEFTSHOULDER => {
                         shift_down = true;
                         if matches!(screen, Screen::Showroom) {
                             nav_left = true;
@@ -785,8 +787,7 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                     }
                     _ => {}
                 },
-                SDL_KEYDOWN => {
-                    let sc = ev.scancode();
+                SdlEvent::KeyDown { scancode: sc, .. } => {
                     if sc < keys.len() {
                         let was = keys[sc];
                         keys[sc] = true;
@@ -815,8 +816,7 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                         }
                     }
                 }
-                SDL_KEYUP => {
-                    let sc = ev.scancode();
+                SdlEvent::KeyUp { scancode: sc } => {
                     if sc < keys.len() {
                         keys[sc] = false;
                     }
@@ -825,7 +825,9 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
             }
         }
 
-        if win.button(SDL_CONTROLLER_BUTTON_BACK) && win.button(SDL_CONTROLLER_BUTTON_START) {
+        if win.controller_button(CONTROLLER_BUTTON_BACK)
+            && win.controller_button(CONTROLLER_BUTTON_START)
+        {
             running = false;
         }
         if toggle_mute {
@@ -956,16 +958,24 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                             let kb_brk: f32 = if keys[SCANCODE_S] || keys[SCANCODE_DOWN] { 1.0 } else { 0.0 };
                             let kb_str = (if keys[SCANCODE_D] || keys[SCANCODE_RIGHT] { 1.0 } else { 0.0 })
                                 - (if keys[SCANCODE_A] || keys[SCANCODE_LEFT] { 1.0 } else { 0.0 });
-                            let gc_thr = win.axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT)
-                                .max(if win.button(SDL_CONTROLLER_BUTTON_A) { 1.0 } else { 0.0 });
-                            let gc_brk = win.axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT)
-                                .max(if win.button(SDL_CONTROLLER_BUTTON_X) { 1.0 } else { 0.0 });
-                            let gc_str = win.axis(SDL_CONTROLLER_AXIS_LEFTX);
+                            let trigger_axis = |axis| {
+                                let v = win.controller_axis_raw(axis);
+                                if v < 0.04 { 0.0 } else { v.clamp(0.0, 1.0) }
+                            };
+                            let stick_axis = |axis| {
+                                let v = win.controller_axis_raw(axis);
+                                if v.abs() < 0.12 { 0.0 } else { v.clamp(-1.0, 1.0) }
+                            };
+                            let gc_thr = trigger_axis(CONTROLLER_AXIS_TRIGGERRIGHT)
+                                .max(if win.controller_button(CONTROLLER_BUTTON_A) { 1.0 } else { 0.0 });
+                            let gc_brk = trigger_axis(CONTROLLER_AXIS_TRIGGERLEFT)
+                                .max(if win.controller_button(CONTROLLER_BUTTON_X) { 1.0 } else { 0.0 });
+                            let gc_str = stick_axis(CONTROLLER_AXIS_LEFTX);
                             let input = DriveInput {
                                 throttle: kb_thr.max(gc_thr),
                                 brake: kb_brk.max(gc_brk),
                                 steer: if kb_str != 0.0 { kb_str } else { gc_str },
-                                handbrake: keys[SCANCODE_SPACE] || win.button(SDL_CONTROLLER_BUTTON_B),
+                                handbrake: keys[SCANCODE_SPACE] || win.controller_button(CONTROLLER_BUTTON_B),
                                 shift_up,
                                 shift_down,
                             };
@@ -1056,13 +1066,13 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
         }
 
         // Pump SDL2 software audio queue (keep ~60 ms buffered).
-        if audio_ok {
-            let target_bytes = (SAMPLE_RATE as u32 * 4) * 60 / 1000;
-            let queued = win.queued_audio_bytes();
+        if let Some(dev) = audio_dev {
+            let target_bytes = (SAMPLE_RATE * 4) * 60 / 1000;
+            let queued = win.queued_audio_bytes(dev);
             if queued < target_bytes {
                 let need_frames = ((target_bytes - queued) / 4) as usize;
                 let samples = mixer.render_frames(need_frames.max(256), eng_audio);
-                win.queue_audio_i16(samples);
+                win.queue_audio(dev, samples);
             }
         }
 
@@ -1118,7 +1128,17 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
         win.delay_ms(1);
     }
 
+    if let Some(dev) = audio_dev {
+        win.close_audio_device(dev);
+    }
     Ok(())
+}
+
+fn open_window(title: &str, width: i32, height: i32, hidden: bool) -> Result<SdlWindow, String> {
+    let mut win_cfg = WindowConfig::new(title, width, height);
+    win_cfg.hidden = hidden;
+    win_cfg.high_dpi = false;
+    SdlWindow::create_with_config(&win_cfg)
 }
 
 fn showroom_frame_params(
@@ -1198,7 +1218,7 @@ fn run_test_drive(
     let h = cfg.height;
     let aspect = w as f32 / h as f32;
 
-    let win = SdlWindow::new("opengt4-e2e", w, h, true)?;
+    let win = open_window("opengt4-e2e", w, h, true)?;
     let gl = Gl::load(&win)?;
     let mut renderer = Renderer::new(gl, win.is_gles)?;
 
@@ -1535,7 +1555,7 @@ fn run_viewer(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Resu
     }
 
     let hidden = cfg.screenshot.is_some();
-    let mut win = SdlWindow::new(&format!("opengt4 — {}", scene.name), cfg.width, cfg.height, hidden)?;
+    let mut win = open_window(&format!("opengt4 — {}", scene.name), cfg.width, cfg.height, hidden)?;
     let gl = Gl::load(&win)?;
     let mut renderer = Renderer::new(gl, win.is_gles)?;
     if let Some(m) = cfg.shading {
@@ -1570,22 +1590,21 @@ fn run_viewer(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Resu
 
     let mut keys = [false; 512];
     let mut dragging = false;
-    let mut last_t = win.now_sec();
+    let mut last_t = win.now_seconds();
     let mut running = true;
     let mut cur_name = scene.name.clone();
     let mut cur_bounds = scene.bounds;
 
     while running {
-        let now = win.now_sec();
+        let now = win.now_seconds();
         let dt = (now - last_t).clamp(0.0005, 0.1) as f32;
         last_t = now;
         let mut step_delta = 0i32;
 
         while let Some(ev) = win.poll_event() {
-            match ev.kind() {
-                SDL_QUIT => running = false,
-                SDL_KEYDOWN => {
-                    let sc = ev.scancode();
+            match ev {
+                SdlEvent::Quit => running = false,
+                SdlEvent::KeyDown { scancode: sc, .. } => {
                     if sc < keys.len() {
                         let was = keys[sc];
                         keys[sc] = true;
@@ -1605,24 +1624,23 @@ fn run_viewer(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Resu
                         }
                     }
                 }
-                SDL_KEYUP => {
-                    let sc = ev.scancode();
+                SdlEvent::KeyUp { scancode: sc } => {
                     if sc < keys.len() {
                         keys[sc] = false;
                     }
                 }
-                SDL_MOUSEBUTTONDOWN => dragging = ev.mouse_button() == 1 || dragging,
-                SDL_MOUSEBUTTONUP => if ev.mouse_button() == 1 { dragging = false; },
-                SDL_MOUSEMOTION => {
-                    if dragging || (ev.mouse_state() & 1) != 0 {
-                        let (dx, dy) = ev.mouse_rel();
+                SdlEvent::MouseButtonDown { button, .. } => dragging = button == 1 || dragging,
+                SdlEvent::MouseButtonUp { button, .. } => if button == 1 { dragging = false; },
+                SdlEvent::MouseMotion { xrel: dx, yrel: dy, state, .. } => {
+                    if dragging || (state & 1) != 0 {
                         camera.orbit(-dx as f32 * 0.007, dy as f32 * 0.007);
                     }
                 }
-                SDL_MOUSEWHEEL => {
-                    if ev.wheel_y() > 0 { camera.zoom(0.86); } else if ev.wheel_y() < 0 { camera.zoom(1.16); }
+                SdlEvent::MouseWheel { y, .. } => {
+                    if y > 0 { camera.zoom(0.86); } else if y < 0 { camera.zoom(1.16); }
                 }
-                SDL_CONTROLLERDEVICEADDED => win.try_open_controller(ev.controller_which()),
+                SdlEvent::ControllerAdded { index } => win.open_controller(index),
+                SdlEvent::ControllerRemoved { .. } => win.prune_detached_controllers(),
                 _ => {}
             }
         }

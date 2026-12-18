@@ -1161,7 +1161,7 @@ fn scan_model_draws(code: &[u8], shape_count: usize, texset_count: usize) -> Vec
             0x02 | 0x06 | 0x1C | 0x1D | 0x20 => {
                 i += 2;
             }
-            0x08 | 0x09 | 0x58 | 0x59 => {
+            0x08 | 0x09 | 0x2F | 0x58 | 0x59 => {
                 i += 1;
             }
             0x21 | 0x24 => {
@@ -1169,6 +1169,9 @@ fn scan_model_draws(code: &[u8], shape_count: usize, texset_count: usize) -> Vec
             }
             0x11 => {
                 i += 12;
+            }
+            0x10 => {
+                i += 64;
             }
             _ => break,
         }

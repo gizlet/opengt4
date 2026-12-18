@@ -16,7 +16,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     let y = select(-1.0, 3.0, vid == 2u);
     var out: VsOut;
     out.uv = vec2<f32>(x, y) * 0.5 + vec2<f32>(0.5);
-    out.clip_pos = vec4<f32>(x, y, 0.9999, 1.0);
+    out.clip_pos = vec4<f32>(x, y, 1.0, 1.0);
     return out;
 }
 
@@ -24,5 +24,5 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let span = max(1.0 - sky.bottom_horizon.w, 0.01);
     let t = clamp((in.uv.y - sky.bottom_horizon.w) / span, 0.0, 1.0);
-    return vec4<f32>(mix(sky.bottom_horizon.rgb, sky.top.rgb, pow(t, 0.62)), 1.0);
+    return vec4<f32>(mix(sky.bottom_horizon.rgb, sky.top.rgb, sqrt(t)), 1.0);
 }

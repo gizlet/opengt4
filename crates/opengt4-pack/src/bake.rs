@@ -200,8 +200,9 @@ struct TexMapping {
 struct BatchKey {
     alpha_mode: u8,
     unlit: bool,
-    tex_idx: u32,
     spec_bucket: u8,
+    untextured: bool,
+    tex_idx: u32,
     chunk_x: i16,
     chunk_z: i16,
 }
@@ -631,8 +632,9 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
                 let key = BatchKey {
                     alpha_mode,
                     unlit: opts.unlit_all,
-                    tex_idx,
                     spec_bucket,
+                    untextured: tex_idx == u32::MAX,
+                    tex_idx,
                     chunk_x,
                     chunk_z,
                 };
@@ -1005,6 +1007,94 @@ pub fn decimate_car_lod(src: &BakedMesh, target_ratio: f32) -> Option<BakedMesh>
         indices,
         draws,
     })
+}
+
+/// UV- and seam-preserving QEM decimation for opaque (`alpha_mode == 0`) course draw calls.
+/// Keeps cutout foliage, blended decals, and small draws untouched so tracks stay crisp while
+/// trimming vertex/tiler pressure on handheld GPUs.
+pub fn decimate_course_mesh(src: BakedMesh, target_ratio: f32) -> BakedMesh {
+    let ratio = target_ratio.clamp(0.25, 1.0);
+    if ratio >= 0.98 || src.draws.is_empty() {
+        return src;
+    }
+    let weld_cfg = WeldConfig {
+        pos_scale: 80.0,
+        normal_scale: 12.0,
+        uv_scale: 512.0,
+    };
+    let mut vertices = Vec::with_capacity(src.vertices.len());
+    let mut indices = Vec::with_capacity(src.indices.len());
+    let mut draws = Vec::with_capacity(src.draws.len());
+
+    for d in src.draws {
+        let start = d.index_offset as usize;
+        let end = start + d.index_count as usize;
+        if end > src.indices.len() || d.index_count < 3 {
+            continue;
+        }
+        let mut local_map: HashMap<u32, u32> = HashMap::new();
+        let mut lverts: Vec<MeshVertex> = Vec::new();
+        let mut lidx: Vec<u32> = Vec::with_capacity(d.index_count as usize);
+        for &gi in &src.indices[start..end] {
+            let li = *local_map.entry(gi).or_insert_with(|| {
+                let v = src.vertices[gi as usize];
+                let id = lverts.len() as u32;
+                lverts.push(MeshVertex {
+                    pos: v.pos,
+                    normal: v.normal,
+                    uv: v.uv,
+                    color: v.color,
+                });
+                id
+            });
+            lidx.push(li);
+        }
+
+        if d.alpha_mode == 0 && (d.index_count / 3) >= 48 {
+            let _ = weld_vertices(&mut lverts, &mut lidx, weld_cfg);
+            let qem_cfg = QemConfig {
+                target_ratio: ratio,
+                max_err_dist: 0.28,
+                origin: d.bounds.center(),
+                max_edge_len: 18.0,
+                pos_quant_scale: 80.0,
+                edge_len_penalty: 0.0008,
+                min_normal_dot: 0.42,
+                min_tri_area2: 1e-5,
+                boundary_weight_mul: 18.0,
+                min_tris: 24,
+            };
+            let _ = decimate_qem(&mut lverts, &mut lidx, qem_cfg);
+        }
+
+        if lidx.is_empty() {
+            continue;
+        }
+        let base_v = vertices.len() as u32;
+        for mv in lverts {
+            vertices.push(BakedVertex {
+                pos: mv.pos,
+                normal: mv.normal,
+                uv: mv.uv,
+                color: mv.color,
+            });
+        }
+        let ioff = indices.len() as u32;
+        for i in lidx {
+            indices.push(base_v + i);
+        }
+        draws.push(BakedDraw {
+            index_offset: ioff,
+            index_count: indices.len() as u32 - ioff,
+            ..d
+        });
+    }
+
+    BakedMesh {
+        vertices,
+        indices,
+        draws,
+    }
 }
 
 /// Repeatedly halve `rgba` with a 2×2 box filter until `w <= max_dim && h <= max_dim`.

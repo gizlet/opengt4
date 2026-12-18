@@ -223,7 +223,11 @@ impl RaceCamera {
     }
 
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
-        Mat4::perspective(self.fov_deg.to_radians(), aspect, 0.12, 16_000.0)
+        self.proj_matrix_with_far(aspect, 950.0)
+    }
+
+    pub fn proj_matrix_with_far(&self, aspect: f32, far: f32) -> Mat4 {
+        Mat4::perspective(self.fov_deg.to_radians(), aspect, 0.2, far.max(150.0))
     }
 }
 

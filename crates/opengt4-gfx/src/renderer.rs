@@ -6,10 +6,10 @@ use std::path::Path;
 
 use game_kit_gfx::{
     slice_as_bytes, BackendKind, Bindings, BlendState, BufferDesc, BufferId, BufferKind,
-    BufferUsage, CullMode, DepthState, FillMode, Filter, GfxDevice, IndexType, Pass, PassAction,
-    PipelineDesc, PipelineId, RenderTargetDesc, RenderTargetId, SamplerDesc, TextureDesc,
-    TextureFormat, TextureId, TextureMip, VertexAttr, VertexBufferLayout, VertexFormat, VertexStep,
-    Wrap,
+    BufferUsage, CullMode, DepthState, FillMode, Filter, FrontFace, GfxDevice, IndexType, Pass,
+    PassAction, PipelineDesc, PipelineId, RenderTargetDesc, RenderTargetId, SamplerDesc,
+    TextureDesc, TextureFormat, TextureId, TextureMip, VertexAttr, VertexBufferLayout,
+    VertexFormat, VertexStep, Wrap,
 };
 use game_kit_host::font::FontConfig;
 use opengt4_formats::math::{normalize, Aabb, Frustum, Mat4, Vec3, Vec4};
@@ -21,7 +21,27 @@ use opengt4_pack::etc2::{decode_etc2_rgba, EncodedEtc2Texture, Etc2Format};
 use opengt4_pack::v2::{BakedCarAsset, BakedCourseAsset, PackV2Reader, TexKeyRef};
 
 use crate::hud2d::Hud2D;
-use crate::shader::{BlitUniforms, DrawUniforms, FrameUniforms, SkyUniforms, BLIT, MESH, SKY};
+use crate::shader::{
+    BlitUniforms, DrawUniforms, FrameUniforms, SkyUniforms, BLIT, MESH, MESH_COURSE,
+    MESH_COURSE_BLEND, MESH_CUTOUT, SKY,
+};
+
+/// Compact 32-byte GPU vertex (down from 48 B) cutting VBO memory & vertex-fetch bandwidth by 33%.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct GpuVertex {
+    pos: [f32; 3],
+    normal: [i16; 4], // Short4Norm
+    uv: [f32; 2],
+    color: [u8; 4], // UByte4Norm (RGB encoded on PS2 u8/128.0 scale, unpacked in VS)
+}
+
+game_kit_gfx::impl_gfx_pod!(GpuVertex);
+
+#[inline]
+fn pack_snorm16(v: f32) -> i16 {
+    (v.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameStats {
@@ -29,6 +49,7 @@ pub struct FrameStats {
     pub triangles: u32,
     pub culled_draws: u32,
     pub culled_triangles: u32,
+    pub ubo_uploads: u32,
     pub vram_bytes: usize,
     pub render_w: u32,
     pub render_h: u32,
@@ -102,6 +123,8 @@ struct GpuDraw {
     emissive: Vec3,
     unlit: bool,
     bounds: Aabb,
+    bounds_center: Vec3,
+    bounds_radius: f32,
     vls_mask: Vec<u64>,
 }
 
@@ -175,7 +198,11 @@ struct CourseGpu {
 struct Pipelines {
     sky: PipelineId,
     blit: PipelineId,
+    course_opaque: PipelineId,
+    course_cutout: PipelineId,
+    course_blend: PipelineId,
     mesh_opaque: PipelineId,
+    mesh_opaque_2s: PipelineId,
     mesh_blend: PipelineId,
     mesh_additive: PipelineId,
     mesh_wire: PipelineId,
@@ -257,6 +284,8 @@ pub struct Renderer {
     pub render_scale: f32,
     /// Optional runtime texture dimension cap (`0` = unlimited).
     pub max_tex_dim: u32,
+    /// Far draw distance (meters) used to align fog fade with the race camera far plane.
+    pub draw_dist: f32,
     pub env: EnvironmentStyle,
 }
 
@@ -267,23 +296,27 @@ impl Renderer {
 
     pub fn new_with_font(mut gpu: GfxDevice, font_cfg: &FontConfig) -> Result<Self, String> {
         let mesh_shader = gpu.create_shader(&MESH)?;
+        let course_shader = gpu.create_shader(&MESH_COURSE)?;
+        let cutout_shader = gpu.create_shader(&MESH_CUTOUT)?;
+        let course_blend_shader = gpu.create_shader(&MESH_COURSE_BLEND)?;
         let sky_shader = gpu.create_shader(&SKY)?;
         let blit_shader = gpu.create_shader(&BLIT)?;
         let mesh_layout = [VertexBufferLayout {
-            stride: (12 * std::mem::size_of::<f32>()) as u32,
+            stride: std::mem::size_of::<GpuVertex>() as u32,
             step: VertexStep::PerVertex,
             attrs: &[
                 VertexAttr { location: 0, offset: 0, format: VertexFormat::Float3 },
-                VertexAttr { location: 1, offset: 12, format: VertexFormat::Float3 },
-                VertexAttr { location: 2, offset: 24, format: VertexFormat::Float2 },
-                VertexAttr { location: 3, offset: 32, format: VertexFormat::Float4 },
+                VertexAttr { location: 1, offset: 12, format: VertexFormat::Short4Norm },
+                VertexAttr { location: 2, offset: 20, format: VertexFormat::Float2 },
+                VertexAttr { location: 3, offset: 28, format: VertexFormat::UByte4Norm },
             ],
         }];
         let sky = gpu.create_pipeline(&PipelineDesc {
             shader: sky_shader,
             vertex_buffers: &[],
             cull: CullMode::None,
-            depth: DepthState::DISABLED,
+            // Drawn after opaque geometry at z = 1.0 so Early-Z skips covered sky pixels.
+            depth: DepthState::LEQUAL_READ,
             has_depth_attachment: true,
             label: "sky",
             ..Default::default()
@@ -300,28 +333,56 @@ impl Renderer {
         let base_mesh = PipelineDesc {
             shader: mesh_shader,
             vertex_buffers: &mesh_layout,
-            cull: CullMode::None,
+            cull: CullMode::Back,
+            front_face: FrontFace::Ccw,
             depth: DepthState::LEQUAL_WRITE,
             has_depth_attachment: true,
             ..Default::default()
         };
+        let course_opaque = gpu.create_pipeline(&PipelineDesc {
+            shader: course_shader,
+            label: "course_opaque",
+            ..base_mesh
+        })?;
+        let course_cutout = gpu.create_pipeline(&PipelineDesc {
+            shader: cutout_shader,
+            cull: CullMode::None,
+            label: "course_cutout",
+            ..base_mesh
+        })?;
+        let course_blend = gpu.create_pipeline(&PipelineDesc {
+            shader: course_blend_shader,
+            cull: CullMode::None,
+            depth: DepthState::LEQUAL_READ,
+            blend: Some(BlendState::ALPHA),
+            label: "course_blend",
+            ..base_mesh
+        })?;
         let mesh_opaque = gpu.create_pipeline(&PipelineDesc {
             label: "mesh_opaque",
             ..base_mesh
         })?;
+        let mesh_opaque_2s = gpu.create_pipeline(&PipelineDesc {
+            cull: CullMode::None,
+            label: "mesh_opaque_2s",
+            ..base_mesh
+        })?;
         let mesh_blend = gpu.create_pipeline(&PipelineDesc {
+            cull: CullMode::None,
             depth: DepthState::LEQUAL_READ,
             blend: Some(BlendState::ALPHA),
             label: "mesh_blend",
             ..base_mesh
         })?;
         let mesh_additive = gpu.create_pipeline(&PipelineDesc {
+            cull: CullMode::None,
             depth: DepthState::LEQUAL_READ,
             blend: Some(BlendState::ADDITIVE),
             label: "mesh_additive",
             ..base_mesh
         })?;
         let mesh_wire = gpu.create_pipeline(&PipelineDesc {
+            cull: CullMode::None,
             fill: FillMode::Line,
             label: "mesh_wire",
             ..base_mesh
@@ -342,13 +403,18 @@ impl Renderer {
         let unit_shadow = build_procedural_shadow(&mut gpu);
         let unit_quad = build_unit_quad(&mut gpu);
         let turntable = build_turntable(&mut gpu);
+        let default_draw_dist = if gpu.caps().is_gles { 650.0 } else { 950.0 };
 
         Ok(Self {
             gpu,
             pipes: Pipelines {
                 sky,
                 blit,
+                course_opaque,
+                course_cutout,
+                course_blend,
                 mesh_opaque,
+                mesh_opaque_2s,
                 mesh_blend,
                 mesh_additive,
                 mesh_wire,
@@ -367,6 +433,7 @@ impl Renderer {
             shading: ShadingMode::Textured,
             render_scale: 1.0,
             max_tex_dim: 0,
+            draw_dist: default_draw_dist,
             env: EnvironmentStyle::default(),
         })
     }
@@ -615,22 +682,19 @@ impl Renderer {
         let mut pass = self
             .gpu
             .begin_pass(target, PassAction::clear([0.06, 0.08, 0.12, 1.0]));
-        draw_sky(&mut pass, pipes, is_course, false, env);
         if let Some((mesh, is_c, rad)) = viewer_scene {
             let vp = proj.mul(view);
             let frustum = if *is_c { Some(Frustum::from_view_proj(vp)) } else { None };
             let frame = make_frame_uniforms(vp, eye, *is_c, (*rad * 1.1, *rad * 4.5), shading, env);
             pass.set_uniform(0, &frame);
-            draw_gpu_mesh(
-                &mut pass,
-                pipes,
-                mesh,
-                Mat4::IDENTITY,
-                shading,
-                frustum.as_ref(),
-                None,
-                &mut stats,
-            );
+            stats.ubo_uploads += 1;
+            draw_gpu_mesh(&mut pass, pipes, mesh, Mat4::IDENTITY, shading, frustum.as_ref(), None, 1, !*is_c, &mut stats);
+            draw_sky(&mut pass, pipes, is_course, false, env, &mut stats);
+            pass.set_uniform(0, &frame);
+            stats.ubo_uploads += 1;
+            draw_gpu_mesh(&mut pass, pipes, mesh, Mat4::IDENTITY, shading, frustum.as_ref(), None, 2, true, &mut stats);
+        } else {
+            draw_sky(&mut pass, pipes, is_course, false, env, &mut stats);
         }
     }
 
@@ -747,6 +811,7 @@ impl Renderer {
 
         let shading = self.shading;
         let env = self.env;
+        let draw_dist = self.draw_dist.max(150.0);
         let pipes = &self.pipes;
         let turntable = &self.turntable;
         let unit_shadow = &self.unit_shadow;
@@ -760,43 +825,31 @@ impl Renderer {
             let mut pass = self
                 .gpu
                 .begin_pass(scene_target, PassAction::clear([0.06, 0.08, 0.12, 1.0]));
-            draw_sky(&mut pass, pipes, !is_showroom, is_showroom, env);
-            stats.draw_calls += 1;
-            stats.triangles += 1;
             let vp = proj.mul(view);
             let frustum = Frustum::from_view_proj(vp);
 
-            if is_showroom {
-                let frame = make_frame_uniforms(vp, eye, false, (20.0 * 1.1, 20.0 * 4.5), shading, env);
-                pass.set_uniform(0, &frame);
-                draw_gpu_mesh(&mut pass, pipes, turntable, Mat4::IDENTITY, shading, None, None, &mut stats);
-            } else {
-                let rad = course_opt.as_ref().map_or(800.0, |c| c.radius);
-                if let Some(course) = course_opt {
-                    if let Some(sky) = &course.sky {
-                        let sky_frame = make_frame_uniforms(vp, eye, true, (0.0, 0.0), shading, env);
-                        pass.set_uniform(0, &sky_frame);
-                        draw_gpu_mesh(&mut pass, pipes, sky, Mat4::IDENTITY, shading, None, None, &mut stats);
-                    }
-                    let vls_pair = nearest_vls_pair(&course.vls_coords, eye[0], eye[2], 220.0);
-                    let world_frame =
-                        make_frame_uniforms(vp, eye, true, (rad * 1.1, rad * 4.5), shading, env);
-                    pass.set_uniform(0, &world_frame);
-                    draw_gpu_mesh(
-                        &mut pass,
-                        pipes,
-                        &course.world,
-                        Mat4::IDENTITY,
-                        shading,
-                        Some(&frustum),
-                        vls_pair,
-                        &mut stats,
-                    );
-                }
-                let car_frame = make_frame_uniforms(vp, eye, false, (rad * 1.1, rad * 4.5), shading, env);
-                pass.set_uniform(0, &car_frame);
+            let rad = course_opt.as_ref().map_or(800.0, |c| c.radius);
+            let fog_near = (draw_dist * 0.48).min(rad * 1.05);
+            let fog_far = draw_dist * 0.96;
+            let mut world_env = env;
+            if draw_dist < 1400.0 {
+                world_env.fog_max = world_env.fog_max.max(0.78);
             }
+            let world_frame = make_frame_uniforms(vp, eye, true, (fog_near, fog_far), shading, world_env);
+            let car_frame = make_frame_uniforms(
+                vp,
+                eye,
+                false,
+                if is_showroom { (22.0, 90.0) } else { (fog_near, fog_far) },
+                shading,
+                env,
+            );
+            let vls_pair = course_opt
+                .as_ref()
+                .and_then(|c| nearest_vls_pair(&c.vls_coords, eye[0], eye[2], 220.0));
+            let use_fast_course = shading == ShadingMode::Textured;
 
+            // Pre-filter visible cars against the world-space frustum.
             let mut visible_cars: Vec<(usize, &CarGpu, f32)> = Vec::with_capacity(cars.len());
             for (ci, inst) in cars.iter().enumerate() {
                 if inst.hidden {
@@ -817,18 +870,24 @@ impl Renderer {
                 visible_cars.push((ci, gpu, dx * dx + dy * dy + dz * dz));
             }
 
-            for &(ci, gpu, dist_sq) in &visible_cars {
-                if !is_showroom && dist_sq > 140.0 * 140.0 {
-                    stats.culled_draws += 1;
-                    continue;
+            // Pass A: opaque + cutout geometry first (fills depth buffer with Early-Z / HSR).
+            if is_showroom {
+                pass.set_uniform(0, &car_frame);
+                stats.ubo_uploads += 1;
+                draw_gpu_mesh(&mut pass, pipes, turntable, Mat4::IDENTITY, shading, None, None, 1, true, &mut stats);
+            } else if let Some(course) = course_opt {
+                pass.set_uniform(0, &world_frame);
+                stats.ubo_uploads += 1;
+                if use_fast_course {
+                    draw_course_fast(&mut pass, pipes, &course.world, &frustum, vls_pair, eye, 1, &mut stats);
+                } else {
+                    draw_gpu_mesh(&mut pass, pipes, &course.world, Mat4::IDENTITY, shading, Some(&frustum), vls_pair, 1, false, &mut stats);
                 }
-                let inst = &cars[ci];
-                let s = Mat4::scale([
-                    gpu.body_size[0].max(1.5) * 1.22,
-                    1.0,
-                    gpu.body_size[2].max(3.2) * 1.10,
-                ]);
-                draw_gpu_mesh(&mut pass, pipes, unit_shadow, inst.shadow_matrix.mul(s), shading, None, None, &mut stats);
+                pass.set_uniform(0, &car_frame);
+                stats.ubo_uploads += 1;
+            } else {
+                pass.set_uniform(0, &car_frame);
+                stats.ubo_uploads += 1;
             }
 
             for &(ci, gpu, dist_sq) in &visible_cars {
@@ -837,13 +896,21 @@ impl Renderer {
                 let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
                 let body_xform = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
 
-                if is_showroom || dist_sq <= 180.0 * 180.0 {
-                    let wf_mesh = gpu.wheel_front.as_ref().unwrap_or(unit_wheel);
-                    let wr_mesh = gpu
-                        .wheel_rear
-                        .as_ref()
-                        .or(gpu.wheel_front.as_ref())
-                        .unwrap_or(unit_wheel);
+                if is_showroom || dist_sq <= 85.0 * 85.0 {
+                    let use_simple = !is_showroom && dist_sq > 42.0 * 42.0;
+                    let wf_mesh = if use_simple {
+                        unit_wheel
+                    } else {
+                        gpu.wheel_front.as_ref().unwrap_or(unit_wheel)
+                    };
+                    let wr_mesh = if use_simple {
+                        unit_wheel
+                    } else {
+                        gpu.wheel_rear
+                            .as_ref()
+                            .or(gpu.wheel_front.as_ref())
+                            .unwrap_or(unit_wheel)
+                    };
                     let wheel_specs = [
                         (-wp.half_track, wp.radius_front, wp.front_z, wp.width_front, wp.radius_front, inst.steer_rad, true, wf_mesh),
                         (wp.half_track, wp.radius_front, wp.front_z, wp.width_front, wp.radius_front, inst.steer_rad, false, wf_mesh),
@@ -862,20 +929,68 @@ impl Renderer {
                         m = m
                             .mul(Mat4::rotation_x(spin))
                             .mul(Mat4::scale([ww, wr, wr]));
-                        draw_gpu_mesh(&mut pass, pipes, wmesh, m, shading, None, None, &mut stats);
+                        draw_gpu_mesh(&mut pass, pipes, wmesh, m, shading, None, None, 1, true, &mut stats);
                     }
                 } else {
                     stats.culled_draws += 4;
                 }
 
-                let body_mesh = if !is_showroom && dist_sq > 45.0 * 45.0 {
+                let body_mesh = if !is_showroom && dist_sq > 40.0 * 40.0 {
                     gpu.body_lod1.as_ref().unwrap_or(&gpu.body)
                 } else {
                     &gpu.body
                 };
-                draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, &mut stats);
+                draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, 1, false, &mut stats);
+            }
 
-                if inst.braking && (is_showroom || dist_sq <= 140.0 * 140.0) {
+            // Sky at z = 1.0 (LEQUAL_READ): Early-Z skips ~65% of screen pixels already covered.
+            draw_sky(&mut pass, pipes, !is_showroom, is_showroom, env, &mut stats);
+
+            // Pass B: alpha-blended course decals, shadows, car glass, brake lights, particles.
+            if !is_showroom {
+                if let Some(course) = course_opt {
+                    pass.set_uniform(0, &world_frame);
+                    stats.ubo_uploads += 1;
+                    if let Some(sky) = &course.sky {
+                        draw_gpu_mesh(&mut pass, pipes, sky, Mat4::IDENTITY, shading, None, None, 3, true, &mut stats);
+                    }
+                    if use_fast_course {
+                        draw_course_fast(&mut pass, pipes, &course.world, &frustum, vls_pair, eye, 2, &mut stats);
+                    } else {
+                        draw_gpu_mesh(&mut pass, pipes, &course.world, Mat4::IDENTITY, shading, Some(&frustum), vls_pair, 2, true, &mut stats);
+                    }
+                }
+            }
+
+            pass.set_uniform(0, &car_frame);
+            stats.ubo_uploads += 1;
+
+            for &(ci, gpu, dist_sq) in &visible_cars {
+                if !is_showroom && dist_sq > 80.0 * 80.0 {
+                    stats.culled_draws += 1;
+                    continue;
+                }
+                let inst = &cars[ci];
+                let s = Mat4::scale([
+                    gpu.body_size[0].max(1.5) * 1.22,
+                    1.0,
+                    gpu.body_size[2].max(3.2) * 1.10,
+                ]);
+                draw_gpu_mesh(&mut pass, pipes, unit_shadow, inst.shadow_matrix.mul(s), shading, None, None, 2, true, &mut stats);
+            }
+
+            for &(ci, gpu, dist_sq) in &visible_cars {
+                let inst = &cars[ci];
+                let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
+                let body_xform = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
+                let body_mesh = if !is_showroom && dist_sq > 40.0 * 40.0 {
+                    gpu.body_lod1.as_ref().unwrap_or(&gpu.body)
+                } else {
+                    &gpu.body
+                };
+                draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, 2, true, &mut stats);
+
+                if inst.braking && (is_showroom || dist_sq <= 90.0 * 90.0) {
                     let bx = gpu.half_width * 0.62;
                     let by = gpu.rear_y_mid + body_lift;
                     let bz = gpu.rear_z_edge + 0.03;
@@ -1045,6 +1160,7 @@ fn draw_sky(
     is_day_sky: bool,
     is_showroom: bool,
     env: EnvironmentStyle,
+    stats: &mut FrameStats,
 ) {
     let u = if is_day_sky {
         SkyUniforms {
@@ -1065,6 +1181,97 @@ fn draw_sky(
     pass.set_pipeline(pipes.sky);
     pass.set_uniform(0, &u);
     pass.draw(0, 3, 1);
+    stats.ubo_uploads += 1;
+    stats.draw_calls += 1;
+    stats.triangles += 1;
+}
+
+/// Ultra-fast world-space course renderer: zero per-draw `DrawUniforms` (`glBufferData`) uploads,
+/// vertex-lit split pipelines (Early-Z preserved for opaque), frustum + `Vls0` + small-prop cull.
+#[allow(clippy::too_many_arguments)]
+fn draw_course_fast(
+    pass: &mut Pass<'_>,
+    pipes: &Pipelines,
+    mesh: &GpuMesh,
+    frustum: &Frustum,
+    vls_pair: Option<(usize, usize)>,
+    eye: Vec3,
+    pass_mask: u8, // 1 = opaque+cutout, 2 = blend
+    stats: &mut FrameStats,
+) {
+    let mut cur_pipe = PipelineId::INVALID;
+    let mut cur_tex = TextureId::INVALID;
+    for d in &mesh.draws {
+        let is_blend = d.alpha_mode == 2;
+        if (pass_mask == 1 && is_blend) || (pass_mask == 2 && !is_blend) {
+            continue;
+        }
+        if !frustum.intersects_aabb(d.bounds) {
+            stats.culled_draws += 1;
+            stats.culled_triangles += d.index_count / 3;
+            continue;
+        }
+        if let Some((n0, n1)) = vls_pair {
+            if !d.vls_mask.is_empty() {
+                let v0 = d.vls_mask.get(n0 / 64).is_some_and(|w| (w & (1u64 << (n0 % 64))) != 0);
+                let v1 = d.vls_mask.get(n1 / 64).is_some_and(|w| (w & (1u64 << (n1 % 64))) != 0);
+                if !v0 && !v1 {
+                    stats.culled_draws += 1;
+                    stats.culled_triangles += d.index_count / 3;
+                    continue;
+                }
+            }
+        }
+        if d.bounds_radius < 40.0 {
+            let dx = d.bounds_center[0] - eye[0];
+            let dy = d.bounds_center[1] - eye[1];
+            let dz = d.bounds_center[2] - eye[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let skip = (d.bounds_radius < 8.0 && d2 > 220.0 * 220.0)
+                || (d.bounds_radius < 22.0 && d2 > 400.0 * 400.0)
+                || (d.alpha_mode == 1 && d2 > 340.0 * 340.0);
+            if skip {
+                stats.culled_draws += 1;
+                stats.culled_triangles += d.index_count / 3;
+                continue;
+            }
+        }
+        let pipe = match d.alpha_mode {
+            1 => pipes.course_cutout,
+            2 => pipes.course_blend,
+            _ => pipes.course_opaque,
+        };
+        let tex = if d.texture.is_valid() {
+            d.texture
+        } else {
+            pipes.white_tex
+        };
+        if pipe != cur_pipe {
+            pass.set_pipeline(pipe);
+            cur_pipe = pipe;
+            cur_tex = TextureId::INVALID;
+        }
+        if tex != cur_tex {
+            pass.set_bindings(&Bindings {
+                vertex_buffers: &[mesh.vbo],
+                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                textures: &[tex],
+                ..Default::default()
+            });
+            cur_tex = tex;
+        }
+        pass.draw_indexed(d.index_offset as u32, d.index_count, 1);
+        stats.draw_calls += 1;
+        stats.triangles += d.index_count / 3;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DrawUniformKey {
+    diffuse: [u32; 4],
+    specular: [u32; 3],
+    emissive: [u32; 3],
+    flags: [i32; 3],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1076,12 +1283,19 @@ fn draw_gpu_mesh(
     shading: ShadingMode,
     frustum: Option<&Frustum>,
     vls_pair: Option<(usize, usize)>,
+    pass_mask: u8, // 1 = opaque+cutout, 2 = blend, 3 = all
+    two_sided: bool,
     stats: &mut FrameStats,
 ) {
     let wire = shading == ShadingMode::Wireframe;
     let mut cur_pipe = PipelineId::INVALID;
     let mut cur_tex = TextureId::INVALID;
+    let mut cur_ukey: Option<DrawUniformKey> = None;
     for d in &mesh.draws {
+        let is_blend = d.alpha_mode == 2;
+        if (pass_mask == 1 && is_blend) || (pass_mask == 2 && !is_blend) {
+            continue;
+        }
         if let Some(f) = frustum {
             if !f.intersects_aabb(d.bounds) {
                 stats.culled_draws += 1;
@@ -1104,6 +1318,8 @@ fn draw_gpu_mesh(
             pipes.mesh_wire
         } else if d.alpha_mode == 2 {
             pipes.mesh_blend
+        } else if two_sided {
+            pipes.mesh_opaque_2s
         } else {
             pipes.mesh_opaque
         };
@@ -1116,6 +1332,7 @@ fn draw_gpu_mesh(
             pass.set_pipeline(pipe);
             cur_pipe = pipe;
             cur_tex = TextureId::INVALID;
+            cur_ukey = None;
         }
         if tex != cur_tex {
             pass.set_bindings(&Bindings {
@@ -1126,16 +1343,27 @@ fn draw_gpu_mesh(
             });
             cur_tex = tex;
         }
-        pass.set_uniform(
-            1,
-            &DrawUniforms {
-                model: model.0,
-                diffuse: d.diffuse,
-                specular: [d.specular[0], d.specular[1], d.specular[2], 0.0],
-                emissive: [d.emissive[0], d.emissive[1], d.emissive[2], 0.0],
-                flags: [i32::from(d.texture.is_valid()), d.alpha_mode, i32::from(d.unlit), 0],
-            },
-        );
+        let flags3 = [i32::from(d.texture.is_valid()), d.alpha_mode, i32::from(d.unlit)];
+        let ukey = DrawUniformKey {
+            diffuse: d.diffuse.map(f32::to_bits),
+            specular: d.specular.map(f32::to_bits),
+            emissive: d.emissive.map(f32::to_bits),
+            flags: flags3,
+        };
+        if cur_ukey != Some(ukey) {
+            pass.set_uniform(
+                1,
+                &DrawUniforms {
+                    model: model.0,
+                    diffuse: d.diffuse,
+                    specular: [d.specular[0], d.specular[1], d.specular[2], 0.0],
+                    emissive: [d.emissive[0], d.emissive[1], d.emissive[2], 0.0],
+                    flags: [flags3[0], flags3[1], flags3[2], 0],
+                },
+            );
+            stats.ubo_uploads += 1;
+            cur_ukey = Some(ukey);
+        }
         pass.draw_indexed(d.index_offset as u32, d.index_count, 1);
         stats.draw_calls += 1;
         stats.triangles += d.index_count / 3;
@@ -1317,13 +1545,19 @@ fn upload_baked_mesh_with_handles(
     textures: Vec<TextureId>,
     vram_tex_bytes: usize,
 ) -> GpuMesh {
-    let mut verts = Vec::with_capacity(mesh.vertices.len() * 12);
+    let mut verts = Vec::with_capacity(mesh.vertices.len());
     for v in &mesh.vertices {
-        let c = BakedVertex::decode_color(v.color);
-        verts.extend_from_slice(&[
-            v.pos[0], v.pos[1], v.pos[2], v.normal[0], v.normal[1], v.normal[2], v.uv[0], v.uv[1],
-            c[0], c[1], c[2], c[3],
-        ]);
+        verts.push(GpuVertex {
+            pos: v.pos,
+            normal: [
+                pack_snorm16(v.normal[0]),
+                pack_snorm16(v.normal[1]),
+                pack_snorm16(v.normal[2]),
+                0,
+            ],
+            uv: v.uv,
+            color: v.color,
+        });
     }
     let mut draws = Vec::with_capacity(mesh.draws.len());
     for d in &mesh.draws {
@@ -1335,6 +1569,11 @@ fn upload_baked_mesh_with_handles(
                 .copied()
                 .unwrap_or(TextureId::INVALID)
         };
+        let (bounds_center, bounds_radius) = if d.bounds.is_valid() {
+            (d.bounds.center(), d.bounds.radius())
+        } else {
+            ([0.0; 3], f32::INFINITY)
+        };
         draws.push(GpuDraw {
             index_offset: d.index_offset as usize,
             index_count: d.index_count,
@@ -1345,6 +1584,8 @@ fn upload_baked_mesh_with_handles(
             emissive: [0.0; 3],
             unlit: d.unlit,
             bounds: d.bounds,
+            bounds_center,
+            bounds_radius,
             vls_mask: d.vls_mask.clone(),
         });
     }
@@ -1353,7 +1594,7 @@ fn upload_baked_mesh_with_handles(
 
 fn upload_raw_mesh(
     gpu: &mut GfxDevice,
-    verts: &[f32],
+    verts: &[GpuVertex],
     indices: &[u32],
     textures: Vec<TextureId>,
     draws: Vec<GpuDraw>,
@@ -1419,10 +1660,13 @@ fn upload_rgba_texture(
     .expect("create rgba texture")
 }
 
-fn push_v(verts: &mut Vec<f32>, p: Vec3, n: Vec3, uv: [f32; 2], c: Vec4) {
-    verts.extend_from_slice(&[
-        p[0], p[1], p[2], n[0], n[1], n[2], uv[0], uv[1], c[0], c[1], c[2], c[3],
-    ]);
+fn push_v(verts: &mut Vec<GpuVertex>, p: Vec3, n: Vec3, uv: [f32; 2], c: Vec4) {
+    verts.push(GpuVertex {
+        pos: p,
+        normal: [pack_snorm16(n[0]), pack_snorm16(n[1]), pack_snorm16(n[2]), 0],
+        uv,
+        color: BakedVertex::encode_color(c),
+    });
 }
 
 /// Procedural unit wheel (axis = X, width in `[-0.5, 0.5]`, radius `1.0`, right-side outer = `+X`).
@@ -1444,7 +1688,7 @@ fn build_procedural_wheel(gpu: &mut GfxDevice) -> GpuMesh {
     let barrel_c = [0.10, 0.11, 0.13, 1.0];
 
     fn add_ring_cyl(
-        verts: &mut Vec<f32>,
+        verts: &mut Vec<GpuVertex>,
         indices: &mut Vec<u32>,
         segs: usize,
         r: f32,
@@ -1453,7 +1697,7 @@ fn build_procedural_wheel(gpu: &mut GfxDevice) -> GpuMesh {
         col: Vec4,
         outward: bool,
     ) {
-        let base = (verts.len() / 12) as u32;
+        let base = verts.len() as u32;
         let sgn = if outward { 1.0 } else { -1.0 };
         for i in 0..=segs {
             let a = (i as f32) * std::f32::consts::TAU / segs as f32;
@@ -1469,7 +1713,7 @@ fn build_procedural_wheel(gpu: &mut GfxDevice) -> GpuMesh {
     }
 
     fn add_annulus(
-        verts: &mut Vec<f32>,
+        verts: &mut Vec<GpuVertex>,
         indices: &mut Vec<u32>,
         segs: usize,
         x: f32,
@@ -1478,7 +1722,7 @@ fn build_procedural_wheel(gpu: &mut GfxDevice) -> GpuMesh {
         nx: f32,
         col: Vec4,
     ) {
-        let base = (verts.len() / 12) as u32;
+        let base = verts.len() as u32;
         for i in 0..=segs {
             let a = (i as f32) * std::f32::consts::TAU / segs as f32;
             let (sa, ca) = a.sin_cos();
@@ -1514,7 +1758,7 @@ fn build_procedural_wheel(gpu: &mut GfxDevice) -> GpuMesh {
         let w1 = 0.058f32;
         let x_hub = hw - 0.03;
         let x_rim = hw - 0.07;
-        let base = (verts.len() / 12) as u32;
+        let base = verts.len() as u32;
         let p0 = [x_hub, ca * r_hub + ty * w0, sa * r_hub + tz * w0];
         let p1 = [x_hub, ca * r_hub - ty * w0, sa * r_hub - tz * w0];
         let p2 = [x_rim, ca * r_inner - ty * w1, sa * r_inner - tz * w1];
@@ -1537,6 +1781,8 @@ fn build_procedural_wheel(gpu: &mut GfxDevice) -> GpuMesh {
             emissive: [0.0; 3],
             unlit: false,
             bounds: Aabb::EMPTY,
+            bounds_center: [0.0; 3],
+            bounds_radius: f32::INFINITY,
             vls_mask: Vec::new(),
         },
         GpuDraw {
@@ -1549,6 +1795,8 @@ fn build_procedural_wheel(gpu: &mut GfxDevice) -> GpuMesh {
             emissive: [0.0; 3],
             unlit: false,
             bounds: Aabb::EMPTY,
+            bounds_center: [0.0; 3],
+            bounds_radius: f32::INFINITY,
             vls_mask: Vec::new(),
         },
     ];
@@ -1594,6 +1842,8 @@ fn build_procedural_shadow(gpu: &mut GfxDevice) -> GpuMesh {
         emissive: [0.0; 3],
         unlit: true,
         bounds: Aabb::EMPTY,
+        bounds_center: [0.0; 3],
+        bounds_radius: f32::INFINITY,
         vls_mask: Vec::new(),
     }];
     upload_raw_mesh(gpu, &verts, &indices, vec![tex], draws, rgba.len())
@@ -1616,7 +1866,7 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
     let mut indices = Vec::new();
     let segs = 64usize;
     let mut add_disc = |y: f32, r0: f32, r1: f32, c0: Vec4, c1: Vec4| {
-        let base = (verts.len() / 12) as u32;
+        let base = verts.len() as u32;
         for i in 0..=segs {
             let a = (i as f32) * std::f32::consts::TAU / segs as f32;
             let (sa, ca) = a.sin_cos();
@@ -1641,6 +1891,8 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
         emissive: [0.0; 3],
         unlit: false,
         bounds: Aabb::EMPTY,
+        bounds_center: [0.0; 3],
+        bounds_radius: f32::INFINITY,
         vls_mask: Vec::new(),
     }];
     upload_raw_mesh(gpu, &verts, &indices, Vec::new(), draws, 0)

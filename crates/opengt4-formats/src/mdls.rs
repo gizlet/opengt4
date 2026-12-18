@@ -1,7 +1,7 @@
 //! `MDLS` (ModelSet2) geometry + PS2 `VIF` packet unpacker, plus `CAR4` and
 //! course (`crs/*`) container loaders.
 
-use crate::math::{cross, normalize, sub, Aabb, Vec2, Vec3, Vec4};
+use crate::math::{cross, normalize, sub, Aabb, Mat4, Vec2, Vec3, Vec4};
 use crate::runway::Runway;
 use crate::tex1::{self, TextureSet};
 use crate::{Error, Result};
@@ -60,6 +60,9 @@ pub struct Shape {
     pub source_index: usize,
     pub format: u16,
     pub pos_scale: f32,
+    /// Set by `parse_car_asset` when the `model[0]` VM drew this shape with alpha blending enabled
+    /// (`0x1B`, e.g. cabin glass, light lenses, badges, and decal overlays).
+    pub vm_blend: bool,
     pub packets: Vec<SubMesh>,
     pub bounds: Aabb,
 }
@@ -507,29 +510,78 @@ pub fn parse_car_asset(
     }
 
     // Execute model[0]'s bytecode VM with default state (0 = stock aero, lights off, primary LOD)
-    // to skip inactive alternate shapes and any shape referencing an empty runtime-bound texset
-    // (e.g. dynamic license plates on texset 5).
+    // to skip inactive alternate shapes, bind auxiliary texsets (e.g. license plates on texset 5),
+    // apply matrix-stack transforms (0x10..0x16), and record VM alpha-blend state (0x1A/0x1B).
     let raw_shape_count = r_u16(&body_bytes, 0x18) as usize;
     if let Some(active_draws) =
         eval_default_model_draws(&body_bytes, raw_shape_count, body.texture_sets.len().max(1))
     {
-        let mut active_src = vec![false; raw_shape_count];
-        for d in &active_draws {
+        let mut active_src: Vec<Option<VmDraw>> = vec![None; raw_shape_count];
+        for d in active_draws {
             if d.shape_index < raw_shape_count {
                 let empty_aux_ts = d.texset_index > 0
                     && body
                         .texture_sets
                         .get(d.texset_index)
                         .is_none_or(|ts| ts.textures.is_empty());
-                if !empty_aux_ts {
-                    active_src[d.shape_index] = true;
+                if !empty_aux_ts && active_src[d.shape_index].is_none() {
+                    active_src[d.shape_index] = Some(d);
                 }
             }
         }
-        for (si, shape) in body.shapes.iter().enumerate() {
-            let keep = active_src.get(shape.source_index).copied().unwrap_or(false);
-            if !keep && !skip_body_shapes.contains(&si) {
-                skip_body_shapes.push(si);
+        let tex_sets_info: Vec<Vec<bool>> = body
+            .texture_sets
+            .iter()
+            .map(|ts| ts.textures.iter().map(|t| !t.is_all_zero && !t.rgba.is_empty()).collect())
+            .collect();
+        for (si, shape) in body.shapes.iter_mut().enumerate() {
+            let Some(draw) = active_src.get(shape.source_index).copied().flatten() else {
+                if !skip_body_shapes.contains(&si) {
+                    skip_body_shapes.push(si);
+                }
+                continue;
+            };
+            shape.vm_blend = draw.blend;
+            if draw.texset_index > 0 {
+                for pkt in &mut shape.packets {
+                    let has_valid = pkt
+                        .tex_id
+                        .checked_sub(1)
+                        .and_then(|ti| {
+                            tex_sets_info
+                                .get(draw.texset_index)
+                                .and_then(|v| v.get(ti as usize))
+                        })
+                        .copied()
+                        .unwrap_or(false);
+                    if has_valid {
+                        pkt.texset_id = draw.texset_index;
+                    }
+                }
+            }
+            if draw.has_matrix {
+                let flip = draw.cull_flip ^ (mat4_det3(draw.matrix) < 0.0);
+                let mut nb = Aabb::EMPTY;
+                for pkt in &mut shape.packets {
+                    for v in &mut pkt.vertices {
+                        v.pos = draw.matrix.transform_point(v.pos);
+                        let n = draw.matrix.transform_dir(v.normal);
+                        let nlen = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                        if nlen > 1e-6 {
+                            let s = if flip { -1.0 / nlen } else { 1.0 / nlen };
+                            v.normal = [n[0] * s, n[1] * s, n[2] * s];
+                        }
+                        nb.expand(v.pos);
+                    }
+                    if flip {
+                        for tri in pkt.indices.chunks_exact_mut(3) {
+                            tri.swap(1, 2);
+                        }
+                    }
+                }
+                if nb.is_valid() {
+                    shape.bounds = nb;
+                }
             }
         }
     } else {
@@ -613,7 +665,6 @@ pub fn parse_car_asset(
     }
 
     let wheels = estimate_wheel_placement(data, &body, &skip_body_shapes, bounds);
-    strip_alpha_wheel_arch_caps(&mut body, &skip_body_shapes, wheels);
 
     let load_slot = |slot: usize| -> Option<ModelSet> {
         let off = r_u32(data, slot) as usize;
@@ -650,73 +701,11 @@ pub fn parse_car_asset(
     })
 }
 
-/// Remove sideways-facing outer-fender cutout cap triangles whose centroid sits inside a
-/// wheel-arch opening and samples `alpha == 0` in the texture (used on some `CAR4` bodies as
-/// alpha-tested arch masks while the rest of the body shader stays opaque for Early-Z).
-fn strip_alpha_wheel_arch_caps(body: &mut ModelSet, skip: &[usize], wheels: WheelPlacement) {
-    let min_x = wheels.half_track * 0.85;
-    let axles = [
-        (wheels.front_z, wheels.radius_front * 1.04),
-        (wheels.rear_z, wheels.radius_rear * 1.04),
-    ];
-    let tex_sets = &body.texture_sets;
-    for (si, shape) in body.shapes.iter_mut().enumerate() {
-        if skip.contains(&si) || (shape.format & 0x0F) != 1 {
-            continue;
-        }
-        for pkt in &mut shape.packets {
-            if pkt.tex_id == 0 || pkt.indices.len() < 3 {
-                continue;
-            }
-            let Some(dt) = tex_sets
-                .get(pkt.texset_id)
-                .and_then(|ts| ts.textures.get((pkt.tex_id - 1) as usize))
-            else {
-                continue;
-            };
-            if !dt.has_alpha || dt.width == 0 || dt.height == 0 {
-                continue;
-            }
-            let mut filtered = Vec::with_capacity(pkt.indices.len());
-            for tri in pkt.indices.chunks_exact(3) {
-                let a = pkt.vertices[tri[0] as usize];
-                let b = pkt.vertices[tri[1] as usize];
-                let c = pkt.vertices[tri[2] as usize];
-                let cx = (a.pos[0] + b.pos[0] + c.pos[0]) / 3.0;
-                let cy = (a.pos[1] + b.pos[1] + c.pos[1]) / 3.0;
-                let cz = (a.pos[2] + b.pos[2] + c.pos[2]) / 3.0;
-                let mut drop_tri = false;
-                if cx.abs() >= min_x {
-                    let in_arch = axles.iter().any(|&(az, r)| {
-                        let dz = cz - az;
-                        let dy = cy - r * 0.92;
-                        dz * dz + dy * dy <= r * r
-                    });
-                    if in_arch {
-                        let fnrm = cross(sub(b.pos, a.pos), sub(c.pos, a.pos));
-                        let flen = (fnrm[0] * fnrm[0] + fnrm[1] * fnrm[1] + fnrm[2] * fnrm[2]).sqrt();
-                        if flen > 1e-6 && (fnrm[0].abs() / flen) > 0.72 {
-                            let mu = ((a.uv[0] + b.uv[0] + c.uv[0]) / 3.0).clamp(0.0, 1.0);
-                            let mv = ((a.uv[1] + b.uv[1] + c.uv[1]) / 3.0).clamp(0.0, 1.0);
-                            let px = ((mu * (dt.width - 1) as f32) as usize)
-                                .min(dt.width as usize - 1);
-                            let py = ((mv * (dt.height - 1) as f32) as usize)
-                                .min(dt.height as usize - 1);
-                            if dt.rgba[(py * dt.width as usize + px) * 4 + 3] < 8 {
-                                drop_tri = true;
-                            }
-                        }
-                    }
-                }
-                if !drop_tri {
-                    filtered.extend_from_slice(tri);
-                }
-            }
-            if filtered.len() != pkt.indices.len() {
-                pkt.indices = filtered;
-            }
-        }
-    }
+fn mat4_det3(m: Mat4) -> f32 {
+    let d = m.0;
+    d[0] * (d[5] * d[10] - d[6] * d[9])
+        - d[4] * (d[1] * d[10] - d[2] * d[9])
+        + d[8] * (d[1] * d[6] - d[2] * d[5])
 }
 
 fn estimate_wheel_placement(
@@ -1027,11 +1016,23 @@ pub fn parse_car4(name: &str, data: &[u8], include_all_parts: bool) -> Result<Sc
     if data.len() < 0x40 || &data[0..4] != CAR4_MAGIC {
         return Err(Error::Format("invalid CAR4 header".to_string()));
     }
-    let slots: &[usize] = if include_all_parts {
-        &[0x18, 0x20, 0x2C, 0x30, 0x34]
-    } else {
-        &[0x18]
-    };
+    if !include_all_parts {
+        let mut car = parse_car_asset(name, data, 0, false)?;
+        let mut keep_idx = 0usize;
+        car.body.shapes.retain(|_| {
+            let keep = !car.skip_body_shapes.contains(&keep_idx);
+            keep_idx += 1;
+            keep
+        });
+        return Ok(SceneMesh {
+            name: name.to_string(),
+            model_sets: vec![car.body],
+            bounds: car.bounds,
+            is_course: false,
+            include_aux_passes: false,
+        });
+    }
+    let slots: &[usize] = &[0x18, 0x20, 0x2C, 0x30, 0x34];
 
     let mut model_sets = Vec::new();
     let mut bounds = Aabb::EMPTY;
@@ -1297,7 +1298,7 @@ fn scan_model_draws(code: &[u8], shape_count: usize, texset_count: usize) -> Vec
         match op {
             0x00 => break,
             0x01 | 0x0C | 0x0D | 0x1A | 0x1B | 0x1D | 0x1E | 0x22 | 0x23 | 0x25 | 0x26 | 0x2D
-            | 0x2E | 0x56 | 0x57 | 0x58 => {}
+            | 0x2E | 0x43 | 0x4E | 0x4F | 0x56 | 0x57 | 0x58 => {}
             0x04 => {
                 if i >= limit {
                     break;
@@ -1345,16 +1346,19 @@ fn scan_model_draws(code: &[u8], shape_count: usize, texset_count: usize) -> Vec
                     cur_ts = ts;
                 }
             }
-            0x02 | 0x09 | 0x1C | 0x20 => {
+            0x02 | 0x09 | 0x1C | 0x20 | 0x48 => {
                 i += 2;
             }
             0x08 | 0x1F | 0x2F | 0x50 | 0x59 => {
                 i += 1;
             }
-            0x21 | 0x24 => {
+            0x14 | 0x15 | 0x16 | 0x21 | 0x24 => {
                 i += 4;
             }
-            0x11 => {
+            0x54 => {
+                i += 8;
+            }
+            0x11 | 0x12 => {
                 i += 12;
             }
             0x10 => {
@@ -1366,14 +1370,24 @@ fn scan_model_draws(code: &[u8], shape_count: usize, texset_count: usize) -> Vec
     out
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VmDraw {
+    shape_index: usize,
+    texset_index: usize,
+    matrix: Mat4,
+    has_matrix: bool,
+    blend: bool,
+    cull_flip: bool,
+}
+
 /// Execute `model[0]`'s VM bytecode with all state variables set to `0` (stock aero, lights off,
-/// primary LOD). Returns `Some(draws)` only when execution cleanly terminates at `0x00` with
-/// at least 4 draw calls.
+/// primary LOD), tracking the matrix stack, texset bindings, and alpha-blend state. Returns
+/// `Some(draws)` only when execution cleanly terminates at `0x00` with at least 4 draw calls.
 fn eval_default_model_draws(
     mdls_data: &[u8],
     shape_count: usize,
     texset_count: usize,
-) -> Option<Vec<DrawCall>> {
+) -> Option<Vec<VmDraw>> {
     if mdls_data.len() < 0x50 || &mdls_data[0..4] != MDLS_MAGIC {
         return None;
     }
@@ -1389,6 +1403,11 @@ fn eval_default_model_draws(
     let code = &mdls_data[cmd_off..];
     let mut out = Vec::new();
     let mut cur_ts = 0usize;
+    let mut cur_mat = Mat4::IDENTITY;
+    let mut has_mat = false;
+    let mut mat_stack: Vec<(Mat4, bool)> = Vec::new();
+    let mut alpha_blend = false;
+    let mut cull_flip = false;
     let mut i = 0usize;
     let mut steps = 0usize;
     while i < code.len() && steps < 4096 {
@@ -1397,8 +1416,23 @@ fn eval_default_model_draws(
         i += 1;
         match op {
             0x00 => return (out.len() >= 4).then_some(out),
-            0x01 | 0x0C | 0x0D | 0x1A | 0x1B | 0x1D | 0x1E | 0x22 | 0x23 | 0x25 | 0x26 | 0x2D
-            | 0x2E | 0x56 | 0x57 | 0x58 => {}
+            0x0C => {
+                if mat_stack.len() < 64 {
+                    mat_stack.push((cur_mat, has_mat));
+                }
+            }
+            0x0D => {
+                if let Some((m, hm)) = mat_stack.pop() {
+                    cur_mat = m;
+                    has_mat = hm;
+                }
+            }
+            0x1A => alpha_blend = false,
+            0x1B => alpha_blend = true,
+            0x4F => cull_flip = true,
+            0x4E => cull_flip = false,
+            0x01 | 0x1D | 0x1E | 0x22 | 0x23 | 0x25 | 0x26 | 0x2D | 0x2E | 0x43 | 0x56 | 0x57
+            | 0x58 => {}
             0x04 => {
                 if i >= code.len() {
                     return None;
@@ -1406,9 +1440,13 @@ fn eval_default_model_draws(
                 let s = code[i] as usize;
                 i += 1;
                 if s < shape_count {
-                    out.push(DrawCall {
+                    out.push(VmDraw {
                         shape_index: s,
                         texset_index: cur_ts,
+                        matrix: cur_mat,
+                        has_matrix: has_mat,
+                        blend: alpha_blend,
+                        cull_flip,
                     });
                 }
             }
@@ -1419,9 +1457,13 @@ fn eval_default_model_draws(
                 let s = u16::from_le_bytes([code[i], code[i + 1]]) as usize;
                 i += 2;
                 if s < shape_count {
-                    out.push(DrawCall {
+                    out.push(VmDraw {
                         shape_index: s,
                         texset_index: cur_ts,
+                        matrix: cur_mat,
+                        has_matrix: has_mat,
+                        blend: alpha_blend,
+                        cull_flip,
                     });
                 }
             }
@@ -1435,9 +1477,8 @@ fn eval_default_model_draws(
                     return None;
                 }
                 if cnt > 0 {
-                    // Self-relative jump offset for case 0 (`val = 0`).
-                    let rel = u16::from_le_bytes([code[tbl], code[tbl + 1]]) as usize;
-                    i = tbl + rel;
+                    let rel = i16::from_le_bytes([code[tbl], code[tbl + 1]]) as isize;
+                    i = tbl.checked_add_signed(rel)?;
                 } else {
                     i = tbl;
                 }
@@ -1446,15 +1487,67 @@ fn eval_default_model_draws(
                 if i >= code.len() {
                     return None;
                 }
-                let rel = code[i] as usize;
-                i += rel;
+                let rel = (code[i] as i8) as isize;
+                i = i.checked_add_signed(rel)?;
             }
             0x09 => {
                 if i + 2 > code.len() {
                     return None;
                 }
-                let rel = u16::from_le_bytes([code[i], code[i + 1]]) as usize;
-                i += rel;
+                let rel = i16::from_le_bytes([code[i], code[i + 1]]) as isize;
+                i = i.checked_add_signed(rel)?;
+            }
+            0x10 => {
+                if i + 64 > code.len() {
+                    return None;
+                }
+                let mut vals = [0.0f32; 16];
+                for (k, slot) in vals.iter_mut().enumerate() {
+                    let v = r_f32(code, i + k * 4);
+                    *slot = if v.is_finite() { v } else { 0.0 };
+                }
+                cur_mat = cur_mat.mul(Mat4(vals));
+                has_mat = true;
+                i += 64;
+            }
+            0x11 => {
+                if i + 12 > code.len() {
+                    return None;
+                }
+                let t = [r_f32(code, i), r_f32(code, i + 4), r_f32(code, i + 8)];
+                if t.iter().all(|v| v.is_finite()) {
+                    cur_mat = cur_mat.mul(Mat4::translation(t));
+                    has_mat = true;
+                }
+                i += 12;
+            }
+            0x12 => {
+                if i + 12 > code.len() {
+                    return None;
+                }
+                let s = [r_f32(code, i), r_f32(code, i + 4), r_f32(code, i + 8)];
+                if s.iter().all(|v| v.is_finite() && v.abs() > 1e-6) {
+                    cur_mat = cur_mat.mul(Mat4::scale(s));
+                    has_mat = true;
+                }
+                i += 12;
+            }
+            0x14 | 0x15 | 0x16 => {
+                if i + 4 > code.len() {
+                    return None;
+                }
+                let deg = r_f32(code, i);
+                if deg.is_finite() {
+                    let rad = deg.to_radians();
+                    let rot = match op {
+                        0x14 => Mat4::rotation_x(rad),
+                        0x15 => Mat4::rotation_y(rad),
+                        _ => Mat4::rotation_z(rad),
+                    };
+                    cur_mat = cur_mat.mul(rot);
+                    has_mat = true;
+                }
+                i += 4;
             }
             0x2B => {
                 if i >= code.len() {
@@ -1466,7 +1559,7 @@ fn eval_default_model_draws(
                     cur_ts = ts;
                 }
             }
-            0x02 | 0x1C | 0x20 => {
+            0x02 | 0x1C | 0x20 | 0x48 => {
                 i += 2;
             }
             0x1F | 0x2F | 0x50 | 0x59 => {
@@ -1475,11 +1568,8 @@ fn eval_default_model_draws(
             0x21 | 0x24 => {
                 i += 4;
             }
-            0x11 => {
-                i += 12;
-            }
-            0x10 => {
-                i += 64;
+            0x54 => {
+                i += 8;
             }
             _ => return None,
         }
@@ -1525,6 +1615,7 @@ fn parse_shape(source_index: usize, data: &[u8]) -> Result<Shape> {
         source_index,
         format,
         pos_scale,
+        vm_blend: false,
         packets,
         bounds,
     })
@@ -1962,5 +2053,44 @@ mod tests {
         let pairs: Vec<(usize, usize)> =
             draws.iter().map(|d| (d.shape_index, d.texset_index)).collect();
         assert_eq!(pairs, vec![(1, 0), (2, 0), (4, 0), (5, 5)]);
+    }
+
+    #[test]
+    fn eval_default_model_draws_tracks_matrix_stack_and_blend() {
+        let mut buf = vec![0u8; 0x100];
+        buf[0..4].copy_from_slice(b"MDLS");
+        let blen = buf.len() as u32;
+        buf[4..8].copy_from_slice(&blen.to_le_bytes());
+        buf[0x16..0x18].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x38..0x3C].copy_from_slice(&0x50u32.to_le_bytes());
+        buf[0x50 + 24..0x50 + 28].copy_from_slice(&0x80u32.to_le_bytes());
+
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x04, 1]); // opaque identity
+        code.push(0x0C); // push
+        code.push(0x11); // translate (0, 0.5, 2.0)
+        for v in [0.0f32, 0.5, 2.0] {
+            code.extend_from_slice(&v.to_le_bytes());
+        }
+        code.push(0x12); // scale (-1, 1, -1)
+        for v in [-1.0f32, 1.0, -1.0] {
+            code.extend_from_slice(&v.to_le_bytes());
+        }
+        code.extend_from_slice(&[0x1B, 0x04, 2]); // blended + transformed
+        code.push(0x0D); // pop
+        code.extend_from_slice(&[0x1A, 0x43, 0x54, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0, 0]);
+        code.push(0x15);
+        code.extend_from_slice(&90.0f32.to_le_bytes());
+        code.extend_from_slice(&[0x4F, 0x04, 3, 0x4E, 0x04, 4, 0x00]);
+        buf[0x80..0x80 + code.len()].copy_from_slice(&code);
+
+        let draws = eval_default_model_draws(&buf, 8, 2).expect("clean END");
+        assert_eq!(draws.len(), 4);
+        assert!(!draws[0].blend && !draws[0].has_matrix);
+        assert!(draws[1].blend && draws[1].has_matrix);
+        let p = draws[1].matrix.transform_point([0.1, 0.0, 0.0]);
+        assert!((p[0] + 0.1).abs() < 1e-4 && (p[1] - 0.5).abs() < 1e-4 && (p[2] - 2.0).abs() < 1e-4);
+        assert!(!draws[2].blend && draws[2].cull_flip);
+        assert!(!draws[3].cull_flip);
     }
 }

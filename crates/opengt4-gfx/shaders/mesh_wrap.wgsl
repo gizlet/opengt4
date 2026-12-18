@@ -98,6 +98,9 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     var base = vec3<f32>(0.80, 0.82, 0.86);
     var out_alpha = 1.0;
     if (mode == 0) {
+        if (alpha_mode == 1 && use_tex && tex.a < 0.20) {
+            discard;
+        }
         base = in.color.rgb * draw.diffuse.rgb;
         if (use_tex) {
             base = base * tex.rgb;

@@ -15,7 +15,7 @@ use opengt4_formats::math::{dot, length, sub, Aabb, Mat4};
 use opengt4_formats::mdls::{self, CarAsset, CourseAsset, SceneMesh};
 use opengt4_formats::runway::SurfaceKind;
 use opengt4_formats::AssetSource;
-use opengt4_gfx::gl::Gl;
+use opengt4_gfx::gfx::{BackendPreference, GfxDevice};
 use opengt4_gfx::sdl::*;
 use opengt4_gfx::{
     AudioMixer, CarGpuHandle, CarRender, EngineAudioState, ParticleRender, Renderer, SfxEvent,
@@ -616,7 +616,7 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
     let mut pause_sel = 0usize;
 
     let hidden = cfg.screenshot.is_some();
-    let mut win = open_window("opengt4", cfg.width, cfg.height, hidden)?;
+    let (mut win, gpu) = open_window_and_gfx("opengt4", cfg.width, cfg.height, hidden)?;
     let audio_dev = if !cfg.no_audio && !hidden {
         win.open_audio_device(SAMPLE_RATE as i32, 2, 1024)
     } else {
@@ -632,8 +632,7 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
         bgm_label = load_bgm_track(source, catalog, bgm_idx, &mut mixer);
     }
 
-    let gl = Gl::load(&win)?;
-    let mut renderer = Renderer::new(gl, win.is_gles)?;
+    let mut renderer = Renderer::new(gpu)?;
     if let Some(m) = cfg.shading {
         renderer.shading = m;
     }
@@ -1134,11 +1133,16 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
     Ok(())
 }
 
-fn open_window(title: &str, width: i32, height: i32, hidden: bool) -> Result<SdlWindow, String> {
+fn open_window_and_gfx(
+    title: &str,
+    width: i32,
+    height: i32,
+    hidden: bool,
+) -> Result<(SdlWindow, GfxDevice), String> {
     let mut win_cfg = WindowConfig::new(title, width, height);
     win_cfg.hidden = hidden;
     win_cfg.high_dpi = false;
-    SdlWindow::create_with_config(&win_cfg)
+    GfxDevice::create_window_and_device(&win_cfg, BackendPreference::Auto)
 }
 
 fn showroom_frame_params(
@@ -1218,9 +1222,8 @@ fn run_test_drive(
     let h = cfg.height;
     let aspect = w as f32 / h as f32;
 
-    let win = open_window("opengt4-e2e", w, h, true)?;
-    let gl = Gl::load(&win)?;
-    let mut renderer = Renderer::new(gl, win.is_gles)?;
+    let (_win, gpu) = open_window_and_gfx("opengt4-e2e", w, h, true)?;
+    let mut renderer = Renderer::new(gpu)?;
 
     // 1. Showroom + Pat0 paint swatch check.
     let car0 = load_car_asset(source, catalog, &catalog.cars[car_idx], 0, false)?;
@@ -1555,9 +1558,9 @@ fn run_viewer(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Resu
     }
 
     let hidden = cfg.screenshot.is_some();
-    let mut win = open_window(&format!("opengt4 — {}", scene.name), cfg.width, cfg.height, hidden)?;
-    let gl = Gl::load(&win)?;
-    let mut renderer = Renderer::new(gl, win.is_gles)?;
+    let (mut win, gpu) =
+        open_window_and_gfx(&format!("opengt4 — {}", scene.name), cfg.width, cfg.height, hidden)?;
+    let mut renderer = Renderer::new(gpu)?;
     if let Some(m) = cfg.shading {
         renderer.shading = m;
     }

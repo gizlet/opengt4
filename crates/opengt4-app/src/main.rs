@@ -80,7 +80,8 @@ GAME & VIEWER OPTIONS:
   --no-bgm                  Disable disc .ads BGM playback (keep engine SFX)
   --width <PX>              Viewport width (default: 1280)
   --height <PX>             Viewport height (default: 720)
-  --render-scale <0.5..1.0> Internal 3D scale (16px-aligned; HUD stays native)
+  --render-scale <0.5..1.0> Internal 3D scale (auto 0.75 on GLES > 480p; HUD native)
+  --draw-dist <M>           Far draw distance in meters (default: 950 desktop, 650 GLES)
   --max-tex <DIM>           Runtime max texture dimension (0 = unlimited)
   --backend <MODE>          auto | gl | vk | vk-or-gl (default: auto)
   --vsync <on|off>          Override swap interval (default: on)
@@ -109,6 +110,7 @@ PACK OPTIONS:
   --course <ID>             Include only specified course(s) (repeatable; implies subset)
   --paints <N>              Max Pat0 factory paints per car in v2 (default: 1)
   --no-qem-lod              Disable QEM-decimated distant-car LOD1 in v2
+  --course-lod <0.25..1.0>  Opaque course QEM retention ratio in v2 (default: 0.60)
   --include-bgm             Include bgm/ and music/ audio
   --include-narration       Include narration/ audio (v1)
   --no-sound                Exclude sound/ SFX (v1)
@@ -185,6 +187,15 @@ fn run_pack(args: &[String]) -> Result<(), String> {
                     .clamp(1, 32);
             }
             "--no-qem-lod" => opts.generate_lod = false,
+            "--course-lod" => {
+                i += 1;
+                opts.course_lod_ratio = args
+                    .get(i)
+                    .ok_or("--course-lod requires a float in 0.25..=1.0")?
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --course-lod")?
+                    .clamp(0.25, 1.0);
+            }
             "--include-bgm" => opts.include_bgm = true,
             "--include-narration" => opts.include_narration = true,
             "--no-sound" => opts.include_sound = false,
@@ -268,7 +279,8 @@ struct AppArgs {
     shading: Option<ShadingMode>,
     width: i32,
     height: i32,
-    render_scale: f32,
+    render_scale: Option<f32>,
+    draw_dist: Option<f32>,
     max_tex_dim: u32,
     backend: BackendPreference,
     vsync: Option<bool>,
@@ -305,7 +317,8 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
         shading: None,
         width: 1280,
         height: 720,
-        render_scale: 1.0,
+        render_scale: None,
+        draw_dist: None,
         max_tex_dim: 0,
         backend: BackendPreference::Auto,
         vsync: None,
@@ -402,12 +415,23 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
             }
             "--render-scale" => {
                 i += 1;
-                cfg.render_scale = args
-                    .get(i)
-                    .ok_or("--render-scale requires a float in 0.5..=1.0")?
-                    .parse::<f32>()
-                    .map_err(|_| "invalid --render-scale")?
-                    .clamp(0.5, 1.0);
+                cfg.render_scale = Some(
+                    args.get(i)
+                        .ok_or("--render-scale requires a float in 0.5..=1.0")?
+                        .parse::<f32>()
+                        .map_err(|_| "invalid --render-scale")?
+                        .clamp(0.5, 1.0),
+                );
+            }
+            "--draw-dist" => {
+                i += 1;
+                cfg.draw_dist = Some(
+                    args.get(i)
+                        .ok_or("--draw-dist requires meters")?
+                        .parse::<f32>()
+                        .map_err(|_| "invalid --draw-dist")?
+                        .clamp(200.0, 8000.0),
+                );
             }
             "--max-tex" => {
                 i += 1;
@@ -914,7 +938,16 @@ fn run_game(
         force_bitmap: false,
     };
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
-    renderer.render_scale = cfg.render_scale;
+    renderer.render_scale = cfg.render_scale.unwrap_or_else(|| {
+        if renderer.gpu().caps().is_gles && (cfg.width as u64) * (cfg.height as u64) > 640 * 480 {
+            0.75
+        } else {
+            1.0
+        }
+    });
+    if let Some(dd) = cfg.draw_dist {
+        renderer.draw_dist = dd;
+    }
     renderer.max_tex_dim = cfg.max_tex_dim;
     if let Some(m) = cfg.shading {
         renderer.shading = m;
@@ -1002,7 +1035,7 @@ fn run_game(
                     cfg.width,
                     cfg.height,
                     sess.camera.view_matrix(),
-                    sess.camera.proj_matrix(aspect),
+                    sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist),
                     sess.camera.eye,
                     &cars,
                     &parts,
@@ -1451,7 +1484,7 @@ fn run_game(
                     dw,
                     dh,
                     sess.camera.view_matrix(),
-                    sess.camera.proj_matrix(aspect),
+                    sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist),
                     sess.camera.eye,
                     &cars,
                     &parts,
@@ -1574,7 +1607,16 @@ fn run_test_drive(
         force_bitmap: false,
     };
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
-    renderer.render_scale = cfg.render_scale;
+    renderer.render_scale = cfg.render_scale.unwrap_or_else(|| {
+        if renderer.gpu().caps().is_gles && (cfg.width as u64) * (cfg.height as u64) > 640 * 480 {
+            0.75
+        } else {
+            1.0
+        }
+    });
+    if let Some(dd) = cfg.draw_dist {
+        renderer.draw_dist = dd;
+    }
     renderer.max_tex_dim = cfg.max_tex_dim;
     println!(
         "Renderer: backend={} gpu=\"{}\" etc2={} font=\"{}\" scale={:.2}",
@@ -1672,7 +1714,7 @@ fn run_test_drive(
         w,
         h,
         sess.camera.view_matrix(),
-        sess.camera.proj_matrix(aspect),
+        sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist),
         sess.camera.eye,
         &rc,
         &rp,
@@ -1741,7 +1783,7 @@ fn run_test_drive(
         w,
         h,
         sess.camera.view_matrix(),
-        sess.camera.proj_matrix(aspect),
+        sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist),
         sess.camera.eye,
         &rc,
         &rp,
@@ -1759,7 +1801,7 @@ fn run_test_drive(
         w,
         h,
         sess.camera.view_matrix(),
-        sess.camera.proj_matrix(aspect),
+        sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist),
         sess.camera.eye,
         &rc,
         &rp,
@@ -1802,7 +1844,7 @@ fn run_test_drive(
         w,
         h,
         sess.camera.view_matrix(),
-        sess.camera.proj_matrix(aspect),
+        sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist),
         sess.camera.eye,
         &rc,
         &rp,
@@ -1817,7 +1859,7 @@ fn run_test_drive(
         w,
         h,
         sess.camera.view_matrix(),
-        sess.camera.proj_matrix(aspect),
+        sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist),
         sess.camera.eye,
         &rc,
         &rp,
@@ -1879,7 +1921,16 @@ fn run_bench(
         force_bitmap: false,
     };
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
-    renderer.render_scale = cfg.render_scale;
+    renderer.render_scale = cfg.render_scale.unwrap_or_else(|| {
+        if renderer.gpu().caps().is_gles && (cfg.width as u64) * (cfg.height as u64) > 640 * 480 {
+            0.75
+        } else {
+            1.0
+        }
+    });
+    if let Some(dd) = cfg.draw_dist {
+        renderer.draw_dist = dd;
+    }
     renderer.max_tex_dim = cfg.max_tex_dim;
     if let Some(m) = cfg.shading {
         renderer.shading = m;
@@ -1941,7 +1992,7 @@ fn run_bench(
             dw,
             dh,
             sess.camera.view_matrix(),
-            sess.camera.proj_matrix(aspect),
+            sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist),
             sess.camera.eye,
             &rc,
             &rp,
@@ -1955,6 +2006,8 @@ fn run_bench(
     let mut sum_draws = 0u64;
     let mut sum_tris = 0u64;
     let mut sum_culled = 0u64;
+    let mut sum_ubos = 0u64;
+    let mut sum_sim_ms = 0.0f64;
     let mut last_stats = FrameStats::default();
     let t_start = Instant::now();
     for _ in 0..frames {
@@ -1966,12 +2019,13 @@ fn run_bench(
         let ft = Instant::now();
         let inp = autopilot(&sess);
         sess.update(1.0 / 60.0, inp);
+        let sim_t = ft.elapsed().as_secs_f64() * 1000.0;
         let (rc, rp) = collect_race_render(&sess, &handles);
         let st = renderer.render_race_frame(
             dw,
             dh,
             sess.camera.view_matrix(),
-            sess.camera.proj_matrix(aspect),
+            sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist),
             sess.camera.eye,
             &rc,
             &rp,
@@ -1980,9 +2034,11 @@ fn run_bench(
         );
         win.swap();
         times_ms.push(ft.elapsed().as_secs_f64() * 1000.0);
+        sum_sim_ms += sim_t;
         sum_draws += st.draw_calls as u64;
         sum_tris += st.triangles as u64;
         sum_culled += st.culled_draws as u64;
+        sum_ubos += st.ubo_uploads as u64;
         last_stats = st;
     }
     let wall_s = t_start.elapsed().as_secs_f64().max(1e-6);
@@ -1994,9 +2050,9 @@ fn run_bench(
     let avg_fps = n as f64 / wall_s;
     let p1_fps = if p99_ms > 0.01 { 1000.0 / p99_ms } else { 0.0 };
     println!(
-        "BENCH backend={} gpu=\"{}\" etc2={} course={} out={}x{} render={}x{} scale={:.2} frames={} \
-         avg_fps={:.1} p1_fps={:.1} avg_ms={:.2} p95_ms={:.2} p99_ms={:.2} \
-         avg_draws={} avg_culled={} avg_tris={} vram_mib={:.1}",
+        "BENCH backend={} gpu=\"{}\" etc2={} course={} out={}x{} render={}x{} scale={:.2} dist={:.0} frames={} \
+         avg_fps={:.1} p1_fps={:.1} avg_ms={:.2} sim_ms={:.2} p95_ms={:.2} p99_ms={:.2} \
+         avg_draws={} avg_culled={} avg_ubos={} avg_tris={} vram_mib={:.1}",
         renderer.backend_label(),
         renderer.gpu().caps().renderer_name,
         renderer.gpu().caps().supports_etc2,
@@ -2006,14 +2062,17 @@ fn run_bench(
         last_stats.render_w,
         last_stats.render_h,
         renderer.render_scale,
+        renderer.draw_dist,
         n,
         avg_fps,
         p1_fps,
         avg_ms,
+        sum_sim_ms / n as f64,
         p95_ms,
         p99_ms,
         sum_draws / n as u64,
         sum_culled / n as u64,
+        sum_ubos / n as u64,
         sum_tris / n as u64,
         last_stats.vram_bytes as f64 / (1024.0 * 1024.0),
     );

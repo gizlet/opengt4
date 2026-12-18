@@ -5,7 +5,7 @@
 #[path = "shaders_gen.rs"]
 mod generated;
 
-pub use generated::{BLIT, HUD, MESH, SKY};
+pub use generated::{BLIT, HUD, MESH, MESH_COURSE, MESH_COURSE_BLEND, MESH_CUTOUT, SKY};
 
 #[derive(Clone, Copy)]
 #[repr(C)]

@@ -27,8 +27,8 @@ use opengt4_formats::mdls::{
 use opengt4_formats::{AssetSource, Error, Result};
 
 use crate::bake::{
-    bake_model_sets, bake_normalized_wheel, decimate_car_lod, BakeOptions, BakeOutput, BakedDraw,
-    BakedMesh, BakedTexture, BakedVertex,
+    bake_model_sets, bake_normalized_wheel, decimate_car_lod, decimate_course_mesh, BakeOptions,
+    BakeOutput, BakedDraw, BakedMesh, BakedTexture, BakedVertex,
 };
 use crate::{json_escape, PackMode, PackOptions, PackReport};
 
@@ -379,7 +379,12 @@ pub fn pack_source_v2(
             .unwrap_or_default();
         let b_opts = BakeOptions::course(&empty_skip, opts.max_texture_dim, course.vls.as_ref());
         let baked = bake_model_sets(&course.world_sets, &b_opts);
-        let (world, world_tex_keys) = register_textures(baked, &mut unique_textures);
+        let (raw_world, world_tex_keys) = register_textures(baked, &mut unique_textures);
+        let world = if opts.course_lod_ratio < 0.98 {
+            decimate_course_mesh(raw_world, opts.course_lod_ratio)
+        } else {
+            raw_world
+        };
         let vls_coords = course
             .vls
             .as_ref()

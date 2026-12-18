@@ -5,17 +5,39 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use game_kit_gfx::{
-    slice_as_bytes, Bindings, BlendState, BufferDesc, BufferId, BufferKind, BufferUsage, CullMode,
-    DepthState, FillMode, Filter, GfxDevice, IndexType, Pass, PassAction, PipelineDesc, PipelineId,
-    RenderTargetDesc, RenderTargetId, SamplerDesc, TextureDesc, TextureFormat,
-    TextureId, TextureMip, VertexAttr, VertexBufferLayout, VertexFormat, VertexStep, Wrap,
+    slice_as_bytes, BackendKind, Bindings, BlendState, BufferDesc, BufferId, BufferKind,
+    BufferUsage, CullMode, DepthState, FillMode, Filter, GfxDevice, IndexType, Pass, PassAction,
+    PipelineDesc, PipelineId, RenderTargetDesc, RenderTargetId, SamplerDesc, TextureDesc,
+    TextureFormat, TextureId, TextureMip, VertexAttr, VertexBufferLayout, VertexFormat, VertexStep,
+    Wrap,
 };
+use game_kit_host::font::FontConfig;
 use opengt4_formats::math::{normalize, Mat4, Vec3, Vec4};
 use opengt4_formats::mdls::{CarAsset, CourseAsset, Material, ModelSet, SceneMesh, WheelPlacement};
 use opengt4_formats::tex1::{DecodedTexture, WrapMode};
 
 use crate::hud2d::Hud2D;
-use crate::shader::{DrawUniforms, FrameUniforms, SkyUniforms, MESH, SKY};
+use crate::shader::{BlitUniforms, DrawUniforms, FrameUniforms, SkyUniforms, BLIT, MESH, SKY};
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameStats {
+    pub draw_calls: u32,
+    pub triangles: u32,
+    pub culled_draws: u32,
+    pub culled_triangles: u32,
+    pub vram_bytes: usize,
+    pub render_w: u32,
+    pub render_h: u32,
+}
+
+#[inline]
+fn align16(px: u32) -> u32 {
+    if px <= 16 {
+        16
+    } else {
+        (px + 15) & !15
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadingMode {
@@ -113,11 +135,33 @@ struct CourseGpu {
 
 struct Pipelines {
     sky: PipelineId,
+    blit: PipelineId,
     mesh_opaque: PipelineId,
     mesh_blend: PipelineId,
     mesh_additive: PipelineId,
     mesh_wire: PipelineId,
     white_tex: TextureId,
+}
+
+#[derive(Clone, Copy)]
+pub struct EnvironmentStyle {
+    pub sun_dir: Vec3,
+    pub sky_top: Vec3,
+    pub sky_bottom: Vec3,
+    pub fog_color: Vec3,
+    pub fog_max: f32,
+}
+
+impl Default for EnvironmentStyle {
+    fn default() -> Self {
+        Self {
+            sun_dir: normalize([-0.48, 0.78, -0.40]),
+            sky_top: [0.16, 0.44, 0.86],
+            sky_bottom: [0.82, 0.90, 0.98],
+            fog_color: [0.72, 0.82, 0.94],
+            fog_max: 0.42,
+        }
+    }
 }
 
 pub struct Renderer {
@@ -128,19 +172,29 @@ pub struct Renderer {
     unit_shadow: GpuMesh,
     unit_quad: GpuMesh,
     turntable: GpuMesh,
+    /// Optional 16px-aligned offscreen render target used when `render_scale < 1.0`.
+    scale_rt: Option<(RenderTargetId, u32, u32)>,
     /// Legacy single-scene viewer mesh.
     viewer_scene: Option<(GpuMesh, bool, f32)>,
     /// Active race world.
     course: Option<CourseGpu>,
     cars: Vec<Option<CarGpu>>,
+    last_stats: FrameStats,
     pub hud: Hud2D,
     pub shading: ShadingMode,
+    pub render_scale: f32,
+    pub env: EnvironmentStyle,
 }
 
 impl Renderer {
-    pub fn new(mut gpu: GfxDevice) -> Result<Self, String> {
+    pub fn new(gpu: GfxDevice) -> Result<Self, String> {
+        Self::new_with_font(gpu, &FontConfig::default())
+    }
+
+    pub fn new_with_font(mut gpu: GfxDevice, font_cfg: &FontConfig) -> Result<Self, String> {
         let mesh_shader = gpu.create_shader(&MESH)?;
         let sky_shader = gpu.create_shader(&SKY)?;
+        let blit_shader = gpu.create_shader(&BLIT)?;
         let mesh_layout = [VertexBufferLayout {
             stride: (12 * std::mem::size_of::<f32>()) as u32,
             step: VertexStep::PerVertex,
@@ -158,6 +212,15 @@ impl Renderer {
             depth: DepthState::DISABLED,
             has_depth_attachment: true,
             label: "sky",
+            ..Default::default()
+        })?;
+        let blit = gpu.create_pipeline(&PipelineDesc {
+            shader: blit_shader,
+            vertex_buffers: &[],
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            has_depth_attachment: true,
+            label: "blit",
             ..Default::default()
         })?;
         let base_mesh = PipelineDesc {
@@ -200,7 +263,7 @@ impl Renderer {
             label: "white_1x1",
         })?;
 
-        let hud = Hud2D::new(&mut gpu)?;
+        let hud = Hud2D::new(&mut gpu, font_cfg)?;
         let unit_wheel = build_procedural_wheel(&mut gpu);
         let unit_shadow = build_procedural_shadow(&mut gpu);
         let unit_quad = build_unit_quad(&mut gpu);
@@ -210,6 +273,7 @@ impl Renderer {
             gpu,
             pipes: Pipelines {
                 sky,
+                blit,
                 mesh_opaque,
                 mesh_blend,
                 mesh_additive,
@@ -220,12 +284,29 @@ impl Renderer {
             unit_shadow,
             unit_quad,
             turntable,
+            scale_rt: None,
             viewer_scene: None,
             course: None,
             cars: Vec::new(),
+            last_stats: FrameStats::default(),
             hud,
             shading: ShadingMode::Textured,
+            render_scale: 1.0,
+            env: EnvironmentStyle::default(),
         })
+    }
+
+    pub fn backend_label(&self) -> &'static str {
+        let caps = self.gpu.caps();
+        match caps.backend {
+            BackendKind::Vulkan => "VK1.3",
+            BackendKind::Gl if caps.is_gles => "GLES3",
+            BackendKind::Gl => "GL3.3",
+        }
+    }
+
+    pub fn last_stats(&self) -> FrameStats {
+        self.last_stats
     }
 
     pub fn gpu(&self) -> &GfxDevice {
@@ -359,20 +440,23 @@ impl Renderer {
     ) {
         let is_course = self.viewer_scene.as_ref().is_some_and(|(_, c, _)| *c);
         let shading = self.shading;
+        let env = self.env;
         let pipes = &self.pipes;
         let viewer_scene = &self.viewer_scene;
+        let mut stats = FrameStats::default();
         let mut pass = self
             .gpu
             .begin_pass(target, PassAction::clear([0.06, 0.08, 0.12, 1.0]));
-        draw_sky(&mut pass, pipes, is_course, false);
+        draw_sky(&mut pass, pipes, is_course, false, env);
         if let Some((mesh, is_c, rad)) = viewer_scene {
             let vp = proj.mul(view);
-            let frame = make_frame_uniforms(vp, eye, *is_c, (*rad * 1.1, *rad * 4.5), shading);
+            let frame = make_frame_uniforms(vp, eye, *is_c, (*rad * 1.1, *rad * 4.5), shading, env);
             pass.set_uniform(0, &frame);
-            draw_gpu_mesh(&mut pass, pipes, mesh, Mat4::IDENTITY, shading);
+            draw_gpu_mesh(&mut pass, pipes, mesh, Mat4::IDENTITY, shading, &mut stats);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_race_frame<F>(
         &mut self,
         width: i32,
@@ -384,11 +468,12 @@ impl Renderer {
         particles: &[ParticleRender],
         is_showroom: bool,
         draw_hud: F,
-    ) where
+    ) -> FrameStats
+    where
         F: FnOnce(&mut Hud2D),
     {
         self.gpu.resize(width.max(1) as u32, height.max(1) as u32);
-        self.render_race_into(
+        let stats = self.render_race_into(
             None,
             width,
             height,
@@ -401,6 +486,30 @@ impl Renderer {
             draw_hud,
         );
         self.gpu.commit();
+        self.last_stats = stats;
+        stats
+    }
+
+    fn ensure_scale_rt(&mut self, rw: u32, rh: u32) -> Option<RenderTargetId> {
+        if let Some((id, cw, ch)) = self.scale_rt {
+            if cw == rw && ch == rh {
+                return Some(id);
+            }
+            self.gpu.destroy_render_target(id);
+            self.scale_rt = None;
+        }
+        let id = self
+            .gpu
+            .create_render_target(&RenderTargetDesc {
+                width: rw,
+                height: rh,
+                with_depth: true,
+                sampler: SamplerDesc::linear_clamp(),
+                label: "scale_rt",
+            })
+            .ok()?;
+        self.scale_rt = Some((id, rw, rh));
+        Some(id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -416,15 +525,50 @@ impl Renderer {
         particles: &[ParticleRender],
         is_showroom: bool,
         draw_hud: F,
-    ) where
+    ) -> FrameStats
+    where
         F: FnOnce(&mut Hud2D),
     {
-        // Build & upload HUD vertex stream before starting the render pass.
+        // Build & upload HUD vertex stream before starting any render pass.
         self.hud.clear();
         draw_hud(&mut self.hud);
         let hud_verts = self.hud.upload(&mut self.gpu);
 
+        let scale = self.render_scale.clamp(0.5, 1.0);
+        let out_w = width.max(1) as u32;
+        let out_h = height.max(1) as u32;
+        let (scene_target, rw, rh) = if scale < 0.995 && !is_showroom {
+            let sw = align16(((out_w as f32) * scale).round() as u32).min(out_w);
+            let sh = align16(((out_h as f32) * scale).round() as u32).min(out_h);
+            if sw < out_w || sh < out_h {
+                if let Some(rt) = self.ensure_scale_rt(sw, sh) {
+                    (Some(rt), sw, sh)
+                } else {
+                    (target, out_w, out_h)
+                }
+            } else {
+                (target, out_w, out_h)
+            }
+        } else {
+            (target, out_w, out_h)
+        };
+        let used_scale_rt = scene_target.is_some() && scene_target != target;
+        let flip_v = !self.gpu.caps().origin_top_left;
+        let scale_tex = if used_scale_rt {
+            scene_target.map(|rt| self.gpu.render_target_texture(rt))
+        } else {
+            None
+        };
+
+        let mut stats = FrameStats {
+            vram_bytes: self.vram_texture_bytes(),
+            render_w: rw,
+            render_h: rh,
+            ..Default::default()
+        };
+
         let shading = self.shading;
+        let env = self.env;
         let pipes = &self.pipes;
         let turntable = &self.turntable;
         let unit_shadow = &self.unit_shadow;
@@ -434,116 +578,154 @@ impl Renderer {
         let car_list = &self.cars;
         let hud = &self.hud;
 
-        let mut pass = self
-            .gpu
-            .begin_pass(target, PassAction::clear([0.06, 0.08, 0.12, 1.0]));
-        draw_sky(&mut pass, pipes, !is_showroom, is_showroom);
-        let vp = proj.mul(view);
+        {
+            let mut pass = self
+                .gpu
+                .begin_pass(scene_target, PassAction::clear([0.06, 0.08, 0.12, 1.0]));
+            draw_sky(&mut pass, pipes, !is_showroom, is_showroom, env);
+            stats.draw_calls += 1;
+            stats.triangles += 1;
+            let vp = proj.mul(view);
 
-        if is_showroom {
-            let frame = make_frame_uniforms(vp, eye, false, (20.0 * 1.1, 20.0 * 4.5), shading);
-            pass.set_uniform(0, &frame);
-            draw_gpu_mesh(&mut pass, pipes, turntable, Mat4::IDENTITY, shading);
-        } else {
-            let rad = course_opt.as_ref().map_or(800.0, |c| c.radius);
-            if let Some(course) = course_opt {
-                if let Some(sky) = &course.sky {
-                    let sky_frame = make_frame_uniforms(vp, eye, true, (0.0, 0.0), shading);
-                    pass.set_uniform(0, &sky_frame);
-                    draw_gpu_mesh(&mut pass, pipes, sky, Mat4::IDENTITY, shading);
+            if is_showroom {
+                let frame = make_frame_uniforms(vp, eye, false, (20.0 * 1.1, 20.0 * 4.5), shading, env);
+                pass.set_uniform(0, &frame);
+                draw_gpu_mesh(&mut pass, pipes, turntable, Mat4::IDENTITY, shading, &mut stats);
+            } else {
+                let rad = course_opt.as_ref().map_or(800.0, |c| c.radius);
+                if let Some(course) = course_opt {
+                    if let Some(sky) = &course.sky {
+                        let sky_frame = make_frame_uniforms(vp, eye, true, (0.0, 0.0), shading, env);
+                        pass.set_uniform(0, &sky_frame);
+                        draw_gpu_mesh(&mut pass, pipes, sky, Mat4::IDENTITY, shading, &mut stats);
+                    }
+                    let world_frame =
+                        make_frame_uniforms(vp, eye, true, (rad * 1.1, rad * 4.5), shading, env);
+                    pass.set_uniform(0, &world_frame);
+                    draw_gpu_mesh(&mut pass, pipes, &course.world, Mat4::IDENTITY, shading, &mut stats);
                 }
-                let world_frame =
-                    make_frame_uniforms(vp, eye, true, (rad * 1.1, rad * 4.5), shading);
-                pass.set_uniform(0, &world_frame);
-                draw_gpu_mesh(&mut pass, pipes, &course.world, Mat4::IDENTITY, shading);
+                let car_frame = make_frame_uniforms(vp, eye, false, (rad * 1.1, rad * 4.5), shading, env);
+                pass.set_uniform(0, &car_frame);
             }
-            let car_frame = make_frame_uniforms(vp, eye, false, (rad * 1.1, rad * 4.5), shading);
-            pass.set_uniform(0, &car_frame);
-        }
 
-        // Draw contact shadows first (depth-tested, no depth write).
-        for inst in cars {
-            if inst.hidden {
-                continue;
-            }
-            let Some(Some(gpu)) = car_list.get(inst.handle.0) else {
-                continue;
-            };
-            let s = Mat4::scale([
-                gpu.body_size[0].max(1.5) * 1.22,
-                1.0,
-                gpu.body_size[2].max(3.2) * 1.10,
-            ]);
-            draw_gpu_mesh(&mut pass, pipes, unit_shadow, inst.shadow_matrix.mul(s), shading);
-        }
-
-        // Draw opaque & glass car bodies + 4 spinning/steering wheels.
-        for inst in cars {
-            if inst.hidden {
-                continue;
-            }
-            let Some(Some(gpu)) = car_list.get(inst.handle.0) else {
-                continue;
-            };
-            let wp = gpu.wheels;
-            let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
-            let body_xform = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
-
-            let wheel_specs = [
-                (-wp.half_track, wp.radius_front, wp.front_z, wp.width_front, wp.radius_front, inst.steer_rad, true),
-                (wp.half_track, wp.radius_front, wp.front_z, wp.width_front, wp.radius_front, inst.steer_rad, false),
-                (-wp.half_track, wp.radius_rear, wp.rear_z, wp.width_rear, wp.radius_rear, 0.0, true),
-                (wp.half_track, wp.radius_rear, wp.rear_z, wp.width_rear, wp.radius_rear, 0.0, false),
-            ];
-            for (wx, wy, wz, ww, wr, steer, is_left) in wheel_specs {
-                let mut m = inst
-                    .body_matrix
-                    .mul(Mat4::translation([wx, wy, wz]))
-                    .mul(Mat4::rotation_y(steer));
-                if is_left {
-                    m = m.mul(Mat4::rotation_y(std::f32::consts::PI));
+            for inst in cars {
+                if inst.hidden {
+                    continue;
                 }
-                let spin = if is_left { -inst.wheel_spin_rad } else { inst.wheel_spin_rad };
-                m = m
-                    .mul(Mat4::rotation_x(spin))
-                    .mul(Mat4::scale([ww, wr, wr]));
-                draw_gpu_mesh(&mut pass, pipes, unit_wheel, m, shading);
+                let Some(Some(gpu)) = car_list.get(inst.handle.0) else {
+                    continue;
+                };
+                let s = Mat4::scale([
+                    gpu.body_size[0].max(1.5) * 1.22,
+                    1.0,
+                    gpu.body_size[2].max(3.2) * 1.10,
+                ]);
+                draw_gpu_mesh(&mut pass, pipes, unit_shadow, inst.shadow_matrix.mul(s), shading, &mut stats);
             }
 
-            draw_gpu_mesh(&mut pass, pipes, &gpu.body, body_xform, shading);
+            for inst in cars {
+                if inst.hidden {
+                    continue;
+                }
+                let Some(Some(gpu)) = car_list.get(inst.handle.0) else {
+                    continue;
+                };
+                let wp = gpu.wheels;
+                let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
+                let body_xform = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
 
-            if inst.braking {
-                let bx = gpu.half_width * 0.62;
-                let by = gpu.rear_y_mid + body_lift;
-                let bz = gpu.rear_z_edge + 0.03;
-                for &side in &[-bx, bx] {
-                    let bm = inst
+                let wheel_specs = [
+                    (-wp.half_track, wp.radius_front, wp.front_z, wp.width_front, wp.radius_front, inst.steer_rad, true),
+                    (wp.half_track, wp.radius_front, wp.front_z, wp.width_front, wp.radius_front, inst.steer_rad, false),
+                    (-wp.half_track, wp.radius_rear, wp.rear_z, wp.width_rear, wp.radius_rear, 0.0, true),
+                    (wp.half_track, wp.radius_rear, wp.rear_z, wp.width_rear, wp.radius_rear, 0.0, false),
+                ];
+                for (wx, wy, wz, ww, wr, steer, is_left) in wheel_specs {
+                    let mut m = inst
                         .body_matrix
-                        .mul(Mat4::translation([side, by, bz]))
-                        .mul(Mat4::scale([0.36, 0.14, 1.0]));
-                    draw_tinted_quad(&mut pass, pipes, unit_quad, bm, [1.0, 0.12, 0.08, 0.85], [1.4, 0.15, 0.08], true);
+                        .mul(Mat4::translation([wx, wy, wz]))
+                        .mul(Mat4::rotation_y(steer));
+                    if is_left {
+                        m = m.mul(Mat4::rotation_y(std::f32::consts::PI));
+                    }
+                    let spin = if is_left { -inst.wheel_spin_rad } else { inst.wheel_spin_rad };
+                    m = m
+                        .mul(Mat4::rotation_x(spin))
+                        .mul(Mat4::scale([ww, wr, wr]));
+                    draw_gpu_mesh(&mut pass, pipes, unit_wheel, m, shading, &mut stats);
+                }
+
+                draw_gpu_mesh(&mut pass, pipes, &gpu.body, body_xform, shading, &mut stats);
+
+                if inst.braking {
+                    let bx = gpu.half_width * 0.62;
+                    let by = gpu.rear_y_mid + body_lift;
+                    let bz = gpu.rear_z_edge + 0.03;
+                    for &side in &[-bx, bx] {
+                        let bm = inst
+                            .body_matrix
+                            .mul(Mat4::translation([side, by, bz]))
+                            .mul(Mat4::scale([0.36, 0.14, 1.0]));
+                        draw_tinted_quad(&mut pass, pipes, unit_quad, bm, [1.0, 0.12, 0.08, 0.85], [1.4, 0.15, 0.08], true);
+                        stats.draw_calls += 1;
+                        stats.triangles += 2;
+                    }
+                }
+            }
+
+            if !particles.is_empty() {
+                let right = [view.0[0], view.0[4], view.0[8]];
+                let up = [view.0[1], view.0[5], view.0[9]];
+                let fwd = [view.0[2], view.0[6], view.0[10]];
+                for p in particles {
+                    let s = p.size;
+                    let m = Mat4::from_cols(
+                        [right[0] * s, right[1] * s, right[2] * s, 0.0],
+                        [up[0] * s, up[1] * s, up[2] * s, 0.0],
+                        [fwd[0] * s, fwd[1] * s, fwd[2] * s, 0.0],
+                        [p.pos[0], p.pos[1], p.pos[2], 1.0],
+                    );
+                    draw_tinted_quad(&mut pass, pipes, unit_quad, m, p.color, [0.0; 3], false);
+                    stats.draw_calls += 1;
+                    stats.triangles += 2;
+                }
+            }
+
+            if !used_scale_rt {
+                hud.draw(&mut pass, hud_verts, width, height);
+                if hud_verts > 0 {
+                    stats.draw_calls += 1;
+                    stats.triangles += hud_verts / 3;
                 }
             }
         }
 
-        // Draw billboarded tire smoke / dust particles.
-        if !particles.is_empty() {
-            let right = [view.0[0], view.0[4], view.0[8]];
-            let up = [view.0[1], view.0[5], view.0[9]];
-            let fwd = [view.0[2], view.0[6], view.0[10]];
-            for p in particles {
-                let s = p.size;
-                let m = Mat4::from_cols(
-                    [right[0] * s, right[1] * s, right[2] * s, 0.0],
-                    [up[0] * s, up[1] * s, up[2] * s, 0.0],
-                    [fwd[0] * s, fwd[1] * s, fwd[2] * s, 0.0],
-                    [p.pos[0], p.pos[1], p.pos[2], 1.0],
-                );
-                draw_tinted_quad(&mut pass, pipes, unit_quad, m, p.color, [0.0; 3], false);
+        if let Some(stex) = scale_tex {
+            let mut out_pass = self
+                .gpu
+                .begin_pass(target, PassAction::clear([0.0, 0.0, 0.0, 1.0]));
+            out_pass.set_pipeline(self.pipes.blit);
+            out_pass.set_uniform(
+                0,
+                &BlitUniforms {
+                    params: [if flip_v { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                },
+            );
+            out_pass.set_bindings(&Bindings {
+                textures: &[stex],
+                ..Default::default()
+            });
+            out_pass.draw(0, 3, 1);
+            stats.draw_calls += 1;
+            stats.triangles += 1;
+            self.hud.draw(&mut out_pass, hud_verts, width, height);
+            if hud_verts > 0 {
+                stats.draw_calls += 1;
+                stats.triangles += hud_verts / 3;
             }
         }
 
-        hud.draw(&mut pass, hud_verts, width, height);
+        stats
     }
 
     pub fn render_race_to_ppm<F>(
@@ -621,8 +803,9 @@ fn make_frame_uniforms(
     is_course: bool,
     fog: (f32, f32),
     shading: ShadingMode,
+    env: EnvironmentStyle,
 ) -> FrameUniforms {
-    let sun = normalize([-0.48, 0.78, -0.40]);
+    let sun = normalize(env.sun_dir);
     let mode_i = match shading {
         ShadingMode::Textured => 0,
         ShadingMode::Clay | ShadingMode::Wireframe => 1,
@@ -632,16 +815,23 @@ fn make_frame_uniforms(
         view_proj: vp.0,
         eye_pos: [eye[0], eye[1], eye[2], 0.0],
         sun_dir: [sun[0], sun[1], sun[2], 0.0],
-        fog_range: [fog.0, fog.1, 0.0, 0.0],
+        fog_range: [fog.0, fog.1, env.fog_max, 0.0],
+        fog_color: [env.fog_color[0], env.fog_color[1], env.fog_color[2], 0.0],
         params: [mode_i, i32::from(is_course), 0, 0],
     }
 }
 
-fn draw_sky(pass: &mut Pass<'_>, pipes: &Pipelines, is_day_sky: bool, is_showroom: bool) {
+fn draw_sky(
+    pass: &mut Pass<'_>,
+    pipes: &Pipelines,
+    is_day_sky: bool,
+    is_showroom: bool,
+    env: EnvironmentStyle,
+) {
     let u = if is_day_sky {
         SkyUniforms {
-            top: [0.16, 0.44, 0.86, 1.0],
-            bottom_horizon: [0.82, 0.90, 0.98, 0.44],
+            top: [env.sky_top[0], env.sky_top[1], env.sky_top[2], 1.0],
+            bottom_horizon: [env.sky_bottom[0], env.sky_bottom[1], env.sky_bottom[2], 0.44],
         }
     } else if is_showroom {
         SkyUniforms {
@@ -665,8 +855,11 @@ fn draw_gpu_mesh(
     mesh: &GpuMesh,
     model: Mat4,
     shading: ShadingMode,
+    stats: &mut FrameStats,
 ) {
     let wire = shading == ShadingMode::Wireframe;
+    let mut cur_pipe = PipelineId::INVALID;
+    let mut cur_tex = TextureId::INVALID;
     for d in &mesh.draws {
         let pipe = if wire {
             pipes.mesh_wire
@@ -680,13 +873,20 @@ fn draw_gpu_mesh(
         } else {
             pipes.white_tex
         };
-        pass.set_pipeline(pipe);
-        pass.set_bindings(&Bindings {
-            vertex_buffers: &[mesh.vbo],
-            index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
-            textures: &[tex],
-            ..Default::default()
-        });
+        if pipe != cur_pipe {
+            pass.set_pipeline(pipe);
+            cur_pipe = pipe;
+            cur_tex = TextureId::INVALID;
+        }
+        if tex != cur_tex {
+            pass.set_bindings(&Bindings {
+                vertex_buffers: &[mesh.vbo],
+                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                textures: &[tex],
+                ..Default::default()
+            });
+            cur_tex = tex;
+        }
         pass.set_uniform(
             1,
             &DrawUniforms {
@@ -698,6 +898,8 @@ fn draw_gpu_mesh(
             },
         );
         pass.draw_indexed(d.index_offset as u32, d.index_count, 1);
+        stats.draw_calls += 1;
+        stats.triangles += d.index_count / 3;
     }
 }
 
@@ -737,6 +939,9 @@ fn draw_tinted_quad(
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        if let Some((rt, _, _)) = self.scale_rt.take() {
+            self.gpu.destroy_render_target(rt);
+        }
         if let Some((m, _, _)) = self.viewer_scene.take() {
             m.destroy(&mut self.gpu);
         }
@@ -982,6 +1187,12 @@ fn upload_rgba_texture(
     clamp_t: bool,
     mipmaps: bool,
 ) -> TextureId {
+    let mip_filter = if mipmaps {
+        // Bilinear-mipmap on GLES cuts Mali-G31 texture fetch bandwidth in half vs trilinear.
+        Some(if gpu.caps().is_gles { Filter::Nearest } else { Filter::Linear })
+    } else {
+        None
+    };
     gpu.create_texture(&TextureDesc {
         width: w,
         height: h,
@@ -989,7 +1200,7 @@ fn upload_rgba_texture(
         sampler: SamplerDesc {
             min_filter: Filter::Linear,
             mag_filter: Filter::Linear,
-            mip_filter: if mipmaps { Some(Filter::Linear) } else { None },
+            mip_filter,
             wrap_u: if clamp_s { Wrap::ClampToEdge } else { Wrap::Repeat },
             wrap_v: if clamp_t { Wrap::ClampToEdge } else { Wrap::Repeat },
         },

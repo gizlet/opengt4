@@ -1,40 +1,42 @@
 //! Single-draw-call 2D HUD & menu renderer (pixel coordinates, origin top-left).
-//! Uses an embedded 5×7 bitmap font so zero external font files are needed on
-//! macOS or ARM64 handhelds.
+//! Uses `game_kit_host::font::FontAtlas` (dynamic CJK + Latin TTF glyph cache
+//! discovering `$GIZLET_FONT_DIR` first, with embedded 8×8 ASCII fallback) and
+//! its solid white corner texel so all shapes and text batch into 1 draw call.
 
 use game_kit_gfx::{
-    slice_as_bytes, Bindings, BlendState, BufferDesc, BufferId, BufferKind, BufferUsage, CullMode,
-    DepthState, GfxDevice, Pass, PipelineDesc, PipelineId, Primitive, ShaderId, VertexAttr,
-    VertexBufferLayout, VertexFormat, VertexStep,
+    slice_as_bytes, upload_font_atlas_dirty, Bindings, BlendState, BufferDesc, BufferId,
+    BufferKind, BufferUsage, CullMode, DepthState, Filter, GfxDevice, Pass, PipelineDesc,
+    PipelineId, Primitive, SamplerDesc, ShaderId, TextureDesc, TextureFormat, TextureId,
+    TextureMip, VertexAttr, VertexBufferLayout, VertexFormat, VertexStep, Wrap,
 };
+use game_kit_host::font::{FontAtlas, FontConfig};
 
 use crate::shader::{HudUniforms, HUD};
 
-/// Batched 2D vertex stream (`x, y, r, g, b, a` = 6 floats per vertex).
+const FLOATS_PER_VERT: usize = 8; // x, y, u, v, r, g, b, a
+
+/// Batched 2D vertex stream (`x, y, u, v, r, g, b, a` = 8 floats per vertex).
 pub struct Hud2D {
     verts: Vec<f32>,
     vbo: BufferId,
+    vbo_cap_bytes: usize,
     shader: ShaderId,
     pipe: PipelineId,
+    atlas: FontAtlas,
+    atlas_tex: TextureId,
+    white_uv: (f32, f32),
 }
 
 impl Hud2D {
-    pub fn new(gpu: &mut GfxDevice) -> Result<Self, String> {
+    pub fn new(gpu: &mut GfxDevice, font_cfg: &FontConfig) -> Result<Self, String> {
         let shader = gpu.create_shader(&HUD)?;
         let layout = [VertexBufferLayout {
-            stride: (6 * std::mem::size_of::<f32>()) as u32,
+            stride: (FLOATS_PER_VERT * std::mem::size_of::<f32>()) as u32,
             step: VertexStep::PerVertex,
             attrs: &[
-                VertexAttr {
-                    location: 0,
-                    offset: 0,
-                    format: VertexFormat::Float2,
-                },
-                VertexAttr {
-                    location: 1,
-                    offset: 8,
-                    format: VertexFormat::Float4,
-                },
+                VertexAttr { location: 0, offset: 0, format: VertexFormat::Float2 },
+                VertexAttr { location: 1, offset: 8, format: VertexFormat::Float2 },
+                VertexAttr { location: 2, offset: 16, format: VertexFormat::Float4 },
             ],
         }];
         let pipe = gpu.create_pipeline(&PipelineDesc {
@@ -48,28 +50,74 @@ impl Hud2D {
             label: "hud2d",
             ..Default::default()
         })?;
+        let init_cap = 65_536 * std::mem::size_of::<f32>();
         let vbo = gpu.create_buffer(&BufferDesc {
             kind: BufferKind::Vertex,
             usage: BufferUsage::Stream,
-            size: 65_536 * std::mem::size_of::<f32>(),
+            size: init_cap,
             data: None,
             label: "hud2d_vbo",
         })?;
+        let mut atlas = FontAtlas::from_config(font_cfg);
+        let (aw, ah) = atlas.atlas_dims();
+        let init_rgba = atlas.initial_rgba();
+        let _ = atlas.take_dirty_rows();
+        let filter = if atlas.is_ttf() { Filter::Linear } else { Filter::Nearest };
+        let atlas_tex = gpu.create_texture(&TextureDesc {
+            width: aw as u32,
+            height: ah as u32,
+            format: TextureFormat::Rgba8,
+            sampler: SamplerDesc {
+                min_filter: filter,
+                mag_filter: filter,
+                mip_filter: None,
+                wrap_u: Wrap::ClampToEdge,
+                wrap_v: Wrap::ClampToEdge,
+            },
+            mips: &[TextureMip {
+                width: aw as u32,
+                height: ah as u32,
+                data: &init_rgba,
+            }],
+            generate_mipmaps: false,
+            label: "hud2d_font_atlas",
+        })?;
+        let white_uv = atlas.white_uv();
         Ok(Self {
             verts: Vec::with_capacity(65_536),
             vbo,
+            vbo_cap_bytes: init_cap,
             shader,
             pipe,
+            atlas,
+            atlas_tex,
+            white_uv,
         })
     }
 
+    pub fn font_name(&self) -> &str {
+        self.atlas.font_name()
+    }
+
+    pub fn is_ttf(&self) -> bool {
+        self.atlas.is_ttf()
+    }
+
     pub fn clear(&mut self) {
+        self.atlas.begin_frame();
         self.verts.clear();
     }
 
     #[inline]
+    fn push_uv(&mut self, x: f32, y: f32, u: f32, v: f32, c: [f32; 4]) {
+        self.verts
+            .extend_from_slice(&[x, y, u, v, c[0], c[1], c[2], c[3]]);
+    }
+
+    #[inline]
     fn push(&mut self, x: f32, y: f32, c: [f32; 4]) {
-        self.verts.extend_from_slice(&[x, y, c[0], c[1], c[2], c[3]]);
+        let (u, v) = self.white_uv;
+        self.push_uv(x, y, u, v, c);
     }
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: [f32; 4]) {
@@ -132,6 +180,7 @@ impl Hud2D {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn arc_ring(
         &mut self,
         cx: f32,
@@ -163,53 +212,81 @@ impl Hud2D {
         }
     }
 
-    pub fn text_width(s: &str, scale: f32) -> f32 {
-        let chars = s.chars().count();
-        if chars == 0 {
-            0.0
+    #[inline]
+    fn map_scale(&self, scale: f32) -> f32 {
+        // Legacy UI coordinates were tuned for a 5×7 font (7 px cap height per scale unit).
+        if self.atlas.is_ttf() {
+            (scale * 0.72).max(0.5)
         } else {
-            (chars as f32 * 6.0 - 1.0) * scale
+            (scale * 0.86).max(0.5)
         }
     }
 
-    pub fn text(&mut self, s: &str, mut x: f32, y: f32, scale: f32, c: [f32; 4]) {
-        for ch in s.chars() {
-            let bits = glyph_5x7(ch);
-            for (row, &mask) in bits.iter().enumerate() {
-                if mask == 0 {
-                    continue;
-                }
-                for col in 0..5 {
-                    if (mask & (1 << (4 - col))) != 0 {
-                        self.rect(x + col as f32 * scale, y + row as f32 * scale, scale, scale, c);
-                    }
-                }
-            }
-            x += 6.0 * scale;
+    pub fn text_width(&self, s: &str, scale: f32) -> f32 {
+        self.atlas.measure_text(s, self.map_scale(scale))
+    }
+
+    pub fn truncate_text(&self, s: &str, scale: f32, max_px: f32) -> String {
+        self.atlas.truncate_to_width(s, self.map_scale(scale), max_px)
+    }
+
+    pub fn text(&mut self, s: &str, x: f32, y: f32, scale: f32, c: [f32; 4]) {
+        if s.is_empty() || c[3] <= 0.001 {
+            return;
         }
+        let fs = self.map_scale(scale);
+        let y_off = if self.atlas.is_ttf() { -scale * 1.1 } else { 0.0 };
+        let verts = &mut self.verts;
+        self.atlas
+            .layout_text(x, y + y_off, fs, s, |x0, y0, x1, y1, u0, v0, u1, v1| {
+                verts.extend_from_slice(&[
+                    x0, y0, u0, v0, c[0], c[1], c[2], c[3],
+                    x1, y0, u1, v0, c[0], c[1], c[2], c[3],
+                    x1, y1, u1, v1, c[0], c[1], c[2], c[3],
+                    x0, y0, u0, v0, c[0], c[1], c[2], c[3],
+                    x1, y1, u1, v1, c[0], c[1], c[2], c[3],
+                    x0, y1, u0, v1, c[0], c[1], c[2], c[3],
+                ]);
+            });
     }
 
     pub fn text_shadow(&mut self, s: &str, x: f32, y: f32, scale: f32, c: [f32; 4]) {
-        let off = (scale * 0.65).max(1.0);
-        self.text(s, x + off, y + off, scale, [0.0, 0.0, 0.0, c[3] * 0.78]);
+        let off = (scale * 0.55).clamp(1.0, 3.0);
+        self.text(s, x + off, y + off, scale, [0.0, 0.0, 0.0, c[3] * 0.80]);
         self.text(s, x, y, scale, c);
     }
 
     pub fn text_center(&mut self, s: &str, cx: f32, y: f32, scale: f32, c: [f32; 4]) {
-        let w = Self::text_width(s, scale);
+        let w = self.text_width(s, scale);
         self.text_shadow(s, cx - w * 0.5, y, scale, c);
     }
 
     pub fn text_right(&mut self, s: &str, rx: f32, y: f32, scale: f32, c: [f32; 4]) {
-        let w = Self::text_width(s, scale);
+        let w = self.text_width(s, scale);
         self.text_shadow(s, rx - w, y, scale, c);
     }
 
-    /// Upload queued HUD vertices before starting a render pass; returns vertex count to draw.
+    /// Upload dirty font atlas rows and queued HUD vertices before starting a render pass.
     pub fn upload(&mut self, gpu: &mut GfxDevice) -> u32 {
-        let count = (self.verts.len() / 6) as u32;
+        upload_font_atlas_dirty(gpu, &mut self.atlas, self.atlas_tex);
+        let count = (self.verts.len() / FLOATS_PER_VERT) as u32;
         if count > 0 {
-            gpu.update_buffer(self.vbo, slice_as_bytes(&self.verts));
+            let bytes = slice_as_bytes(&self.verts);
+            if bytes.len() > self.vbo_cap_bytes {
+                let next_cap = bytes.len().next_power_of_two().max(self.vbo_cap_bytes * 2);
+                gpu.destroy_buffer(self.vbo);
+                if let Ok(buf) = gpu.create_buffer(&BufferDesc {
+                    kind: BufferKind::Vertex,
+                    usage: BufferUsage::Stream,
+                    size: next_cap,
+                    data: None,
+                    label: "hud2d_vbo",
+                }) {
+                    self.vbo = buf;
+                    self.vbo_cap_bytes = next_cap;
+                }
+            }
+            gpu.update_buffer(self.vbo, bytes);
         }
         self.verts.clear();
         count
@@ -229,6 +306,7 @@ impl Hud2D {
         );
         pass.set_bindings(&Bindings {
             vertex_buffers: &[self.vbo],
+            textures: &[self.atlas_tex],
             ..Default::default()
         });
         pass.draw(0, vertex_count, 1);
@@ -236,77 +314,12 @@ impl Hud2D {
 
     pub fn destroy(&mut self, gpu: &mut GfxDevice) {
         gpu.destroy_buffer(self.vbo);
+        gpu.destroy_texture(self.atlas_tex);
         gpu.destroy_pipeline(self.pipe);
         gpu.destroy_shader(self.shader);
         self.vbo = BufferId::INVALID;
+        self.atlas_tex = TextureId::INVALID;
         self.pipe = PipelineId::INVALID;
         self.shader = ShaderId::INVALID;
-    }
-}
-
-/// Crisp 5×7 uppercase-folded bitmap font (7 rows, MSB = left column).
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08],
-        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
-        ';' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x04, 0x08],
-        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        '\\' => [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
-        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
-        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
-        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
-        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-        '\'' | '`' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
-        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
-        '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
-        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
-        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        '*' => [0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00],
-        _ => [0x00; 7],
     }
 }

@@ -9,3 +9,6 @@ repository.workspace = true
 game-kit-gfx.workspace = true
 game-kit-host.workspace = true
 opengt4-formats.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+game-kit-host = { workspace = true, features = ["evdev"] }

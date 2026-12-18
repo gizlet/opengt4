@@ -19,6 +19,187 @@ pub struct DecodedAudio {
     pub samples: Vec<i16>,
 }
 
+/// On-demand streaming decoder for PS2 `.ads` (`SShd` + `SSbd`) files.
+/// Keeps only the compact raw ADPCM bytes in memory (~4× smaller than decoded PCM)
+/// and decodes one interleaved chunk at a time with seamless looping.
+pub struct AdsStream {
+    data: Vec<u8>,
+    body_start: usize,
+    body_end: usize,
+    codec: u32,
+    pub sample_rate: u32,
+    pub channels: usize,
+    block_stride: usize,
+    blocks_per_chunk: usize,
+    chunk_bytes: usize,
+    chunk_cursor: usize,
+    num_chunks: usize,
+    s1: [f64; 2],
+    s2: [f64; 2],
+    ch_buf: [Vec<i16>; 2],
+    cur_pcm: Vec<[f32; 2]>,
+    cur_pos: f64,
+    prev_frame: [f32; 2],
+    pub looping: bool,
+    pub finished: bool,
+}
+
+impl AdsStream {
+    pub fn from_bytes(data: Vec<u8>, looping: bool) -> Result<Self> {
+        if data.len() < 40 || &data[0..4] != SSHD_MAGIC {
+            return Err(Error::Format("invalid SShd header".to_string()));
+        }
+        let hdr_size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        let codec = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        let sample_rate = u32::from_le_bytes(data[12..16].try_into().unwrap());
+        let channels = u32::from_le_bytes(data[16..20].try_into().unwrap()).clamp(1, 2) as usize;
+        let interleave = u32::from_le_bytes(data[20..24].try_into().unwrap()) as usize;
+        if codec != 0x10 && codec != 0x01 {
+            return Err(Error::Format(format!("unsupported ADS codec {codec:#x}")));
+        }
+        if !(8000..=96_000).contains(&sample_rate) {
+            return Err(Error::Format(format!("invalid ADS sample rate {sample_rate}")));
+        }
+        let body_hdr = 8 + hdr_size;
+        if body_hdr + 8 > data.len() || &data[body_hdr..body_hdr + 4] != SSBD_MAGIC {
+            return Err(Error::Format("missing SSbd chunk".to_string()));
+        }
+        let body_len = u32::from_le_bytes(data[body_hdr + 4..body_hdr + 8].try_into().unwrap()) as usize;
+        let body_start = body_hdr + 8;
+        let body_end = (body_start + body_len).min(data.len());
+        let block_stride = if interleave >= 16 && interleave % 16 == 0 {
+            interleave
+        } else {
+            16
+        };
+        let blocks_per_chunk = block_stride / 16;
+        let chunk_bytes = if codec == 0x01 {
+            (channels * 2 * 1024).max(4)
+        } else {
+            (block_stride * channels).max(16)
+        };
+        let num_chunks = (body_end.saturating_sub(body_start)) / chunk_bytes;
+        Ok(Self {
+            data,
+            body_start,
+            body_end,
+            codec,
+            sample_rate,
+            channels,
+            block_stride,
+            blocks_per_chunk,
+            chunk_bytes,
+            chunk_cursor: 0,
+            num_chunks,
+            s1: [0.0; 2],
+            s2: [0.0; 2],
+            ch_buf: [
+                Vec::with_capacity(blocks_per_chunk * 28),
+                Vec::with_capacity(blocks_per_chunk * 28),
+            ],
+            cur_pcm: Vec::with_capacity(blocks_per_chunk * 28),
+            cur_pos: 0.0,
+            prev_frame: [0.0; 2],
+            looping,
+            finished: num_chunks == 0,
+        })
+    }
+
+    pub fn raw_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    fn rewind(&mut self) {
+        self.chunk_cursor = 0;
+        self.s1 = [0.0; 2];
+        self.s2 = [0.0; 2];
+    }
+
+    fn decode_next_chunk(&mut self) -> bool {
+        if self.num_chunks == 0 {
+            self.finished = true;
+            return false;
+        }
+        if self.chunk_cursor >= self.num_chunks {
+            if self.looping {
+                self.rewind();
+            } else {
+                self.finished = true;
+                return false;
+            }
+        }
+        let body = &self.data[self.body_start..self.body_end];
+        let base = self.chunk_cursor * self.chunk_bytes;
+        self.chunk_cursor += 1;
+        self.cur_pcm.clear();
+        if self.codec == 0x01 {
+            let step = self.channels * 2;
+            let slice = &body[base..(base + self.chunk_bytes).min(body.len())];
+            for fr in slice.chunks_exact(step) {
+                let l = i16::from_le_bytes([fr[0], fr[1]]) as f32 / 32768.0;
+                let r = if self.channels == 2 {
+                    i16::from_le_bytes([fr[2], fr[3]]) as f32 / 32768.0
+                } else {
+                    l
+                };
+                self.cur_pcm.push([l, r]);
+            }
+        } else {
+            let mut end_flag = false;
+            for c in 0..self.channels {
+                self.ch_buf[c].clear();
+                let c_base = base + c * self.block_stride;
+                for bi in 0..self.blocks_per_chunk {
+                    let blk = &body[c_base + bi * 16..c_base + bi * 16 + 16];
+                    if decode_vag_block(blk, &mut self.s1[c], &mut self.s2[c], &mut self.ch_buf[c]) {
+                        end_flag = true;
+                    }
+                }
+            }
+            let n = self.ch_buf[0].len();
+            for i in 0..n {
+                let l = self.ch_buf[0][i] as f32 / 32768.0;
+                let r = if self.channels == 2 {
+                    self.ch_buf[1][i] as f32 / 32768.0
+                } else {
+                    l
+                };
+                self.cur_pcm.push([l, r]);
+            }
+            if end_flag {
+                self.chunk_cursor = self.num_chunks;
+            }
+        }
+        !self.cur_pcm.is_empty()
+    }
+
+    /// Return the next resampled stereo frame in `[-1.0, 1.0]` at `dst_rate` Hz.
+    #[inline]
+    pub fn next_stereo_frame(&mut self, dst_rate: u32) -> [f32; 2] {
+        if self.finished {
+            return [0.0; 2];
+        }
+        while (self.cur_pos as usize) >= self.cur_pcm.len() {
+            if let Some(&last) = self.cur_pcm.last() {
+                self.prev_frame = last;
+            }
+            self.cur_pos -= self.cur_pcm.len() as f64;
+            if self.cur_pos < 0.0 {
+                self.cur_pos = 0.0;
+            }
+            if !self.decode_next_chunk() {
+                return [0.0; 2];
+            }
+        }
+        let idx = self.cur_pos as usize;
+        let frac = (self.cur_pos - idx as f64) as f32;
+        let a = if idx == 0 { self.prev_frame } else { self.cur_pcm[idx - 1] };
+        let b = self.cur_pcm[idx];
+        self.cur_pos += self.sample_rate as f64 / dst_rate.max(8000) as f64;
+        [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]
+    }
+}
+
 /// Decode a PS2 `.ads` (`SShd` + `SSbd`) stream into interleaved PCM16.
 /// `max_seconds` caps decoding duration so loading large streaming BGM files stays fast.
 pub fn decode_ads(data: &[u8], max_seconds: Option<f32>) -> Result<DecodedAudio> {

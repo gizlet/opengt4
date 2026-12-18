@@ -67,6 +67,21 @@ impl AiDifficulty {
             Self::Hard => "HARD",
         }
     }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Easy => "easy",
+            Self::Normal => "normal",
+            Self::Hard => "hard",
+        }
+    }
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "easy" => Some(Self::Easy),
+            "normal" => Some(Self::Normal),
+            "hard" => Some(Self::Hard),
+            _ => None,
+        }
+    }
     pub fn skill_range(self) -> (f32, f32) {
         match self {
             Self::Easy => (0.74, 0.85),
@@ -109,6 +124,23 @@ impl RaceCameraMode {
             Self::Bumper => "BUMPER",
         }
     }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chase => "chase",
+            Self::ChaseFar => "chase_far",
+            Self::Hood => "hood",
+            Self::Bumper => "bumper",
+        }
+    }
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "chase" => Some(Self::Chase),
+            "chase_far" | "chasefar" => Some(Self::ChaseFar),
+            "hood" => Some(Self::Hood),
+            "bumper" => Some(Self::Bumper),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +168,8 @@ pub struct SimParticle {
 pub struct RaceEvents {
     pub countdown_tick: Option<u8>, // 3, 2, 1, 0 (GO)
     pub player_lap_completed: bool,
+    pub last_completed_lap: Option<f32>,
+    pub new_course_record: bool,
     pub player_finished: bool,
     pub player_shifted: bool,
     pub player_impact: f32,
@@ -168,9 +202,11 @@ pub struct Racer {
 
 pub struct RaceCamera {
     pub mode: RaceCameraMode,
+    pub look_back: bool,
     pub eye: Vec3,
     pub target: Vec3,
     pub fov_deg: f32,
+    was_look_back: bool,
     initialized: bool,
 }
 
@@ -178,9 +214,11 @@ impl Default for RaceCamera {
     fn default() -> Self {
         Self {
             mode: RaceCameraMode::Chase,
+            look_back: false,
             eye: [0.0, 2.0, -5.0],
             target: [0.0, 0.8, 4.0],
             fov_deg: 52.0,
+            was_look_back: false,
             initialized: false,
         }
     }
@@ -192,11 +230,12 @@ impl RaceCamera {
         self.eye = eye;
         self.target = target;
         self.fov_deg = fov;
+        self.was_look_back = self.look_back;
         self.initialized = true;
     }
 
     pub fn update(&mut self, dt: f32, car: &CarState) {
-        if !self.initialized {
+        if !self.initialized || self.look_back != self.was_look_back {
             self.snap_to(car);
             return;
         }
@@ -217,7 +256,12 @@ impl RaceCamera {
     }
 
     fn desired(&self, car: &CarState) -> (Vec3, Vec3, f32) {
-        let fwd = car.forward();
+        let raw_fwd = car.forward();
+        let fwd = if self.look_back {
+            [-raw_fwd[0], -raw_fwd[1], -raw_fwd[2]]
+        } else {
+            raw_fwd
+        };
         let speed_k = (car.speed_mps / 75.0).clamp(0.0, 1.0);
         match self.mode {
             RaceCameraMode::Chase => {
@@ -293,6 +337,11 @@ pub struct RaceSession {
     last_countdown_int: i32,
     pub banner_timer: f32,
     pub banner_text: String,
+    pub course_record: Option<f32>,
+    pub new_record_this_race: bool,
+    pub last_lap_delta: Option<f32>,
+    pub last_lap_was_record: bool,
+    pub lap_delta_timer: f32,
     pub racers: Vec<Racer>,
     pub player_idx: usize,
     pub camera: RaceCamera,
@@ -391,6 +440,11 @@ impl RaceSession {
             last_countdown_int: last_ci,
             banner_timer: 0.0,
             banner_text: String::new(),
+            course_record: None,
+            new_record_this_race: false,
+            last_lap_delta: None,
+            last_lap_was_record: false,
+            lap_delta_timer: 0.0,
             racers,
             player_idx,
             camera,
@@ -403,6 +457,42 @@ impl RaceSession {
 
     pub fn player(&self) -> &Racer {
         &self.racers[self.player_idx]
+    }
+
+    /// Seed the persisted all-time best lap for this course so the HUD displays it from lap 1
+    /// and computes live lap deltas against it.
+    pub fn set_initial_best_lap(&mut self, sec: Option<f32>) {
+        let valid = sec.filter(|v| v.is_finite() && *v > 1.0);
+        self.course_record = valid;
+        if let Some(p) = self.racers.get_mut(self.player_idx) {
+            p.best_lap = match (p.best_lap, valid) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+    }
+
+    /// Estimated signed time gap in seconds to the nearest reference car:
+    /// - When trailing (`rank > 1`), returns `Some((rank - 1, +gap_sec))` (behind the car ahead).
+    /// - When leading (`rank == 1`), returns `Some((2, -gap_sec))` (ahead of P2).
+    pub fn gap_to_ahead_seconds(&self, idx: usize) -> Option<(usize, f32)> {
+        if self.racers.len() < 2 || idx >= self.racers.len() || self.race_clock < 0.75 {
+            return None;
+        }
+        let me = &self.racers[idx];
+        let (target_rank, sign) = if me.rank > 1 {
+            (me.rank - 1, 1.0f32)
+        } else {
+            (2, -1.0f32)
+        };
+        let other = self.racers.iter().find(|r| r.rank == target_rank)?;
+        let gap = if me.finished && other.finished {
+            (me.finish_time - other.finish_time).abs()
+        } else {
+            let ref_speed = me.state.speed_mps.max(other.state.speed_mps).max(18.0);
+            (other.total_progress - me.total_progress).abs() / ref_speed
+        };
+        Some((target_rank, sign * gap.clamp(0.0, 99.99)))
     }
 
     pub fn reset_player(&mut self) {
@@ -430,7 +520,7 @@ impl RaceSession {
             r.total_progress = -((i as f32) * 7.5 + 4.0);
             r.lap = 1;
             r.lap_time = 0.0;
-            r.best_lap = None;
+            r.best_lap = if r.is_player { self.course_record } else { None };
             r.total_time = 0.0;
             r.finished = false;
             r.finish_time = 0.0;
@@ -442,6 +532,11 @@ impl RaceSession {
         self.particles.clear();
         self.race_clock = 0.0;
         self.banner_timer = 0.0;
+        self.new_record_this_race = false;
+        self.last_lap_delta = None;
+        self.last_lap_was_record = false;
+        self.lap_delta_timer = 0.0;
+        self.camera.look_back = false;
         if self.mode == RaceMode::FreeRun {
             self.phase = RacePhase::Racing;
             self.countdown = 0.0;
@@ -464,6 +559,9 @@ impl RaceSession {
         let dt = dt.clamp(0.0, 0.06);
         if self.banner_timer > 0.0 {
             self.banner_timer = (self.banner_timer - dt).max(0.0);
+        }
+        if self.lap_delta_timer > 0.0 {
+            self.lap_delta_timer = (self.lap_delta_timer - dt).max(0.0);
         }
 
         let locked = match self.phase {
@@ -602,12 +700,26 @@ impl RaceSession {
                     1 + (self.racers[i].total_progress / track_len).floor().max(0.0) as u32;
                 if new_lap > self.racers[i].lap && self.racers[i].lap_time > 5.0 {
                     let lt = self.racers[i].lap_time;
-                    self.racers[i].best_lap =
-                        Some(self.racers[i].best_lap.map_or(lt, |b| b.min(lt)));
+                    let prev_best = self.racers[i].best_lap.or(if is_player {
+                        self.course_record
+                    } else {
+                        None
+                    });
+                    self.racers[i].best_lap = Some(prev_best.map_or(lt, |b| b.min(lt)));
                     self.racers[i].lap_time = 0.0;
                     self.racers[i].lap = new_lap;
                     if is_player {
                         events.player_lap_completed = true;
+                        events.last_completed_lap = Some(lt);
+                        let is_record = prev_best.is_none_or(|pb| lt < pb);
+                        self.last_lap_delta = prev_best.map(|pb| lt - pb);
+                        self.last_lap_was_record = is_record;
+                        self.lap_delta_timer = 4.5;
+                        self.course_record = Some(self.course_record.map_or(lt, |b| b.min(lt)));
+                        if is_record {
+                            events.new_course_record = true;
+                            self.new_record_this_race = true;
+                        }
                         if self.mode == RaceMode::ArcadeRace && new_lap > self.total_laps {
                             self.racers[i].finished = true;
                             self.racers[i].finish_time = self.racers[i].total_time;
@@ -887,5 +999,84 @@ pub fn ordinal(rank: usize) -> String {
         2 => "2ND".to_string(),
         3 => "3RD".to_string(),
         n => format!("{n}TH"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_look_back_snaps_opposite_direction() {
+        let car = CarState::spawn([0.0, 0.0, 0.0], 0.0, true);
+        let fwd = car.forward();
+        let mut cam = RaceCamera::default();
+        cam.snap_to(&car);
+        let d_fwd = dot(sub(cam.target, cam.eye), fwd);
+        assert!(d_fwd > 1.0);
+
+        cam.look_back = true;
+        cam.update(0.016, &car);
+        let d_back = dot(sub(cam.target, cam.eye), fwd);
+        assert!(d_back < -1.0, "expected look_back to flip immediately");
+
+        cam.look_back = false;
+        cam.update(0.016, &car);
+        assert!(dot(sub(cam.target, cam.eye), fwd) > 1.0);
+    }
+
+    #[test]
+    fn race_session_gap_and_initial_best_lap() {
+        let runway = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+            min: [-200.0, 0.0, -200.0],
+            max: [200.0, 10.0, 200.0],
+        });
+        let specs = CarSpecs::derive("car_a", runway.bounds, Default::default());
+        let entries = vec![
+            RaceEntry {
+                car_id: "ai".into(),
+                display_name: "AI".into(),
+                paint_index: 0,
+                gpu_slot: 0,
+                specs,
+                is_player: false,
+            },
+            RaceEntry {
+                car_id: "pl".into(),
+                display_name: "PL".into(),
+                paint_index: 0,
+                gpu_slot: 0,
+                specs,
+                is_player: true,
+            },
+        ];
+        let mut sess = RaceSession::new(
+            "trk".into(),
+            "Track".into(),
+            runway,
+            RaceMode::ArcadeRace,
+            AiDifficulty::Normal,
+            3,
+            entries,
+            true,
+            true,
+            true,
+            true,
+        );
+        sess.set_initial_best_lap(Some(65.25));
+        assert_eq!(sess.player().best_lap, Some(65.25));
+
+        sess.race_clock = 5.0;
+        sess.racers[0].total_progress = 200.0;
+        sess.racers[0].rank = 1;
+        sess.racers[1].total_progress = 150.0;
+        sess.racers[1].rank = 2;
+        sess.racers[0].state.speed_mps = 25.0;
+        sess.racers[1].state.speed_mps = 20.0;
+        assert_eq!(sess.gap_to_ahead_seconds(1), Some((1, 2.0)));
+        assert_eq!(sess.gap_to_ahead_seconds(0), Some((2, -2.0)));
+
+        sess.restart(true);
+        assert_eq!(sess.player().best_lap, Some(65.25));
     }
 }

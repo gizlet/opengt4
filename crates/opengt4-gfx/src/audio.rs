@@ -2,7 +2,7 @@
 //! synthesis, tire screech, off-track gravel rumble, one-shot SFX, and optional
 //! decoded PS2 `.ads` BGM playback via SDL2 audio queue.
 
-use opengt4_formats::ads::DecodedAudio;
+use opengt4_formats::ads::AdsStream;
 
 pub const SAMPLE_RATE: u32 = 44_100;
 
@@ -49,8 +49,7 @@ pub struct AudioMixer {
     lp_eng: f32,
     limiter_phase: f32,
     tones: Vec<Tone>,
-    bgm: Option<DecodedAudio>,
-    bgm_pos: f64,
+    bgm: Option<AdsStream>,
     scratch: Vec<i16>,
 }
 
@@ -74,14 +73,12 @@ impl AudioMixer {
             limiter_phase: 0.0,
             tones: Vec::new(),
             bgm: None,
-            bgm_pos: 0.0,
             scratch: Vec::with_capacity(8192),
         }
     }
 
-    pub fn set_bgm(&mut self, audio: Option<DecodedAudio>) {
-        self.bgm = audio;
-        self.bgm_pos = 0.0;
+    pub fn set_bgm_stream(&mut self, stream: Option<AdsStream>) {
+        self.bgm = stream;
     }
 
     pub fn has_bgm(&self) -> bool {
@@ -228,20 +225,12 @@ impl AudioMixer {
                 t.remaining -= 1;
             }
 
-            // Optional decoded `.ads` BGM stream (looping).
+            // Optional streaming `.ads` BGM (chunk-decoded on demand, looping).
             if self.bgm_enabled {
-                if let Some(bgm) = &self.bgm {
-                    let ch = bgm.channels.max(1) as usize;
-                    let total_frames = bgm.samples.len() / ch;
-                    if total_frames > 0 {
-                        let idx = (self.bgm_pos as usize) % total_frames;
-                        let bl = bgm.samples[idx * ch] as f32 / 32768.0;
-                        let br = bgm.samples[idx * ch + (ch - 1)] as f32 / 32768.0;
-                        l += bl * 0.20;
-                        r += br * 0.20;
-                        let step = bgm.sample_rate as f64 / SAMPLE_RATE as f64;
-                        self.bgm_pos = (self.bgm_pos + step) % total_frames as f64;
-                    }
+                if let Some(bgm) = &mut self.bgm {
+                    let [bl, br] = bgm.next_stereo_frame(SAMPLE_RATE);
+                    l += bl * 0.22;
+                    r += br * 0.22;
                 }
             }
 

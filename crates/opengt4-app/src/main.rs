@@ -15,11 +15,13 @@ use opengt4_formats::math::{dot, length, sub, Aabb, Mat4};
 use opengt4_formats::mdls::{self, CarAsset, CourseAsset, SceneMesh};
 use opengt4_formats::runway::SurfaceKind;
 use opengt4_formats::AssetSource;
+use opengt4_gfx::font::FontConfig;
 use opengt4_gfx::gfx::{BackendPreference, GfxDevice};
+use opengt4_gfx::input::{Button, InputHost};
 use opengt4_gfx::sdl::*;
 use opengt4_gfx::{
-    AudioMixer, CarGpuHandle, CarRender, EngineAudioState, ParticleRender, Renderer, SfxEvent,
-    ShadingMode, SAMPLE_RATE,
+    AudioMixer, CarGpuHandle, CarRender, EngineAudioState, FrameStats, ParticleRender, Renderer,
+    SfxEvent, ShadingMode, SAMPLE_RATE,
 };
 use opengt4_pack::{self, PackMode, PackOptions};
 use opengt4_sim::physics::{CarSpecs, DriveInput};
@@ -27,7 +29,8 @@ use opengt4_sim::race::{RaceCameraMode, RaceMode, RacePhase, RaceSession};
 use opengt4_sim::{CameraMode, SimCatalog, ViewerCamera};
 
 use crate::ui::{
-    draw_race_hud, draw_showroom_ui, ShowroomUiState, PAUSE_ITEMS, SHOWROOM_ROWS,
+    draw_perf_overlay, draw_race_hud, draw_showroom_ui, PerfOverlay, ShowroomUiState, PAUSE_ITEMS,
+    SHOWROOM_ROWS,
 };
 
 fn main() {
@@ -76,6 +79,12 @@ GAME & VIEWER OPTIONS:
   --no-bgm                  Disable disc .ads BGM playback (keep engine SFX)
   --width <PX>              Viewport width (default: 1280)
   --height <PX>             Viewport height (default: 720)
+  --render-scale <0.5..1.0> Internal 3D scale (16px-aligned; HUD stays native)
+  --backend <MODE>          auto | gl | vk | vk-or-gl (default: auto)
+  --vsync <on|off>          Override swap interval (default: on)
+  --font <FILE>             Optional TTF/OTF/TTC override for HUD/CJK text
+  --fps                     Show live FPS / frame-time / draw-call overlay (toggle F3)
+  --bench <FRAMES>          Run uncapped 6-car race benchmark and print FPS/P99/DC stats
   --shading <MODE>          textured | clay | normals | wireframe (default: textured)
   --info                    Print disc, volume, directory, and SpecDB summary
   --list-cars               Print discovered car asset IDs
@@ -222,6 +231,12 @@ struct AppArgs {
     shading: Option<ShadingMode>,
     width: i32,
     height: i32,
+    render_scale: f32,
+    backend: BackendPreference,
+    vsync: Option<bool>,
+    font_path: Option<PathBuf>,
+    show_fps: bool,
+    bench_frames: Option<usize>,
     cam: Option<String>,
     orbit: Option<(f32, f32, f32)>,
     headless_stats: bool,
@@ -252,6 +267,12 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
         shading: None,
         width: 1280,
         height: 720,
+        render_scale: 1.0,
+        backend: BackendPreference::Auto,
+        vsync: None,
+        font_path: None,
+        show_fps: false,
+        bench_frames: None,
         cam: None,
         orbit: None,
         headless_stats: false,
@@ -340,6 +361,48 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
                     .map_err(|_| "invalid --height")?
                     .clamp(64, 4096);
             }
+            "--render-scale" => {
+                i += 1;
+                cfg.render_scale = args
+                    .get(i)
+                    .ok_or("--render-scale requires a float in 0.5..=1.0")?
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --render-scale")?
+                    .clamp(0.5, 1.0);
+            }
+            "--backend" => {
+                i += 1;
+                cfg.backend = match args.get(i).ok_or("--backend requires a value")?.as_str() {
+                    "auto" => BackendPreference::Auto,
+                    "gl" | "gles" => BackendPreference::Gl,
+                    "vk" | "vulkan" => BackendPreference::Vulkan,
+                    "vk-or-gl" | "vk_or_gl" => BackendPreference::VulkanOrGl,
+                    other => return Err(format!("unknown --backend: {other}")),
+                };
+            }
+            "--vsync" => {
+                i += 1;
+                cfg.vsync = Some(match args.get(i).ok_or("--vsync requires on|off")?.as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    other => return Err(format!("invalid --vsync: {other}")),
+                });
+            }
+            "--font" => {
+                i += 1;
+                cfg.font_path = Some(PathBuf::from(args.get(i).ok_or("--font requires a path")?));
+            }
+            "--fps" => cfg.show_fps = true,
+            "--bench" => {
+                i += 1;
+                cfg.bench_frames = Some(
+                    args.get(i)
+                        .ok_or("--bench requires a frame count")?
+                        .parse::<usize>()
+                        .map_err(|_| "invalid --bench frame count")?
+                        .clamp(10, 20_000),
+                );
+            }
             "--cam" => {
                 i += 1;
                 cfg.cam = Some(args.get(i).ok_or("--cam requires X,Y,Z,YAW,PITCH")?.clone());
@@ -424,6 +487,9 @@ fn run_app(args: &[String]) -> Result<(), String> {
     }
     if cfg.launch == LaunchMode::Viewer || cfg.headless_stats {
         return run_viewer(&source, &catalog, &cfg);
+    }
+    if let Some(frames) = cfg.bench_frames {
+        return run_bench(&source, &catalog, &cfg, frames);
     }
     if let Some(out_dir) = &cfg.test_drive {
         return run_test_drive(&source, &catalog, &cfg, out_dir);
@@ -568,9 +634,9 @@ fn load_bgm_track(
     let path = &catalog.bgm_tracks[idx % catalog.bgm_tracks.len()];
     // Decode up to 120s of the PS2 `.ads` track to keep RAM/startup snappy.
     if let Ok(bytes) = source.read_file(path) {
-        if let Ok(decoded) = ads::decode_ads(&bytes, Some(120.0)) {
+        if let Ok(stream) = ads::AdsStream::from_bytes(bytes, true) {
             let label = path.rsplit('/').next().unwrap_or(path).to_string();
-            mixer.set_bgm(Some(decoded));
+            mixer.set_bgm_stream(Some(stream));
             return Some(label);
         }
     }
@@ -616,7 +682,20 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
     let mut pause_sel = 0usize;
 
     let hidden = cfg.screenshot.is_some();
-    let (mut win, gpu) = open_window_and_gfx("opengt4", cfg.width, cfg.height, hidden)?;
+    let (mut win, gpu) = open_window_and_gfx(
+        "opengt4",
+        cfg.width,
+        cfg.height,
+        hidden,
+        cfg.backend,
+        cfg.vsync,
+    )?;
+    let mut input_host = InputHost::new();
+    let mut show_fps = cfg.show_fps;
+    let mut frame_ms_ring = [16.67f32; 120];
+    let mut frame_ms_idx = 0usize;
+    let mut last_frame_stats = FrameStats::default();
+    let mut last_rumble_t = 0.0f64;
     let audio_dev = if !cfg.no_audio && !hidden {
         win.open_audio_device(SAMPLE_RATE as i32, 2, 1024)
     } else {
@@ -632,7 +711,12 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
         bgm_label = load_bgm_track(source, catalog, bgm_idx, &mut mixer);
     }
 
-    let mut renderer = Renderer::new(gpu)?;
+    let font_cfg = FontConfig {
+        explicit_path: cfg.font_path.clone(),
+        force_bitmap: false,
+    };
+    let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
+    renderer.render_scale = cfg.render_scale;
     if let Some(m) = cfg.shading {
         renderer.shading = m;
     }
@@ -759,33 +843,6 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                 SdlEvent::Quit => running = false,
                 SdlEvent::ControllerAdded { index } => win.open_controller(index),
                 SdlEvent::ControllerRemoved { .. } => win.prune_detached_controllers(),
-                SdlEvent::ControllerButtonDown { button } => match i32::from(button) {
-                    CONTROLLER_BUTTON_DPAD_UP => nav_up = true,
-                    CONTROLLER_BUTTON_DPAD_DOWN => nav_down = true,
-                    CONTROLLER_BUTTON_DPAD_LEFT => nav_left = true,
-                    CONTROLLER_BUTTON_DPAD_RIGHT => nav_right = true,
-                    CONTROLLER_BUTTON_A => confirm = true,
-                    CONTROLLER_BUTTON_B => {
-                        if matches!(screen, Screen::Showroom) {
-                            back_pause = true;
-                        }
-                    }
-                    CONTROLLER_BUTTON_START => back_pause = true,
-                    CONTROLLER_BUTTON_Y | CONTROLLER_BUTTON_BACK => cam_cycle = true,
-                    CONTROLLER_BUTTON_RIGHTSHOULDER => {
-                        shift_up = true;
-                        if matches!(screen, Screen::Showroom) {
-                            nav_right = true;
-                        }
-                    }
-                    CONTROLLER_BUTTON_LEFTSHOULDER => {
-                        shift_down = true;
-                        if matches!(screen, Screen::Showroom) {
-                            nav_left = true;
-                        }
-                    }
-                    _ => {}
-                },
                 SdlEvent::KeyDown { scancode: sc, .. } => {
                     if sc < keys.len() {
                         let was = keys[sc];
@@ -810,6 +867,7 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                                 SCANCODE_M => toggle_mute = true,
                                 SCANCODE_N => next_bgm = true,
                                 SCANCODE_T => renderer.shading = renderer.shading.next(),
+                                SCANCODE_F3 => show_fps = !show_fps,
                                 _ => {}
                             }
                         }
@@ -824,10 +882,32 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
             }
         }
 
-        if win.controller_button(CONTROLLER_BUTTON_BACK)
-            && win.controller_button(CONTROLLER_BUTTON_START)
-        {
-            running = false;
+        // Read unified gizlet-device-input frame (Linux evdev on Gizlet OS, SDL2 pads on desktop).
+        let pad_frame = input_host.read(&win, now);
+        let has_pad = !pad_frame.keyboard_is_gamepad;
+        if has_pad {
+            let pressed = |b: Button| pad_frame.presses[b as usize];
+            if pressed(Button::Up) { nav_up = true; }
+            if pressed(Button::Down) { nav_down = true; }
+            if pressed(Button::Left) { nav_left = true; }
+            if pressed(Button::Right) { nav_right = true; }
+            if pressed(Button::A) { confirm = true; }
+            if pressed(Button::B) && !matches!(screen, Screen::Race(..)) {
+                back_pause = true;
+            }
+            if pressed(Button::Start) { back_pause = true; }
+            if pressed(Button::Y) || pressed(Button::Select) { cam_cycle = true; }
+            if pressed(Button::R1) {
+                shift_up = true;
+                if matches!(screen, Screen::Showroom) { nav_right = true; }
+            }
+            if pressed(Button::L1) {
+                shift_down = true;
+                if matches!(screen, Screen::Showroom) { nav_left = true; }
+            }
+            if pad_frame.mapped.down(Button::Select) && pad_frame.mapped.down(Button::Start) {
+                running = false;
+            }
         }
         if toggle_mute {
             mixer.muted = !mixer.muted;
@@ -957,24 +1037,24 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                             let kb_brk: f32 = if keys[SCANCODE_S] || keys[SCANCODE_DOWN] { 1.0 } else { 0.0 };
                             let kb_str = (if keys[SCANCODE_D] || keys[SCANCODE_RIGHT] { 1.0 } else { 0.0 })
                                 - (if keys[SCANCODE_A] || keys[SCANCODE_LEFT] { 1.0 } else { 0.0 });
-                            let trigger_axis = |axis| {
-                                let v = win.controller_axis_raw(axis);
-                                if v < 0.04 { 0.0 } else { v.clamp(0.0, 1.0) }
+                            let (gc_thr, gc_brk, gc_str, gc_hb) = if has_pad {
+                                let m = &pad_frame.mapped;
+                                let thr = m.triggers[1]
+                                    .max(if m.down(Button::A) || m.down(Button::R2) { 1.0 } else { 0.0 });
+                                let brk = m.triggers[0]
+                                    .max(if m.down(Button::X) || m.down(Button::L2) { 1.0 } else { 0.0 });
+                                let dpad_str = (if m.down(Button::Right) { 1.0 } else { 0.0 })
+                                    - (if m.down(Button::Left) { 1.0 } else { 0.0 });
+                                let str_x = if m.sticks[0].0.abs() > 0.01 { m.sticks[0].0 } else { dpad_str };
+                                (thr, brk, str_x, m.down(Button::B))
+                            } else {
+                                (0.0, 0.0, 0.0, false)
                             };
-                            let stick_axis = |axis| {
-                                let v = win.controller_axis_raw(axis);
-                                if v.abs() < 0.12 { 0.0 } else { v.clamp(-1.0, 1.0) }
-                            };
-                            let gc_thr = trigger_axis(CONTROLLER_AXIS_TRIGGERRIGHT)
-                                .max(if win.controller_button(CONTROLLER_BUTTON_A) { 1.0 } else { 0.0 });
-                            let gc_brk = trigger_axis(CONTROLLER_AXIS_TRIGGERLEFT)
-                                .max(if win.controller_button(CONTROLLER_BUTTON_X) { 1.0 } else { 0.0 });
-                            let gc_str = stick_axis(CONTROLLER_AXIS_LEFTX);
                             let input = DriveInput {
                                 throttle: kb_thr.max(gc_thr),
                                 brake: kb_brk.max(gc_brk),
                                 steer: if kb_str != 0.0 { kb_str } else { gc_str },
-                                handbrake: keys[SCANCODE_SPACE] || win.controller_button(CONTROLLER_BUTTON_B),
+                                handbrake: keys[SCANCODE_SPACE] || gc_hb,
                                 shift_up,
                                 shift_down,
                             };
@@ -991,11 +1071,40 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                             }
                             if ev.player_shifted {
                                 mixer.trigger(SfxEvent::Shift);
+                                if has_pad {
+                                    input_host.rumble(0.18, 0.25, 45);
+                                    last_rumble_t = now;
+                                }
                             }
                             if ev.player_impact > 0.14 {
                                 mixer.trigger(SfxEvent::Impact(ev.player_impact));
+                                if has_pad {
+                                    let s = ev.player_impact.clamp(0.25, 1.0);
+                                    input_host.rumble(s, s * 0.85, 140);
+                                    last_rumble_t = now;
+                                }
                             }
                             let pr = sess.player();
+                            if has_pad && now - last_rumble_t > 0.06 {
+                                let spd = (pr.state.speed_mps / 35.0).clamp(0.0, 1.0);
+                                match pr.state.surface {
+                                    SurfaceKind::OffTrack if pr.state.speed_mps > 3.0 => {
+                                        input_host.rumble(0.32 * spd, 0.42 * spd, 80);
+                                        last_rumble_t = now;
+                                    }
+                                    SurfaceKind::Curb if pr.state.speed_mps > 5.0 => {
+                                        input_host.rumble(0.18 * spd, 0.36 * spd, 60);
+                                        last_rumble_t = now;
+                                    }
+                                    _ if pr.state.rpm >= pr.specs.redline_rpm * 0.98
+                                        && pr.state.throttle_applied > 0.4 =>
+                                    {
+                                        input_host.rumble(0.08, 0.18, 45);
+                                        last_rumble_t = now;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             eng_audio = EngineAudioState {
                                 active: true,
                                 rpm: pr.state.rpm,
@@ -1076,6 +1185,28 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
         }
 
         // Render frame.
+        frame_ms_ring[frame_ms_idx] = (dt * 1000.0).clamp(0.1, 250.0);
+        frame_ms_idx = (frame_ms_idx + 1) % frame_ms_ring.len();
+        let perf_opt = if show_fps {
+            let mut sorted = frame_ms_ring;
+            sorted.sort_by(f32::total_cmp);
+            let avg_ms = sorted.iter().sum::<f32>() / sorted.len() as f32;
+            let p99_ms = sorted[(sorted.len() * 99) / 100];
+            Some(PerfOverlay {
+                fps: if avg_ms > 0.01 { 1000.0 / avg_ms } else { 0.0 },
+                frame_ms: avg_ms,
+                p99_ms,
+                draw_calls: last_frame_stats.draw_calls,
+                triangles: last_frame_stats.triangles,
+                culled_draws: last_frame_stats.culled_draws,
+                vram_mib: last_frame_stats.vram_bytes as f32 / (1024.0 * 1024.0),
+                render_w: last_frame_stats.render_w,
+                render_h: last_frame_stats.render_h,
+                backend: renderer.backend_label(),
+            })
+        } else {
+            None
+        };
         let (dw, dh) = win.drawable_size();
         let aspect = dw as f32 / dh as f32;
         match &screen {
@@ -1103,14 +1234,17 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                         status_msg: status_msg.as_deref(),
                         muted: mixer.muted,
                     };
-                    renderer.render_race_frame(dw, dh, view, proj, eye, &cars, &[], true, |hud| {
+                    last_frame_stats = renderer.render_race_frame(dw, dh, view, proj, eye, &cars, &[], true, |hud| {
                         draw_showroom_ui(hud, dw, dh, &ui_st);
+                        if let Some(p) = &perf_opt {
+                            draw_perf_overlay(hud, dw, dh, p);
+                        }
                     });
                 }
             }
             Screen::Race(sess, handles) => {
                 let (cars, parts) = collect_race_render(sess, handles);
-                renderer.render_race_frame(
+                last_frame_stats = renderer.render_race_frame(
                     dw,
                     dh,
                     sess.camera.view_matrix(),
@@ -1119,14 +1253,19 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                     &cars,
                     &parts,
                     false,
-                    |hud| draw_race_hud(hud, dw, dh, sess, pause_sel, mixer.muted, bgm_label.as_deref()),
+                    |hud| {
+                        draw_race_hud(hud, dw, dh, sess, pause_sel, mixer.muted, bgm_label.as_deref());
+                        if let Some(p) = &perf_opt {
+                            draw_perf_overlay(hud, dw, dh, p);
+                        }
+                    },
                 );
             }
         }
         win.swap();
-        win.delay_ms(1);
     }
 
+    input_host.stop_rumble();
     if let Some(dev) = audio_dev {
         win.close_audio_device(dev);
     }
@@ -1138,11 +1277,14 @@ fn open_window_and_gfx(
     width: i32,
     height: i32,
     hidden: bool,
+    backend: BackendPreference,
+    vsync: Option<bool>,
 ) -> Result<(SdlWindow, GfxDevice), String> {
     let mut win_cfg = WindowConfig::new(title, width, height);
     win_cfg.hidden = hidden;
     win_cfg.high_dpi = false;
-    GfxDevice::create_window_and_device(&win_cfg, BackendPreference::Auto)
+    win_cfg.vsync = vsync;
+    GfxDevice::create_window_and_device(&win_cfg, backend)
 }
 
 fn showroom_frame_params(
@@ -1222,8 +1364,21 @@ fn run_test_drive(
     let h = cfg.height;
     let aspect = w as f32 / h as f32;
 
-    let (_win, gpu) = open_window_and_gfx("opengt4-e2e", w, h, true)?;
-    let mut renderer = Renderer::new(gpu)?;
+    let (_win, gpu) = open_window_and_gfx("opengt4-e2e", w, h, true, cfg.backend, Some(false))?;
+    let font_cfg = FontConfig {
+        explicit_path: cfg.font_path.clone(),
+        force_bitmap: false,
+    };
+    let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
+    renderer.render_scale = cfg.render_scale;
+    println!(
+        "Renderer: backend={} gpu=\"{}\" etc2={} font=\"{}\" scale={:.2}",
+        renderer.backend_label(),
+        renderer.gpu().caps().renderer_name,
+        renderer.gpu().caps().supports_etc2,
+        renderer.hud.font_name(),
+        renderer.render_scale
+    );
 
     // 1. Showroom + Pat0 paint swatch check.
     let car0 = load_car_asset(source, catalog, &catalog.cars[car_idx], 0, false)?;
@@ -1467,17 +1622,191 @@ fn run_test_drive(
     // Also verify decoding a real `.ads` BGM file if available.
     if let Some(first_bgm) = catalog.bgm_tracks.first() {
         let bytes = source.read_file(first_bgm).map_err(|e| e.to_string())?;
-        let dec = ads::decode_ads(&bytes, Some(2.0)).map_err(|e| e.to_string())?;
+        let raw_kib = bytes.len() / 1024;
+        let mut stream = ads::AdsStream::from_bytes(bytes, true).map_err(|e| e.to_string())?;
+        for _ in 0..44_100 {
+            let _ = stream.next_stereo_frame(SAMPLE_RATE);
+        }
         println!(
-            "BGM decode OK: {} ({} Hz, {} ch, {} samples)",
-            first_bgm,
-            dec.sample_rate,
-            dec.channels,
-            dec.samples.len()
+            "BGM stream OK: {} ({} Hz, {} ch, {} KiB compressed)",
+            first_bgm, stream.sample_rate, stream.channels, raw_kib
         );
     }
 
     println!("E2E test-drive PASSED! Captures written to {}", out_dir.display());
+    Ok(())
+}
+
+fn run_bench(
+    source: &AssetSource,
+    catalog: &SimCatalog,
+    cfg: &AppArgs,
+    frames: usize,
+) -> Result<(), String> {
+    if catalog.cars.is_empty() || catalog.courses.is_empty() {
+        return Err("dataset must contain at least one car and one course".to_string());
+    }
+    let car_idx = cfg
+        .car
+        .as_deref()
+        .and_then(|id| catalog.cars.iter().position(|c| c == id))
+        .unwrap_or(0);
+    let course_idx = cfg
+        .course
+        .as_deref()
+        .and_then(|id| catalog.courses.iter().position(|c| c == id))
+        .unwrap_or_else(|| find_default_course_idx(source, catalog));
+    let course_id = &catalog.courses[course_idx];
+
+    let (win, gpu) = open_window_and_gfx(
+        "opengt4-bench",
+        cfg.width,
+        cfg.height,
+        false,
+        cfg.backend,
+        Some(false),
+    )?;
+    let font_cfg = FontConfig {
+        explicit_path: cfg.font_path.clone(),
+        force_bitmap: false,
+    };
+    let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
+    renderer.render_scale = cfg.render_scale;
+    if let Some(m) = cfg.shading {
+        renderer.shading = m;
+    }
+
+    let (mut sess, handles) = build_race_session(
+        source,
+        catalog,
+        &mut renderer,
+        car_idx,
+        cfg.paint,
+        course_id,
+        RaceMode::ArcadeRace,
+        3,
+        true,
+        true,
+        cfg.prefer_lod,
+    )?;
+
+    let (dw, dh) = win.drawable_size();
+    let aspect = dw as f32 / dh as f32;
+    let autopilot = |s: &RaceSession| -> DriveInput {
+        let p = s.player();
+        let steer = if let Some(tgt) = s.runway.sample_ribbon_at(p.v_coord + 22.0) {
+            let to = sub(tgt.center, p.state.pos);
+            let fwd = p.state.forward();
+            let right = p.state.right();
+            (dot(to, right).atan2(dot(to, fwd)) * 2.0).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut max_c = 0.0005f32;
+        for &la in &[22.0f32, 42.0, 68.0] {
+            if let Some(r) = s.runway.sample_ribbon_at(p.v_coord + la) {
+                max_c = max_c.max(r.curvature.abs());
+            }
+        }
+        let target_v = (9.2 / max_c).sqrt().clamp(14.0, 95.0);
+        let brake = if p.state.speed_mps > target_v + 2.5 {
+            ((p.state.speed_mps - target_v) / 14.0).clamp(0.25, 0.95)
+        } else {
+            0.0
+        };
+        DriveInput {
+            throttle: if brake > 0.05 { 0.0 } else { 0.98 },
+            brake,
+            steer,
+            ..Default::default()
+        }
+    };
+
+    // Warm up 15 frames so shader pipelines & font glyphs settle before timing.
+    for _ in 0..15 {
+        let inp = autopilot(&sess);
+        sess.update(1.0 / 60.0, inp);
+        let (rc, rp) = collect_race_render(&sess, &handles);
+        renderer.render_race_frame(
+            dw,
+            dh,
+            sess.camera.view_matrix(),
+            sess.camera.proj_matrix(aspect),
+            sess.camera.eye,
+            &rc,
+            &rp,
+            false,
+            |hud| draw_race_hud(hud, dw, dh, &sess, 0, true, None),
+        );
+        win.swap();
+    }
+
+    let mut times_ms = Vec::with_capacity(frames);
+    let mut sum_draws = 0u64;
+    let mut sum_tris = 0u64;
+    let mut sum_culled = 0u64;
+    let mut last_stats = FrameStats::default();
+    let t_start = Instant::now();
+    for _ in 0..frames {
+        while let Some(ev) = win.poll_event() {
+            if matches!(ev, SdlEvent::Quit) {
+                break;
+            }
+        }
+        let ft = Instant::now();
+        let inp = autopilot(&sess);
+        sess.update(1.0 / 60.0, inp);
+        let (rc, rp) = collect_race_render(&sess, &handles);
+        let st = renderer.render_race_frame(
+            dw,
+            dh,
+            sess.camera.view_matrix(),
+            sess.camera.proj_matrix(aspect),
+            sess.camera.eye,
+            &rc,
+            &rp,
+            false,
+            |hud| draw_race_hud(hud, dw, dh, &sess, 0, true, None),
+        );
+        win.swap();
+        times_ms.push(ft.elapsed().as_secs_f64() * 1000.0);
+        sum_draws += st.draw_calls as u64;
+        sum_tris += st.triangles as u64;
+        sum_culled += st.culled_draws as u64;
+        last_stats = st;
+    }
+    let wall_s = t_start.elapsed().as_secs_f64().max(1e-6);
+    times_ms.sort_by(f64::total_cmp);
+    let n = times_ms.len();
+    let avg_ms = times_ms.iter().sum::<f64>() / n as f64;
+    let p95_ms = times_ms[(n * 95) / 100];
+    let p99_ms = times_ms[(n * 99) / 100];
+    let avg_fps = n as f64 / wall_s;
+    let p1_fps = if p99_ms > 0.01 { 1000.0 / p99_ms } else { 0.0 };
+    println!(
+        "BENCH backend={} gpu=\"{}\" etc2={} course={} out={}x{} render={}x{} scale={:.2} frames={} \
+         avg_fps={:.1} p1_fps={:.1} avg_ms={:.2} p95_ms={:.2} p99_ms={:.2} \
+         avg_draws={} avg_culled={} avg_tris={} vram_mib={:.1}",
+        renderer.backend_label(),
+        renderer.gpu().caps().renderer_name,
+        renderer.gpu().caps().supports_etc2,
+        course_id,
+        dw,
+        dh,
+        last_stats.render_w,
+        last_stats.render_h,
+        renderer.render_scale,
+        n,
+        avg_fps,
+        p1_fps,
+        avg_ms,
+        p95_ms,
+        p99_ms,
+        sum_draws / n as u64,
+        sum_culled / n as u64,
+        sum_tris / n as u64,
+        last_stats.vram_bytes as f64 / (1024.0 * 1024.0),
+    );
     Ok(())
 }
 
@@ -1558,8 +1887,14 @@ fn run_viewer(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Resu
     }
 
     let hidden = cfg.screenshot.is_some();
-    let (mut win, gpu) =
-        open_window_and_gfx(&format!("opengt4 — {}", scene.name), cfg.width, cfg.height, hidden)?;
+    let (mut win, gpu) = open_window_and_gfx(
+        &format!("opengt4 — {}", scene.name),
+        cfg.width,
+        cfg.height,
+        hidden,
+        cfg.backend,
+        cfg.vsync,
+    )?;
     let mut renderer = Renderer::new(gpu)?;
     if let Some(m) = cfg.shading {
         renderer.shading = m;

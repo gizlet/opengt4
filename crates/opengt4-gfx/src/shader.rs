@@ -1,11 +1,11 @@
 //! Precompiled `game-kit-gfx` shader bundles (SPIR-V, GLSL 330 core, GLSL 300 es) generated from
-//! `shaders/{mesh,sky,hud}.wgsl` via `game-kit-shader`, plus std140-aligned uniform structs.
+//! `shaders/{mesh,sky,hud,blit}.wgsl` via `game-kit-shader`, plus std140-aligned uniform structs.
 
 #[rustfmt::skip]
 #[path = "shaders_gen.rs"]
 mod generated;
 
-pub use generated::{HUD, MESH, SKY};
+pub use generated::{BLIT, HUD, MESH, SKY};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -13,8 +13,9 @@ pub struct FrameUniforms {
     pub view_proj: [f32; 16],
     pub eye_pos: [f32; 4],
     pub sun_dir: [f32; 4],
-    pub fog_range: [f32; 4],
-    pub params: [i32; 4], // [mode, is_course, 0, 0]
+    pub fog_range: [f32; 4], // [near, far, max_fog, 0]
+    pub fog_color: [f32; 4], // [r, g, b, 0]
+    pub params: [i32; 4],    // [mode, is_course, 0, 0]
 }
 
 #[derive(Clone, Copy)]
@@ -40,4 +41,10 @@ pub struct HudUniforms {
     pub screen: [f32; 4],
 }
 
-game_kit_gfx::impl_gfx_pod!(FrameUniforms, DrawUniforms, SkyUniforms, HudUniforms);
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct BlitUniforms {
+    pub params: [f32; 4], // [flip_v, 0, 0, 0]
+}
+
+game_kit_gfx::impl_gfx_pod!(FrameUniforms, DrawUniforms, SkyUniforms, HudUniforms, BlitUniforms);

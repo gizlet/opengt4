@@ -518,6 +518,68 @@ pub fn draw_race_hud(
     }
 }
 
+pub struct PerfOverlay<'a> {
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub p99_ms: f32,
+    pub draw_calls: u32,
+    pub triangles: u32,
+    pub culled_draws: u32,
+    pub vram_mib: f32,
+    pub render_w: u32,
+    pub render_h: u32,
+    pub backend: &'a str,
+}
+
+pub fn draw_perf_overlay(hud: &mut Hud2D, w: i32, h: i32, p: &PerfOverlay<'_>) {
+    let s = ((h as f32) / 720.0).clamp(0.62, 1.5);
+    let line = if p.culled_draws > 0 {
+        format!(
+            "{:.0} FPS  {:.1}ms (P99 {:.1})  DC:{} (-{})  TRI:{:.1}K  {}x{}  {:.1}M  {}",
+            p.fps,
+            p.frame_ms,
+            p.p99_ms,
+            p.draw_calls,
+            p.culled_draws,
+            p.triangles as f32 / 1000.0,
+            p.render_w,
+            p.render_h,
+            p.vram_mib,
+            p.backend
+        )
+    } else {
+        format!(
+            "{:.0} FPS  {:.1}ms (P99 {:.1})  DC:{}  TRI:{:.1}K  {}x{}  {:.1}M  {}",
+            p.fps,
+            p.frame_ms,
+            p.p99_ms,
+            p.draw_calls,
+            p.triangles as f32 / 1000.0,
+            p.render_w,
+            p.render_h,
+            p.vram_mib,
+            p.backend
+        )
+    };
+    let ts = 1.45 * s;
+    let tw = hud.text_width(&line, ts);
+    let pad = 10.0 * s;
+    let bw = tw + pad * 2.0;
+    let bh = 22.0 * s;
+    let bx = (w as f32 - bw) * 0.5;
+    let by = 8.0 * s;
+    let fps_col = if p.fps >= 55.0 {
+        [0.34, 0.94, 0.54, 1.0]
+    } else if p.fps >= 28.0 {
+        [0.98, 0.80, 0.24, 1.0]
+    } else {
+        [0.98, 0.34, 0.26, 1.0]
+    };
+    hud.rect(bx, by, bw, bh, [0.02, 0.04, 0.08, 0.78]);
+    hud.rect(bx, by, 3.0 * s, bh, fps_col);
+    hud.text_shadow(&line, bx + pad, by + 6.0 * s, ts, fps_col);
+}
+
 fn draw_minimap(hud: &mut Hud2D, x: f32, y: f32, size: f32, race: &RaceSession) {
     let ribbon = &race.runway.ribbon;
     if ribbon.len() < 2 {

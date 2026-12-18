@@ -1,2 +1,84 @@
 # opengt4
-Clean-room pure-Rust racing engine for Gizlet ARM64 handhelds and macOS (zero copyrighted game assets)
+
+Clean-room, pure-Rust reimplementation of the PS2-era `RoFS` / `MDLS` / `Tex1` / `SpecDB` racing engine architecture, targeting Gizlet ARM64 handhelds (RK3326 / H700 / A133P with OpenGL ES 3.0 + KMSDRM via Gizlet OS Runtime 1) and macOS desktop (OpenGL 3.3 Core).
+
+> **Disclaimer**: `opengt4` is an independent, unofficial open-source project and is **not** affiliated with, endorsed by, or sponsored by Sony Interactive Entertainment, Polyphony Digital, or any automotive manufacturer.
+
+## Clean-Room & IP Policy
+
+- **100% pure Rust clean-room implementation**: no PS2 console emulation, no PS2 BIOS, no execution or static recompilation of original disc executables (e.g. ELF bootloaders or `CORE.GT4`), and no proprietary or copied third-party code.
+- **Zero copyrighted assets in this repository**: no `.iso`, `.vol`, `.gt4`, `.img`, `.irx`, `.elf`, `.car`, `.crs`, `.dbt`, `.idi`, `.sdb`, `.rt2`, `.ads`, `.pss`, `.ad`, packed artifacts, or screenshots of copyrighted assets are stored here (enforced by `.gitignore` and `cargo test --test repo_hygiene`).
+- **Bring your own disc**: users must supply their own legally owned disc image at runtime via `--iso` (or an unpacked/locally packed directory via `--data`). This project distributes **only** original engine source/binaries — never game assets or pre-baked packs.
+
+## Architecture
+
+| Crate | Responsibility |
+| --- | --- |
+| `opengt4-formats` | Pure-Rust parsers and math: ISO9660/DVD-9 reader, `RoFS` v3.1 B-tree volume VFS (`PS2ZIP` raw deflate), `SpecDB` (`GTID` / `GTDB`) & `RText` (`RT03`) indexing, PS2 GS virtual-VRAM `Tex1` decoder (`PSMCT32` transfer + `PSMT8` / `PSMT4` CLUT unswizzle), `MDLS` + `VIF` (incl. `STMOD` offset/difference modes & strip unpacking), `CAR4` and course containers |
+| `opengt4-sim` | Data-driven scene assembly, catalog/state, camera & (M2+) vehicle physics, collision, AI, and race progression driven exclusively by loaded game data (zero hardcoded content glue) |
+| `opengt4-pack` | Offline local handheld asset packer (`opengt4 pack`): v1 produces standalone or subset directories with `.opengt4/pack.json` (omitting FMVs and optional bulky BGM/narration) for direct `--data` playback; v2 (M3) adds ETC2/EAC textures (`.og4tex`), pre-decoded meshes (`.og4msh`), and compact indexes (`.og4idx`) |
+| `opengt4-gfx` | Minimal raw C-ABI SDL2 window/input/GL context layer (linked on macOS, `dlopen("libSDL2-2.0.so.0")` on Linux), dynamic GL loader, dual OpenGL 3.3 Core / GLES 3.0 shaders, and offscreen PPM screenshot capture |
+| `opengt4-app` | `opengt4` CLI binary (`--iso`, `--data`, `--car`, `--course`, `--list-cars`, `--list-courses`, `--info`, `--headless-stats`, `--screenshot`), interactive orbit/free-fly viewer, and automated hygiene/architecture tests |
+
+## Roadmap
+
+- **M0**: Repository bootstrap, 5-crate workspace, `.gitignore` + `repo_hygiene` + `zero_glue_architecture_audit`.
+- **M1**: ISO/RoFS VFS, `SpecDB` index, `Tex1` PS2 GS texture decoding, `MDLS`/`VIF` car & course mesh loading, dual GL 3.3 / GLES 3.0 renderer, interactive viewer & `--screenshot`, ARM64 cross-compilation.
+- **M2**: Full `MDLS` render command bytecode (exact texture/material binding, LOD, brake discs, `Pat0` paint variations, `Vls0` culling), course collision, `SpecDB`-driven 4-wheel vehicle physics, HUD & gamepad controls.
+- **M3**: Data-driven Arcade mode UI, AI opponents, PS2 ADPCM audio & engine synthesis, `opengt4 pack` offline handheld optimizer, Gizlet Schema 5 local ISO slot integration.
+- **M4**: `Adhoc` bytecode VM for career/GT mode, tuning/garage/saves, multi-region disc & mod compatibility.
+- **M5**: Extended visual effects (reflections, mirrors, shadows, smoke, `.pss` playback) and optional compatibility hooks for sibling `RoFS` titles.
+
+## Building & Running
+
+### macOS (Apple Silicon / Intel)
+
+Install SDL2 (`brew install sdl2`), then:
+
+```bash
+cargo test --workspace
+cargo run --release -p opengt4-app -- --iso /path/to/disc.iso --info
+cargo run --release -p opengt4-app -- --iso /path/to/disc.iso --list-cars
+cargo run --release -p opengt4-app -- --iso /path/to/disc.iso --car <CAR_ID>
+cargo run --release -p opengt4-app -- --iso /path/to/disc.iso --course <COURSE_ID>
+```
+
+### Linux AArch64 (Gizlet OS Runtime 1)
+
+Linux builds load `libSDL2-2.0.so.0` dynamically at runtime via `dlopen`, requiring zero Linux SDL2 development headers or link-time `.so` files:
+
+```bash
+cargo zigbuild --target aarch64-unknown-linux-gnu.2.38 --release -p opengt4-app
+```
+
+### Offline Handheld Asset Packing (`opengt4 pack`)
+
+Users can pack their own disc image locally into a compact standalone directory for a handheld (never redistribute packed output):
+
+```bash
+# Full standalone pack (skips Layer-1 FMVs and defaults to omitting BGM/narration)
+opengt4 pack --input /path/to/disc.iso --output /path/to/PackedData --mode standalone
+
+# Include BGM audio
+opengt4 pack --input /path/to/disc.iso --output /path/to/PackedData --include-bgm
+
+# Lightweight subset pack with selected cars and courses only
+opengt4 pack --input /path/to/disc.iso --output /path/to/PackedData --car <CAR_ID> --course <COURSE_ID>
+
+# Run directly from the packed directory (.opengt4/pack.json is auto-detected)
+opengt4 --data /path/to/PackedData --car <CAR_ID>
+```
+
+## Controls (M1 Viewer)
+
+| Input | Action |
+| --- | --- |
+| Drag / Arrow keys / Right Stick | Orbit camera |
+| Scroll / `W` `S` / Left Stick Y | Zoom / move forward-back |
+| `A` `D` / Left Stick X | Strafe (free-fly) or orbit |
+| `Q` `E` | Move down / up (free-fly) |
+| `F` | Toggle Orbit / Free-Fly camera |
+| `T` | Cycle shading mode (textured / shaded / wireframe) |
+| `[` `]` | Previous / next car (or course) |
+| `C` | Reset camera framing |
+| `Esc` / `Select + Start` | Quit |

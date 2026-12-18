@@ -1,0 +1,9 @@
+[package]
+name = "opengt4-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+opengt4-formats.workspace = true

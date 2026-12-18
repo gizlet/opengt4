@@ -11,6 +11,7 @@ use opengt4_formats::mdls::{Material, ModelSet, Vls0};
 use opengt4_formats::tex1::{DecodedTexture, WrapMode};
 
 const ATLAS_MAX_DIM: u32 = 1024;
+const ATLAS_CLAMP_COURSE_DIM: u32 = 2048;
 const ATLAS_MAX_TILE: u32 = 512;
 const ATLAS_PAD_CLAMP: u32 = 4;
 const ATLAS_PAD_WRAP: u32 = 8;
@@ -398,24 +399,29 @@ fn resolve_tex<'a>(
     pick(texset_id).or_else(|| if texset_id == 0 { pick(fallback_ts) } else { None })
 }
 
-fn classify_axis(raw_clamp: bool, finite: bool, lo: f32, hi: f32) -> (bool, f32) {
+/// Classify an axis as `(eff_clamp, integer_shift, in_unit_range)`.
+/// `in_unit_range` is true only when all UVs (after `integer_shift`) sit inside `[0, 1]`
+/// (with tiny half-texel slack), meaning fast pre-remapped `ClampedAtlas` needs no per-fragment clamp.
+fn classify_axis(raw_clamp: bool, finite: bool, lo: f32, hi: f32) -> (bool, f32, bool) {
+    let valid = finite && lo.is_finite() && hi.is_finite();
     if raw_clamp {
-        return (true, 0.0);
+        let in_unit = valid && lo >= -0.02 && hi <= 1.02;
+        return (true, 0.0, in_unit);
     }
-    if !finite || !lo.is_finite() || !hi.is_finite() {
-        return (false, 0.0);
+    if !valid {
+        return (false, 0.0, false);
     }
     // Standard [0, 1] with tiny 0.02 margin for fixed-point half-texel jitter.
     if lo >= -0.02 && hi <= 1.02 {
-        return (true, 0.0);
+        return (true, 0.0, true);
     }
     // Repeat-mode textures whose UVs live entirely inside one integer tile [k, k+1]
     // can be shifted into [0, 1] and treated as clamped without losing tiling.
     let k = (lo + 0.02).floor();
     if lo >= k - 0.02 && hi <= k + 1.02 {
-        return (true, k);
+        return (true, k, true);
     }
-    (false, 0.0)
+    (false, 0.0, false)
 }
 
 /// Bake one or more decoded `ModelSet`s into a single batched [`BakedMesh`] and
@@ -455,12 +461,14 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
                 let Some((tref, dt)) =
                     resolve_tex(ms, ms_idx, fallback_ts[ms_idx], pkt.texset_id, pkt.tex_id)
                 else {
-                    let mat: Material = ms
-                        .materials
-                        .get(pkt.material_id as usize)
+                    let mat: Material = pkt
+                        .material_id
+                        .checked_sub(1)
+                        .and_then(|i| ms.materials.get(i as usize))
                         .copied()
                         .unwrap_or_default();
-                    let pool = if !opts.is_course && mat.diffuse[3] < 0.90 {
+                    let a = if mat.diffuse[3] <= 0.01 { 1.0 } else { mat.diffuse[3] };
+                    let pool = if !opts.is_course && a < 0.90 {
                         2
                     } else {
                         0
@@ -521,14 +529,15 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
         let (w, h, rgba) = resize_down_if_needed(dt.width, dt.height, &dt.rgba, opts.max_tex_dim);
         let raw_clamp_s = dt.wrap_s == WrapMode::Clamp;
         let raw_clamp_t = dt.wrap_t == WrapMode::Clamp;
-        let (eff_clamp_s, ku) = classify_axis(raw_clamp_s, u.finite, u.min_u, u.max_u);
-        let (eff_clamp_t, kv) = classify_axis(raw_clamp_t, u.finite, u.min_v, u.max_v);
-        let both_clamped = eff_clamp_s && eff_clamp_t;
+        let (eff_clamp_s, ku, in_unit_s) = classify_axis(raw_clamp_s, u.finite, u.min_u, u.max_u);
+        let (eff_clamp_t, kv, in_unit_t) = classify_axis(raw_clamp_t, u.finite, u.min_v, u.max_v);
+        let fast_clamped = eff_clamp_s && eff_clamp_t && in_unit_s && in_unit_t;
+        let clamp_dim = if opts.is_course { ATLAS_CLAMP_COURSE_DIM } else { ATLAS_MAX_DIM };
         let bucket_kind = if !opts.build_atlas || w > ATLAS_MAX_TILE || h > ATLAS_MAX_TILE {
             0
-        } else if both_clamped
-            && (w + 2 * ATLAS_PAD_CLAMP) <= ATLAS_MAX_DIM
-            && (h + 2 * ATLAS_PAD_CLAMP) <= ATLAS_MAX_DIM
+        } else if fast_clamped
+            && (w + 2 * ATLAS_PAD_CLAMP) <= clamp_dim
+            && (h + 2 * ATLAS_PAD_CLAMP) <= clamp_dim
         {
             1
         } else if u.tris < WRAP_ATLAS_MAX_TRIS
@@ -627,6 +636,11 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
             return;
         }
         let pad = if is_wrapped { ATLAS_PAD_WRAP } else { ATLAS_PAD_CLAMP };
+        let max_dim = if !is_wrapped && opts.is_course {
+            ATLAS_CLAMP_COURSE_DIM
+        } else {
+            ATLAS_MAX_DIM
+        };
         pool.sort_by(|&a, &b| {
             prepared[b]
                 .h
@@ -652,8 +666,8 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
             let slot_h = if is_wrapped { align8(th + 2 * pad) } else { align4(th + 2 * pad) };
             let mut placed = false;
             for page in &mut pages {
-                if page.cur_x + slot_w <= ATLAS_MAX_DIM
-                    && page.cur_y + slot_h.max(page.row_h) <= ATLAS_MAX_DIM
+                if page.cur_x + slot_w <= max_dim
+                    && page.cur_y + slot_h.max(page.row_h) <= max_dim
                 {
                     page.placements.push((pidx, page.cur_x + pad, page.cur_y + pad));
                     page.cur_x += slot_w;
@@ -664,7 +678,7 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
                     break;
                 }
                 let next_y = page.cur_y + page.row_h;
-                if slot_w <= ATLAS_MAX_DIM && next_y + slot_h <= ATLAS_MAX_DIM {
+                if slot_w <= max_dim && next_y + slot_h <= max_dim {
                     page.cur_y = next_y;
                     page.cur_x = slot_w;
                     page.row_h = slot_h;
@@ -689,8 +703,8 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
 
         let need_alpha = pool_idx > 0;
         for page in pages {
-            let pw = align16(page.used_w).clamp(16, ATLAS_MAX_DIM);
-            let ph = align16(page.used_h).clamp(16, ATLAS_MAX_DIM);
+            let pw = align16(page.used_w).clamp(16, max_dim);
+            let ph = align16(page.used_h).clamp(16, max_dim);
             let mut buf = vec![0u8; (pw * ph * 4) as usize];
             if !need_alpha {
                 for px in buf.chunks_exact_mut(4) {
@@ -853,14 +867,23 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
                 let has_alpha = resolved.is_some_and(|(_, m)| m.has_alpha);
                 let has_translucent = resolved.is_some_and(|(_, m)| m.has_translucent);
 
-                let mat: Material = ms
-                    .materials
-                    .get(pkt.material_id as usize)
+                let mat: Material = pkt
+                    .material_id
+                    .checked_sub(1)
+                    .and_then(|i| ms.materials.get(i as usize))
                     .copied()
                     .unwrap_or_default();
                 let mut diffuse = mat.diffuse;
+                // PS2 `Material.diffuse.a == 0.0` signals unset/ignored alpha (not invisible).
+                if diffuse[3] <= 0.01 {
+                    diffuse[3] = 1.0;
+                }
                 if is_car_glass {
-                    diffuse = [0.06, 0.09, 0.14, 0.86];
+                    if shape.bounds.max[1] < 0.72 {
+                        diffuse = [0.14, 0.18, 0.24, 0.34];
+                    } else {
+                        diffuse = [0.06, 0.09, 0.14, 0.76];
+                    }
                 } else if diffuse[0].max(diffuse[1]).max(diffuse[2]) < 0.02 {
                     diffuse = [0.76, 0.79, 0.83, 1.0];
                 } else if !has_tex && !opts.is_course && pkt.tex_id > 0 {
@@ -998,18 +1021,9 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
                                 uo + (raw_u - pkt_shift[0]).clamp(0.0, 1.0) * us,
                                 vo + (raw_v - pkt_shift[1]).clamp(0.0, 1.0) * vs,
                             ],
-                            TexMode::WrappedAtlas => [
-                                if m.clamp_s {
-                                    (raw_u - pkt_shift[0]).clamp(0.0, 1.0)
-                                } else {
-                                    raw_u - pkt_shift[0]
-                                },
-                                if m.clamp_t {
-                                    (raw_v - pkt_shift[1]).clamp(0.0, 1.0)
-                                } else {
-                                    raw_v - pkt_shift[1]
-                                },
-                            ],
+                            // Keep unclamped vertex UVs so the fragment shader applies exact
+                            // perspective-correct clamping/wrapping per `uv_rect` sign bit.
+                            TexMode::WrappedAtlas => [raw_u - pkt_shift[0], raw_v - pkt_shift[1]],
                             TexMode::Standalone => [raw_u, raw_v],
                         }
                     } else {
@@ -1420,7 +1434,16 @@ pub fn bake_normalized_wheel(ms: &ModelSet, max_tex_dim: u32) -> Option<BakeOutp
             v.normal[2] = -v.normal[2];
         }
         v.pos = [x, y, z];
-        v.spec = 13; // matte rubber tire (~0.05)
+        // Lift dark PS2 wheel materials (e.g. diffuse=0.15) so rubber sidewalls stay readable.
+        let hi = v.color[0].max(v.color[1]).max(v.color[2]);
+        if hi > 0 && hi < 72 {
+            let scale = 96.0 / hi as f32;
+            for c in 0..3 {
+                v.color[c] = ((v.color[c] as f32 * scale).round() as u32).min(128) as u8;
+            }
+        }
+        v.color[3] = 255;
+        v.spec = 22; // matte rubber tire (~0.09)
         min_r = min_r.min((y * y + z * z).sqrt());
         new_bounds.expand(v.pos);
     }
@@ -1447,13 +1470,13 @@ fn append_fitted_alloy_rim(
     let r_rotor = (r_inner * 0.82).max(r_hub + 0.08);
     let hw = 0.48f32;
     let barrel_c = BakedVertex::encode_color([0.09, 0.10, 0.12, 1.0]);
-    let rim_c = BakedVertex::encode_color([0.82, 0.85, 0.89, 1.0]);
-    let rotor_c = BakedVertex::encode_color([0.38, 0.40, 0.44, 1.0]);
+    let rim_c = BakedVertex::encode_color([0.56, 0.60, 0.65, 1.0]);
+    let rotor_c = BakedVertex::encode_color([0.36, 0.38, 0.42, 1.0]);
     let cap_c = BakedVertex::encode_color([0.16, 0.18, 0.21, 1.0]);
     let (target_tex, wuv, uv_rect) =
         white_tile.unwrap_or((u32::MAX, [0.5, 0.5], BakedVertex::FULL_CLAMP_RECT));
     let barrel_spec = 8u8;
-    let metal_spec = 224u8;
+    let metal_spec = 150u8;
 
     let add_annulus = |verts: &mut Vec<BakedVertex>,
                        indices: &mut Vec<u32>,

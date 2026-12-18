@@ -126,17 +126,22 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
             let h = normalize(l + v);
             let spec_rgb = draw.specular.rgb * in.normal_spec.w;
             let spec_lum = max(spec_rgb.r, max(spec_rgb.g, spec_rgb.b));
-            // Cheap Blinn-Phong (3 multiplies vs pow(..., 48)) for Mali-G31 ALU speed.
             let ndh = max(dot(n, h), 0.0);
             let ndh2 = ndh * ndh;
             let ndh4 = ndh2 * ndh2;
-            let ndh16 = ndh4 * ndh4 * ndh4 * ndh4;
-            let spec = ndh16 * ndh16; // ndh^32
+            let ndh8 = ndh4 * ndh4;
+            let ndh16 = ndh8 * ndh8;
+            let ndh64 = ndh16 * ndh16 * ndh16 * ndh16;
             let omv = 1.0 - max(dot(n, v), 0.0);
             let fresnel = omv * omv * omv;
-            let refl_y = clamp(reflect(-v, n).y * 0.5 + 0.5, 0.0, 1.0);
-            let env_refl = mix(vec3<f32>(0.18, 0.20, 0.25), vec3<f32>(0.80, 0.90, 1.0), refl_y);
-            lit = lit + spec_rgb * spec * 0.80 + env_refl * fresnel * (0.42 * spec_lum);
+            let ry = reflect(-v, n).y;
+            let sky_r = mix(vec3<f32>(0.22, 0.24, 0.30), vec3<f32>(0.88, 0.94, 1.0), clamp(ry * 0.5 + 0.5, 0.0, 1.0));
+            let horizon_band = clamp(1.0 - abs(ry - 0.12) * 5.0, 0.0, 1.0);
+            let env_refl = sky_r + vec3<f32>(0.28, 0.32, 0.38) * (horizon_band * horizon_band);
+            lit = lit
+                + base * spec_lum * ndh8 * 0.18
+                + spec_rgb * ndh64 * 0.95
+                + env_refl * (0.06 + fresnel * 0.48) * spec_lum;
         }
         lit = lit + draw.emissive.rgb;
         if (is_course) {

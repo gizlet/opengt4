@@ -1086,13 +1086,19 @@ impl Renderer {
             }
             let mut world_frame =
                 make_frame_uniforms(vp, eye, true, (fog_near, fog_far), shading, world_env);
+            let mut car_env = env;
+            if is_showroom {
+                // Studio front-3/4 elevated key light beside the showroom camera so the car's
+                // face, hood, and side panel are cleanly lit instead of backlit.
+                car_env.sun_dir = normalize([0.46, 0.72, 0.58]);
+            }
             let car_frame = make_frame_uniforms(
                 vp,
                 eye,
                 false,
                 if is_showroom { (22.0, 90.0) } else { (fog_near, fog_far) },
                 shading,
-                env,
+                car_env,
             );
             let vls_pair = course_opt
                 .as_ref()

@@ -2,8 +2,7 @@
 //!
 //! `Tex1` bundles a list of 32-bit `PSMCT32` DMA uploads (GT4 stores indexed
 //! `PSMT8` / `PSMT4` textures pre-swizzled for fast 32-bit transfer) alongside
-//! 40-byte `pglTexture` descriptors whose first 8 bytes are the raw GS `TEX0`
-//! register and third 8 bytes are the GS `CLAMP` register.
+//! 40-byte `pglTexture` descriptors (`TEX0`, `TEX1`, `MIPTBP1`, `MIPTBP2`, `CLAMP`).
 //!
 //! Decoding follows the standard public PS2 GS page/block/column/word swizzle
 //! layout into a compact local VRAM buffer, then outputs linear RGBA8 pixels
@@ -189,11 +188,12 @@ pub fn parse_tex1_with_patches(data: &[u8], patches: &[VramPatch]) -> Result<Tex
     let mut textures = Vec::with_capacity(tex_count);
     for pi in 0..tex_count {
         let eo = tex_offset.saturating_add(pi * 0x28);
-        if eo + 0x20 > bound {
+        if eo + 0x28 > bound {
             break;
         }
         let tex0 = Tex0::from_u64(u64::from_le_bytes(data[eo..eo + 8].try_into().unwrap()));
-        let clamp = u64::from_le_bytes(data[eo + 16..eo + 24].try_into().unwrap());
+        // GS `CLAMP` lives at offset 0x20 (after TEX0, TEX1, MIPTBP1, MIPTBP2).
+        let clamp = u64::from_le_bytes(data[eo + 32..eo + 40].try_into().unwrap());
         let wms = (clamp & 3) as u8;
         let wmt = ((clamp >> 2) & 3) as u8;
         let wrap_s = if wms == 1 || wms == 2 {
@@ -458,5 +458,25 @@ mod tests {
                 assert_eq!(got, [(x as u8) * 4, (y as u8) * 8, (x ^ y) as u8, 0x80]);
             }
         }
+    }
+
+    #[test]
+    fn tex1_reads_gs_clamp_at_offset_0x20() {
+        let mut buf = vec![0u8; 0x60];
+        buf[0..4].copy_from_slice(b"Tex1");
+        let blen = buf.len() as u32;
+        buf[12..16].copy_from_slice(&blen.to_le_bytes());
+        buf[20..22].copy_from_slice(&1u16.to_le_bytes()); // tex_count = 1
+        buf[24..28].copy_from_slice(&0x20u32.to_le_bytes()); // tex_offset = 0x20
+        // TEX0: 4x4 PSMCT32 (tw=2, th=2, tbw=1)
+        let tex0: u64 = (1 << 14) | (2 << 26) | (2 << 30);
+        buf[0x20..0x28].copy_from_slice(&tex0.to_le_bytes());
+        // MIPTBP1 at +0x10 is 0; CLAMP at +0x20 has WMS=0 (Repeat), WMT=2 (RegionClamp).
+        let clamp: u64 = 0 | (2 << 2);
+        buf[0x40..0x48].copy_from_slice(&clamp.to_le_bytes());
+        let ts = parse_tex1(&buf).unwrap();
+        assert_eq!(ts.textures.len(), 1);
+        assert_eq!(ts.textures[0].wrap_s, WrapMode::Repeat);
+        assert_eq!(ts.textures[0].wrap_t, WrapMode::Clamp);
     }
 }

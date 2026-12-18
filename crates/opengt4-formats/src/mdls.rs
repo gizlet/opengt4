@@ -486,7 +486,7 @@ pub fn parse_car_asset(
         (1, 0)
     };
 
-    let body = parse_mdls(&body_bytes, true)?;
+    let mut body = parse_mdls(&body_bytes, true)?;
     let mut skip_body_shapes = Vec::new();
     let mut brake_disc = None;
 
@@ -506,50 +506,97 @@ pub fn parse_car_asset(
         }
     }
 
-    // Skip optional aftermarket rear-wing stay brackets (small symmetric pairs on the rear deck
-    // gated by the aftermarket-wing VM flag in model[0]).
-    for (si, shape) in body.shapes.iter().enumerate().skip(4).take(12) {
-        if shape.format != 0x4001 || !shape.bounds.is_valid() {
-            continue;
+    // Execute model[0]'s bytecode VM with default state (0 = stock aero, lights off, primary LOD)
+    // to skip inactive alternate shapes and any shape referencing an empty runtime-bound texset
+    // (e.g. dynamic license plates on texset 5).
+    let raw_shape_count = r_u16(&body_bytes, 0x18) as usize;
+    if let Some(active_draws) =
+        eval_default_model_draws(&body_bytes, raw_shape_count, body.texture_sets.len().max(1))
+    {
+        let mut active_src = vec![false; raw_shape_count];
+        for d in &active_draws {
+            if d.shape_index < raw_shape_count {
+                let empty_aux_ts = d.texset_index > 0
+                    && body
+                        .texture_sets
+                        .get(d.texset_index)
+                        .is_none_or(|ts| ts.textures.is_empty());
+                if !empty_aux_ts {
+                    active_src[d.shape_index] = true;
+                }
+            }
         }
-        let tris: usize = shape.packets.iter().map(|p| p.indices.len() / 3).sum();
-        let b = shape.bounds;
-        if (8..=24).contains(&tris)
-            && b.min[2] > 1.15
-            && b.min[1] > 0.72
-            && (b.max[1] - b.min[1]) < 0.32
-            && b.min[0] < -0.30
-            && b.max[0] > 0.30
-        {
-            skip_body_shapes.push(si);
+        for (si, shape) in body.shapes.iter().enumerate() {
+            let keep = active_src.get(shape.source_index).copied().unwrap_or(false);
+            if !keep && !skip_body_shapes.contains(&si) {
+                skip_body_shapes.push(si);
+            }
+        }
+    } else {
+        // Fallback heuristic when a model's VM bytecode contains an unmapped opcode:
+        // skip optional aftermarket rear-wing stay brackets on the rear deck.
+        for (si, shape) in body.shapes.iter().enumerate().skip(4).take(12) {
+            if shape.format != 0x4001 || !shape.bounds.is_valid() {
+                continue;
+            }
+            let tris: usize = shape.packets.iter().map(|p| p.indices.len() / 3).sum();
+            let b = shape.bounds;
+            if (8..=24).contains(&tris)
+                && b.min[2] > 1.15
+                && b.min[1] > 0.72
+                && (b.max[1] - b.min[1]) < 0.32
+                && b.min[0] < -0.30
+                && b.max[0] > 0.30
+            {
+                skip_body_shapes.push(si);
+            }
         }
     }
 
-    // Skip paired 0x4001 glass base meshes directly preceding a 0x4000 reflection-mask pass
-    // with identical packet count and near-identical bounds (prevents opaque-alpha stripes
-    // and z-fighting while keeping the sleek tinted 0x4000 glass shell).
-    for si in 0..body.shapes.len().saturating_sub(1) {
+    // Skip paired `0x4001` glass/lens base meshes that have a matching `0x4000` reflection-mask
+    // pass within the next 3 shapes (allowing an intervening `0x4002` env-map pass), keeping the
+    // sleek translucent `0x4000` shell without opaque white caps or z-fighting.
+    for si in 0..body.shapes.len() {
         if skip_body_shapes.contains(&si) {
             continue;
         }
         let s0 = &body.shapes[si];
-        let s1 = &body.shapes[si + 1];
-        if (s0.format & 0x0F) == 1
-            && (s1.format & 0x0F) == 0
-            && s0.packets.len() == s1.packets.len()
-            && !s0.packets.is_empty()
-            && s0.bounds.is_valid()
-            && s1.bounds.is_valid()
-        {
-            let c0 = s0.bounds.center();
-            let c1 = s1.bounds.center();
-            let d0 = (c0[0] - c1[0]).abs() + (c0[1] - c1[1]).abs() + (c0[2] - c1[2]).abs();
-            let sz0 = s0.bounds.size();
-            let sz1 = s1.bounds.size();
-            let ds = (sz0[0] - sz1[0]).abs() + (sz0[1] - sz1[1]).abs() + (sz0[2] - sz1[2]).abs();
-            if d0 < 0.08 && ds < 0.12 {
-                skip_body_shapes.push(si);
+        if (s0.format & 0x0F) != 1 || s0.packets.is_empty() || !s0.bounds.is_valid() {
+            continue;
+        }
+        let s0_tris: usize = s0.packets.iter().map(|p| p.indices.len() / 3).sum();
+        let mut matched = false;
+        for sj in (si + 1)..body.shapes.len().min(si + 4) {
+            if skip_body_shapes.contains(&sj) {
+                continue;
             }
+            let low = body.shapes[sj].format & 0x0F;
+            if low == 2 {
+                continue; // skip intervening env-map pass
+            }
+            if low == 0 {
+                let s1 = &body.shapes[sj];
+                let s1_tris: usize = s1.packets.iter().map(|p| p.indices.len() / 3).sum();
+                if (s0.packets.len() == s1.packets.len() || s0_tris == s1_tris)
+                    && s1.bounds.is_valid()
+                {
+                    let c0 = s0.bounds.center();
+                    let c1 = s1.bounds.center();
+                    let d0 =
+                        (c0[0] - c1[0]).abs() + (c0[1] - c1[1]).abs() + (c0[2] - c1[2]).abs();
+                    let sz0 = s0.bounds.size();
+                    let sz1 = s1.bounds.size();
+                    let ds =
+                        (sz0[0] - sz1[0]).abs() + (sz0[1] - sz1[1]).abs() + (sz0[2] - sz1[2]).abs();
+                    if d0 < 0.10 && ds < 0.14 {
+                        matched = true;
+                    }
+                }
+            }
+            break;
+        }
+        if matched {
+            skip_body_shapes.push(si);
         }
     }
 
@@ -566,6 +613,7 @@ pub fn parse_car_asset(
     }
 
     let wheels = estimate_wheel_placement(data, &body, &skip_body_shapes, bounds);
+    strip_alpha_wheel_arch_caps(&mut body, &skip_body_shapes, wheels);
 
     let load_slot = |slot: usize| -> Option<ModelSet> {
         let off = r_u32(data, slot) as usize;
@@ -600,6 +648,75 @@ pub fn parse_car_asset(
         paint_index: applied_paint,
         paint_preview_rgb,
     })
+}
+
+/// Remove sideways-facing outer-fender cutout cap triangles whose centroid sits inside a
+/// wheel-arch opening and samples `alpha == 0` in the texture (used on some `CAR4` bodies as
+/// alpha-tested arch masks while the rest of the body shader stays opaque for Early-Z).
+fn strip_alpha_wheel_arch_caps(body: &mut ModelSet, skip: &[usize], wheels: WheelPlacement) {
+    let min_x = wheels.half_track * 0.85;
+    let axles = [
+        (wheels.front_z, wheels.radius_front * 1.04),
+        (wheels.rear_z, wheels.radius_rear * 1.04),
+    ];
+    let tex_sets = &body.texture_sets;
+    for (si, shape) in body.shapes.iter_mut().enumerate() {
+        if skip.contains(&si) || (shape.format & 0x0F) != 1 {
+            continue;
+        }
+        for pkt in &mut shape.packets {
+            if pkt.tex_id == 0 || pkt.indices.len() < 3 {
+                continue;
+            }
+            let Some(dt) = tex_sets
+                .get(pkt.texset_id)
+                .and_then(|ts| ts.textures.get((pkt.tex_id - 1) as usize))
+            else {
+                continue;
+            };
+            if !dt.has_alpha || dt.width == 0 || dt.height == 0 {
+                continue;
+            }
+            let mut filtered = Vec::with_capacity(pkt.indices.len());
+            for tri in pkt.indices.chunks_exact(3) {
+                let a = pkt.vertices[tri[0] as usize];
+                let b = pkt.vertices[tri[1] as usize];
+                let c = pkt.vertices[tri[2] as usize];
+                let cx = (a.pos[0] + b.pos[0] + c.pos[0]) / 3.0;
+                let cy = (a.pos[1] + b.pos[1] + c.pos[1]) / 3.0;
+                let cz = (a.pos[2] + b.pos[2] + c.pos[2]) / 3.0;
+                let mut drop_tri = false;
+                if cx.abs() >= min_x {
+                    let in_arch = axles.iter().any(|&(az, r)| {
+                        let dz = cz - az;
+                        let dy = cy - r * 0.92;
+                        dz * dz + dy * dy <= r * r
+                    });
+                    if in_arch {
+                        let fnrm = cross(sub(b.pos, a.pos), sub(c.pos, a.pos));
+                        let flen = (fnrm[0] * fnrm[0] + fnrm[1] * fnrm[1] + fnrm[2] * fnrm[2]).sqrt();
+                        if flen > 1e-6 && (fnrm[0].abs() / flen) > 0.72 {
+                            let mu = ((a.uv[0] + b.uv[0] + c.uv[0]) / 3.0).clamp(0.0, 1.0);
+                            let mv = ((a.uv[1] + b.uv[1] + c.uv[1]) / 3.0).clamp(0.0, 1.0);
+                            let px = ((mu * (dt.width - 1) as f32) as usize)
+                                .min(dt.width as usize - 1);
+                            let py = ((mv * (dt.height - 1) as f32) as usize)
+                                .min(dt.height as usize - 1);
+                            if dt.rgba[(py * dt.width as usize + px) * 4 + 3] < 8 {
+                                drop_tri = true;
+                            }
+                        }
+                    }
+                }
+                if !drop_tri {
+                    filtered.extend_from_slice(tri);
+                }
+            }
+            if filtered.len() != pkt.indices.len() {
+                pkt.indices = filtered;
+            }
+        }
+    }
 }
 
 fn estimate_wheel_placement(
@@ -661,16 +778,17 @@ fn estimate_wheel_placement(
     let rf = (diam_f * 0.5).clamp(0.24, 0.36);
     let rr = (diam_r * 0.5).clamp(0.24, 0.38);
 
-    // Search for the wheel-arch opening along the lower outer fender: find the Z bin in each
-    // plausible axle window that has the highest minimum vertex Y (the arch cutout apex).
-    let f_lo = z_min + len * 0.16;
-    let f_hi = z_min + len * 0.25;
-    let r_lo = z_max - len * 0.25;
-    let r_hi = z_max - len * 0.15;
-    let x_thresh = half_w * 0.84;
+    // Locate each wheel-arch opening along the lower outer fender by finding the midpoint of the
+    // longest contiguous open span (empty or min_y > 0.36 m) bounded by low bumper/sill geometry.
+    let f_lo = z_min + len * 0.08;
+    let f_hi = z_min + len * 0.38;
+    let r_lo = z_max - len * 0.38;
+    let r_hi = z_max - len * 0.08;
+    let x_thresh = half_w * 0.80;
 
-    let find_arch_z = |lo: f32, hi: f32, fallback: f32| -> f32 {
-        let bins = 16usize;
+    let find_arch_z = |lo: f32, hi: f32, fallback: f32, wheel_r: f32| -> f32 {
+        let bins = 32usize;
+        let span = (hi - lo).max(0.2);
         let mut min_y = vec![f32::INFINITY; bins];
         for (si, shape) in body.shapes.iter().enumerate() {
             if skip.contains(&si) || (shape.format & 0x0F) != 1 {
@@ -678,35 +796,92 @@ fn estimate_wheel_placement(
             }
             for pkt in &shape.packets {
                 for v in &pkt.vertices {
-                    if v.pos[0].abs() >= x_thresh && v.pos[1] >= 0.08 && v.pos[1] <= 0.78 {
-                        if v.pos[2] >= lo && v.pos[2] <= hi {
-                            let t = ((v.pos[2] - lo) / (hi - lo).max(1e-3)).clamp(0.0, 0.999);
-                            let b = (t * bins as f32) as usize;
-                            if v.pos[1] < min_y[b] {
-                                min_y[b] = v.pos[1];
-                            }
+                    if v.pos[0].abs() >= x_thresh
+                        && v.pos[1] >= 0.06
+                        && v.pos[1] <= 0.78
+                        && v.pos[2] >= lo
+                        && v.pos[2] <= hi
+                    {
+                        let t = ((v.pos[2] - lo) / span).clamp(0.0, 0.999);
+                        let b = (t * bins as f32) as usize;
+                        if v.pos[1] < min_y[b] {
+                            min_y[b] = v.pos[1];
                         }
                     }
                 }
             }
         }
-        let mut best_y = 0.0f32;
-        let mut best_z = fallback;
-        for b in 1..(bins - 1) {
-            let y = min_y[b];
-            if y.is_finite() && y > best_y && y > 0.38 {
-                best_y = y;
-                best_z = lo + ((b as f32 + 0.5) / bins as f32) * (hi - lo);
+        let open_y = (wheel_r * 1.15).clamp(0.32, 0.44);
+        let mut best_len = 0usize;
+        let mut best_mid = None;
+        let mut cur_start: Option<usize> = None;
+        for b in 0..=bins {
+            let is_open = b < bins && (!min_y[b].is_finite() || min_y[b] > open_y);
+            match (is_open, cur_start) {
+                (true, None) => cur_start = Some(b),
+                (false, Some(st)) => {
+                    let has_left = st > 0 && min_y[st - 1].is_finite();
+                    let has_right = b < bins && min_y[b].is_finite();
+                    let run = b - st;
+                    let run_m = (run as f32 / bins as f32) * span;
+                    if has_left && has_right && run_m >= wheel_r * 1.2 && run > best_len {
+                        best_len = run;
+                        best_mid = Some(lo + ((st as f32 + b as f32) * 0.5 / bins as f32) * span);
+                    }
+                    cur_start = None;
+                }
+                _ => {}
             }
         }
-        best_z.clamp(lo + 0.04, hi - 0.04)
+        if let Some(z) = best_mid {
+            return z.clamp(lo + 0.06, hi - 0.06);
+        }
+        // Fallback: highest-Y finite bin inside the core axle band.
+        let mut best_y = 0.0f32;
+        let mut best_z = fallback;
+        for b in 2..(bins - 2) {
+            let y = min_y[b];
+            if y.is_finite() && y > best_y && y > 0.36 {
+                best_y = y;
+                best_z = lo + ((b as f32 + 0.5) / bins as f32) * span;
+            }
+        }
+        best_z.clamp(lo + 0.06, hi - 0.06)
     };
 
-    let front_z = find_arch_z(f_lo, f_hi, z_min + len * 0.21);
-    let rear_z = find_arch_z(r_lo, r_hi, z_max - len * 0.20);
+    let front_z = find_arch_z(f_lo, f_hi, z_min + len * 0.21, rf);
+    let rear_z = find_arch_z(r_lo, r_hi, z_max - len * 0.20, rr);
     let width_front = (rf * 0.70).clamp(0.18, 0.28);
     let width_rear = (rr * 0.76).clamp(0.19, 0.31);
-    let half_track = (half_w - width_rear * 0.44).clamp(0.56, 0.98);
+
+    // Measure outer fender width right at the wheel arches so flared fenders stay flush with tires.
+    let mut xs_arch = Vec::new();
+    for (si, shape) in body.shapes.iter().enumerate() {
+        if skip.contains(&si) || (shape.format & 0x0F) != 1 {
+            continue;
+        }
+        for pkt in &shape.packets {
+            for v in &pkt.vertices {
+                let near_f = (v.pos[2] - front_z).abs() <= rf * 1.15;
+                let near_r = (v.pos[2] - rear_z).abs() <= rr * 1.15;
+                if (near_f || near_r)
+                    && v.pos[1] >= 0.14
+                    && v.pos[1] <= 0.78
+                    && v.pos[0].abs() >= half_w * 0.85
+                    && v.pos[0].abs() <= half_w * 1.18
+                {
+                    xs_arch.push(v.pos[0].abs());
+                }
+            }
+        }
+    }
+    let fender_half_w = if xs_arch.len() >= 8 {
+        xs_arch.sort_by(f32::total_cmp);
+        xs_arch[(xs_arch.len() * 96) / 100].clamp(half_w, 1.12)
+    } else {
+        half_w
+    };
+    let half_track = (fender_half_w - width_rear * 0.42).clamp(0.56, 1.02);
 
     WheelPlacement {
         front_z,
@@ -1115,13 +1290,14 @@ fn scan_model_draws(code: &[u8], shape_count: usize, texset_count: usize) -> Vec
     let mut out = Vec::new();
     let mut cur_ts = 0usize;
     let mut i = 0usize;
-    let limit = code.len().min(4096);
+    let limit = code.len().min(8192);
     while i < limit {
         let op = code[i];
         i += 1;
         match op {
             0x00 => break,
-            0x01 | 0x0C | 0x0D | 0x1A | 0x1B | 0x22 | 0x23 | 0x25 | 0x26 | 0x2D | 0x2E => {}
+            0x01 | 0x0C | 0x0D | 0x1A | 0x1B | 0x1D | 0x1E | 0x22 | 0x23 | 0x25 | 0x26 | 0x2D
+            | 0x2E | 0x56 | 0x57 | 0x58 => {}
             0x04 => {
                 if i >= limit {
                     break;
@@ -1148,6 +1324,17 @@ fn scan_model_draws(code: &[u8], shape_count: usize, texset_count: usize) -> Vec
                     });
                 }
             }
+            0x06 => {
+                if i + 3 > limit {
+                    break;
+                }
+                let cnt = code[i + 2] as usize;
+                let skip = 3 + cnt * 2;
+                if i + skip > limit {
+                    break;
+                }
+                i += skip;
+            }
             0x2B => {
                 if i >= limit {
                     break;
@@ -1158,10 +1345,10 @@ fn scan_model_draws(code: &[u8], shape_count: usize, texset_count: usize) -> Vec
                     cur_ts = ts;
                 }
             }
-            0x02 | 0x06 | 0x1C | 0x1D | 0x20 => {
+            0x02 | 0x09 | 0x1C | 0x20 => {
                 i += 2;
             }
-            0x08 | 0x09 | 0x2F | 0x58 | 0x59 => {
+            0x08 | 0x1F | 0x2F | 0x50 | 0x59 => {
                 i += 1;
             }
             0x21 | 0x24 => {
@@ -1177,6 +1364,127 @@ fn scan_model_draws(code: &[u8], shape_count: usize, texset_count: usize) -> Vec
         }
     }
     out
+}
+
+/// Execute `model[0]`'s VM bytecode with all state variables set to `0` (stock aero, lights off,
+/// primary LOD). Returns `Some(draws)` only when execution cleanly terminates at `0x00` with
+/// at least 4 draw calls.
+fn eval_default_model_draws(
+    mdls_data: &[u8],
+    shape_count: usize,
+    texset_count: usize,
+) -> Option<Vec<DrawCall>> {
+    if mdls_data.len() < 0x50 || &mdls_data[0..4] != MDLS_MAGIC {
+        return None;
+    }
+    let model_count = r_u16(mdls_data, 0x16) as usize;
+    let models_off = r_u32(mdls_data, 0x38) as usize;
+    if model_count == 0 || models_off == 0 || models_off + 0x28 > mdls_data.len() {
+        return None;
+    }
+    let cmd_off = r_u32(mdls_data, models_off + 24) as usize;
+    if cmd_off == 0 || cmd_off >= mdls_data.len() {
+        return None;
+    }
+    let code = &mdls_data[cmd_off..];
+    let mut out = Vec::new();
+    let mut cur_ts = 0usize;
+    let mut i = 0usize;
+    let mut steps = 0usize;
+    while i < code.len() && steps < 4096 {
+        steps += 1;
+        let op = code[i];
+        i += 1;
+        match op {
+            0x00 => return (out.len() >= 4).then_some(out),
+            0x01 | 0x0C | 0x0D | 0x1A | 0x1B | 0x1D | 0x1E | 0x22 | 0x23 | 0x25 | 0x26 | 0x2D
+            | 0x2E | 0x56 | 0x57 | 0x58 => {}
+            0x04 => {
+                if i >= code.len() {
+                    return None;
+                }
+                let s = code[i] as usize;
+                i += 1;
+                if s < shape_count {
+                    out.push(DrawCall {
+                        shape_index: s,
+                        texset_index: cur_ts,
+                    });
+                }
+            }
+            0x05 => {
+                if i + 2 > code.len() {
+                    return None;
+                }
+                let s = u16::from_le_bytes([code[i], code[i + 1]]) as usize;
+                i += 2;
+                if s < shape_count {
+                    out.push(DrawCall {
+                        shape_index: s,
+                        texset_index: cur_ts,
+                    });
+                }
+            }
+            0x06 => {
+                if i + 3 > code.len() {
+                    return None;
+                }
+                let cnt = code[i + 2] as usize;
+                let tbl = i + 3;
+                if tbl + cnt * 2 > code.len() {
+                    return None;
+                }
+                if cnt > 0 {
+                    // Self-relative jump offset for case 0 (`val = 0`).
+                    let rel = u16::from_le_bytes([code[tbl], code[tbl + 1]]) as usize;
+                    i = tbl + rel;
+                } else {
+                    i = tbl;
+                }
+            }
+            0x08 => {
+                if i >= code.len() {
+                    return None;
+                }
+                let rel = code[i] as usize;
+                i += rel;
+            }
+            0x09 => {
+                if i + 2 > code.len() {
+                    return None;
+                }
+                let rel = u16::from_le_bytes([code[i], code[i + 1]]) as usize;
+                i += rel;
+            }
+            0x2B => {
+                if i >= code.len() {
+                    return None;
+                }
+                let ts = code[i] as usize;
+                i += 1;
+                if ts < texset_count {
+                    cur_ts = ts;
+                }
+            }
+            0x02 | 0x1C | 0x20 => {
+                i += 2;
+            }
+            0x1F | 0x2F | 0x50 | 0x59 => {
+                i += 1;
+            }
+            0x21 | 0x24 => {
+                i += 4;
+            }
+            0x11 => {
+                i += 12;
+            }
+            0x10 => {
+                i += 64;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn parse_shape(source_index: usize, data: &[u8]) -> Result<Shape> {
@@ -1624,5 +1932,35 @@ mod tests {
         let env = parse_env0(&e).expect("parse env0");
         assert!((env.sun_dir[1] - 0.8).abs() < 1e-4);
         assert_eq!(env.far_clip, 5000.0);
+    }
+
+    #[test]
+    fn eval_default_model_draws_handles_switch_and_jmp() {
+        let mut buf = vec![0u8; 0xC0];
+        buf[0..4].copy_from_slice(b"MDLS");
+        let blen = buf.len() as u32;
+        buf[4..8].copy_from_slice(&blen.to_le_bytes());
+        buf[0x16..0x18].copy_from_slice(&1u16.to_le_bytes()); // model_count = 1
+        buf[0x38..0x3C].copy_from_slice(&0x50u32.to_le_bytes()); // models_off
+        buf[0x50 + 24..0x50 + 28].copy_from_slice(&0x80u32.to_le_bytes()); // model[0].cmd_off
+        // Bytecode at 0x80:
+        //   0x00: 04 01             DRAW 1
+        //   0x02: 06 07 00 02       SWITCH var=7 cnt=2 (tbl = 0x06)
+        //   0x06: 04 00 08 00       case0 -> 0x06+4=0x0a, case1 -> 0x08+8=0x10
+        //   0x0a: 04 02             DRAW 2 (case 0)
+        //   0x0c: 08 03             JMP8 +3 -> 0x0d+3=0x10
+        //   0x0e: 04 03             DRAW 3 (skipped case 1)
+        //   0x10: 04 04             DRAW 4
+        //   0x12: 2b 05 04 05       BIND_TS 5, DRAW 5
+        //   0x16: 00                END
+        let code: &[u8] = &[
+            0x04, 0x01, 0x06, 0x07, 0x00, 0x02, 0x04, 0x00, 0x08, 0x00, 0x04, 0x02, 0x08, 0x03,
+            0x04, 0x03, 0x04, 0x04, 0x2B, 0x05, 0x04, 0x05, 0x00,
+        ];
+        buf[0x80..0x80 + code.len()].copy_from_slice(code);
+        let draws = eval_default_model_draws(&buf, 10, 6).expect("clean END");
+        let pairs: Vec<(usize, usize)> =
+            draws.iter().map(|d| (d.shape_index, d.texset_index)).collect();
+        assert_eq!(pairs, vec![(1, 0), (2, 0), (4, 0), (5, 5)]);
     }
 }

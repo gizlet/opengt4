@@ -49,7 +49,7 @@ fn vs_main(in: VsIn) -> VsOut {
     let dist = max(length(to_eye), 0.0001);
     let vdir = to_eye / dist;
     var fog = 0.0;
-    if (frame.params.y != 0 && frame.fog_range.y > frame.fog_range.x) {
+    if ((frame.params.y != 0 || frame.params.w != 0) && frame.fog_range.y > frame.fog_range.x) {
         let max_fog = select(0.55, frame.fog_range.z, frame.fog_range.z > 0.0);
         fog = clamp((dist - frame.fog_range.x) / (frame.fog_range.y - frame.fog_range.x), 0.0, max_fog);
     }
@@ -116,14 +116,34 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     if (unlit) {
         lit = base + draw.emissive.rgb;
     } else {
+        let env_mode = frame.params.z;
+        let is_outdoor = frame.params.w != 0;
         let l = frame.sun_dir.xyz;
         let ndotl = max(dot(n, l), 0.0);
         let fill = max(dot(n, vec3<f32>(-l.x * 0.94, 0.34, -l.z * 0.94)), 0.0);
         let hemi = n.y * 0.5 + 0.5;
-        let sky_col = select(vec3<f32>(0.56, 0.62, 0.72), vec3<f32>(0.62, 0.70, 0.82), is_course);
-        let gnd_col = select(vec3<f32>(0.24, 0.25, 0.29), vec3<f32>(0.36, 0.34, 0.31), is_course);
+        var sky_col = select(vec3<f32>(0.56, 0.62, 0.72), vec3<f32>(0.62, 0.70, 0.82), is_course);
+        var gnd_col = select(vec3<f32>(0.24, 0.25, 0.29), vec3<f32>(0.36, 0.34, 0.31), is_course);
+        var sun_col = vec3<f32>(1.06, 1.02, 0.95) * 0.98;
+        var fill_col = vec3<f32>(0.42, 0.48, 0.58) * 0.30;
+        if (is_outdoor && env_mode == 1) {
+            sky_col = vec3<f32>(0.44, 0.42, 0.58);
+            gnd_col = vec3<f32>(0.25, 0.21, 0.21);
+            sun_col = vec3<f32>(1.24, 0.86, 0.62) * 0.96;
+            fill_col = vec3<f32>(0.48, 0.38, 0.52) * 0.34;
+        } else if (is_outdoor && env_mode == 2) {
+            sky_col = vec3<f32>(0.26, 0.32, 0.48);
+            gnd_col = vec3<f32>(0.12, 0.13, 0.17);
+            sun_col = vec3<f32>(0.66, 0.72, 0.86) * 0.76;
+            fill_col = vec3<f32>(0.56, 0.44, 0.32) * 0.34;
+        } else if (is_outdoor && env_mode == 3) {
+            sky_col = vec3<f32>(0.60, 0.64, 0.68);
+            gnd_col = vec3<f32>(0.32, 0.34, 0.36);
+            sun_col = vec3<f32>(0.88, 0.92, 0.96) * 0.74;
+            fill_col = vec3<f32>(0.48, 0.52, 0.56) * 0.36;
+        }
         let ambient = mix(gnd_col, sky_col, hemi);
-        lit = base * (ambient + vec3<f32>(1.06, 1.02, 0.95) * ndotl * 0.98 + vec3<f32>(0.42, 0.48, 0.58) * fill * 0.30);
+        lit = base * (ambient + sun_col * ndotl + fill_col * fill);
         if (!is_course && mode == 0) {
             let v = in.view_dir_fog.xyz;
             let h = normalize(l + v);
@@ -138,17 +158,30 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
             let omv = 1.0 - max(dot(n, v), 0.0);
             let fresnel = omv * omv * omv;
             let ry = reflect(-v, n).y;
-            let sky_r = mix(vec3<f32>(0.22, 0.24, 0.30), vec3<f32>(0.88, 0.94, 1.0), clamp(ry * 0.5 + 0.5, 0.0, 1.0));
+            var sky_r = mix(vec3<f32>(0.22, 0.24, 0.30), vec3<f32>(0.88, 0.94, 1.0), clamp(ry * 0.5 + 0.5, 0.0, 1.0));
+            var band_col = vec3<f32>(0.28, 0.32, 0.38);
+            if (is_outdoor) {
+                if (env_mode == 2) {
+                    sky_r = mix(vec3<f32>(0.08, 0.09, 0.14), vec3<f32>(0.36, 0.44, 0.62), clamp(ry * 0.5 + 0.5, 0.0, 1.0));
+                    band_col = vec3<f32>(0.32, 0.24, 0.16);
+                } else {
+                    sky_r = mix(sky_r, frame.fog_color.rgb * 1.15, 0.38);
+                    if (env_mode == 1) {
+                        band_col = vec3<f32>(0.42, 0.24, 0.16);
+                    }
+                }
+            }
             let horizon_band = clamp(1.0 - abs(ry - 0.12) * 5.0, 0.0, 1.0);
-            let env_refl = sky_r + vec3<f32>(0.28, 0.32, 0.38) * (horizon_band * horizon_band);
+            let env_refl = sky_r + band_col * (horizon_band * horizon_band);
             lit = lit
                 + base * spec_lum * ndh8 * 0.18
                 + spec_rgb * ndh64 * 0.95
                 + env_refl * (0.06 + fresnel * 0.48) * spec_lum;
         }
         lit = lit + draw.emissive.rgb;
-        if (is_course) {
-            lit = mix(lit, frame.fog_color.rgb, in.view_dir_fog.w);
+        if (is_course || is_outdoor) {
+            let fog_w = in.view_dir_fog.w * select(1.0, 0.65, !is_course);
+            lit = mix(lit, frame.fog_color.rgb, fog_w);
         }
     }
 

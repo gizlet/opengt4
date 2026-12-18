@@ -197,6 +197,7 @@ fn should_include(
         "sound" => !selective && opts.include_sound,
         "dnas" | "eyetoy" | "printer" => false,
         "specdb" | "rtext" | "text" | "config" | "cameras" => true,
+        "projects" if path.starts_with("projects/arcade/") && path.ends_with("/rtext.rt2") => true,
         "car" => {
             if let Some(rest) = path.strip_prefix("car/menu/") {
                 if !selective {

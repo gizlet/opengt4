@@ -14,11 +14,11 @@ pub use generated::{
 #[repr(C)]
 pub struct FrameUniforms {
     pub view_proj: [f32; 16],
-    pub eye_pos: [f32; 4],
-    pub sun_dir: [f32; 4],
+    pub eye_pos: [f32; 4],   // [x, y, z, shadow_floor]
+    pub sun_dir: [f32; 4],   // [x, y, z, course_gain]
     pub fog_range: [f32; 4], // [near, far, max_fog, max_grad_x]
     pub fog_color: [f32; 4], // [r, g, b, max_grad_y]
-    pub params: [i32; 4],    // [mode, is_course, 0, 0]
+    pub params: [i32; 4],    // [mode, is_course, sky_mode, is_outdoor]
 }
 
 #[derive(Clone, Copy)]
@@ -34,8 +34,12 @@ pub struct DrawUniforms {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct SkyUniforms {
-    pub top: [f32; 4],
-    pub bottom_horizon: [f32; 4],
+    pub top: [f32; 4],       // xyz = zenith RGB, w = mode (0=day, 1=dusk, 2=night, 3=overcast, 4=showroom, 5=viewer)
+    pub bottom: [f32; 4],    // xyz = horizon RGB, w = cloud_amount (0..1)
+    pub sun: [f32; 4],       // xyz = world sun_dir, w = sun_intensity
+    pub cam_right: [f32; 4], // xyz = right * tan(fov_x / 2)
+    pub cam_up: [f32; 4],    // xyz = up * tan(fov_y / 2)
+    pub cam_fwd: [f32; 4],   // xyz = unit forward
 }
 
 #[derive(Clone, Copy)]

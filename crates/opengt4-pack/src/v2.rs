@@ -238,6 +238,9 @@ pub fn pack_source_v2(
                 skipped += 1;
             }
             "specdb" | "rtext" | "text" | "config" | "cameras" => copy_paths.push(path),
+            "projects" if path.starts_with("projects/arcade/") && path.ends_with("/rtext.rt2") => {
+                copy_paths.push(path)
+            }
             "bgm" | "music" if opts.include_bgm => copy_paths.push(path),
             _ => skipped += 1,
         }

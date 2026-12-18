@@ -232,25 +232,34 @@ pub struct EnvironmentStyle {
     pub sky_bottom: Vec3,
     pub fog_color: Vec3,
     pub fog_max: f32,
+    pub sky_mode: i32, // 0 = day, 1 = dusk, 2 = night, 3 = overcast
+    pub course_gain: f32,
+    pub shadow_floor: f32,
+    pub cloud_amount: f32,
+    pub sun_intensity: f32,
 }
 
 impl Default for EnvironmentStyle {
     fn default() -> Self {
         Self {
             sun_dir: normalize([-0.48, 0.78, -0.40]),
-            sky_top: [0.16, 0.44, 0.86],
-            sky_bottom: [0.82, 0.90, 0.98],
-            fog_color: [0.72, 0.82, 0.94],
-            fog_max: 0.42,
+            sky_top: [0.15, 0.42, 0.84],
+            sky_bottom: [0.80, 0.89, 0.97],
+            fog_color: [0.68, 0.78, 0.90],
+            fog_max: 0.50,
+            sky_mode: 0,
+            course_gain: 1.72,
+            shadow_floor: 0.032,
+            cloud_amount: 0.50,
+            sun_intensity: 0.95,
         }
     }
 }
 
 impl EnvironmentStyle {
-    /// Blend parsed `Env0` track lighting with crisp daylight defaults so each
-    /// circuit reflects its native atmosphere without turning muddy.
-    pub fn from_course_env(env: CourseEnv) -> Self {
-        let base = Self::default();
+    /// Classify parsed `Env0` track lighting into night, dusk, overcast, or crisp daylight
+    /// so each circuit reflects its native atmosphere without turning muddy.
+    pub fn from_course_env(env: CourseEnv, course_name: &str) -> Self {
         let lerp3 = |a: Vec3, b: Vec3, t: f32| -> Vec3 {
             [
                 a[0] + (b[0] - a[0]) * t,
@@ -258,28 +267,105 @@ impl EnvironmentStyle {
                 a[2] + (b[2] - a[2]) * t,
             ]
         };
-        let sun = normalize([env.sun_dir[0], env.sun_dir[1].max(0.24), env.sun_dir[2]]);
+        let sun_len = (env.sun_dir[0] * env.sun_dir[0]
+            + env.sun_dir[1] * env.sun_dir[1]
+            + env.sun_dir[2] * env.sun_dir[2])
+        .sqrt();
+        let fog_lum =
+            env.fog_color[0] * 0.299 + env.fog_color[1] * 0.587 + env.fog_color[2] * 0.114;
+        let dif_lum =
+            env.sun_diffuse[0] * 0.299 + env.sun_diffuse[1] * 0.587 + env.sun_diffuse[2] * 0.114;
+
+        // Night / tunnel circuits (zero sun vector or very dark diffuse + fog).
+        if sun_len < 0.2 || (dif_lum < 0.45 && fog_lum < 0.25) {
+            let fc = [
+                env.fog_color[0].clamp(0.03, 0.16),
+                env.fog_color[1].clamp(0.04, 0.18),
+                env.fog_color[2].clamp(0.06, 0.22),
+            ];
+            return Self {
+                sun_dir: normalize([0.35, 0.65, 0.67]),
+                sky_top: [0.02, 0.03, 0.07],
+                sky_bottom: [0.10, 0.12, 0.18],
+                fog_color: lerp3([0.06, 0.08, 0.13], fc, 0.45),
+                fog_max: 0.72,
+                sky_mode: 2,
+                course_gain: 1.46,
+                shadow_floor: 0.008,
+                cloud_amount: 0.0,
+                sun_intensity: 0.0,
+            };
+        }
+
+        // Dusk / golden-hour evening circuits (low sun or strongly warm diffuse).
+        if env.sun_dir[1] < 0.26 || (env.sun_diffuse[0] - env.sun_diffuse[2]) > 0.30 {
+            let sun = normalize([env.sun_dir[0], env.sun_dir[1].max(0.14), env.sun_dir[2]]);
+            let fc = [
+                env.fog_color[0].clamp(0.18, 0.62),
+                env.fog_color[1].clamp(0.16, 0.52),
+                env.fog_color[2].clamp(0.16, 0.50),
+            ];
+            return Self {
+                sun_dir: sun,
+                sky_top: [0.09, 0.12, 0.26],
+                sky_bottom: [0.58, 0.32, 0.20],
+                fog_color: lerp3([0.42, 0.28, 0.24], fc, 0.50),
+                fog_max: 0.62,
+                sky_mode: 1,
+                course_gain: 1.58,
+                shadow_floor: 0.018,
+                cloud_amount: 0.45,
+                sun_intensity: 1.0,
+            };
+        }
+
+        // Overcast / wet-weather circuits.
+        if course_name.to_ascii_lowercase().contains("wet") {
+            let sun = normalize([env.sun_dir[0], env.sun_dir[1].max(0.32), env.sun_dir[2]]);
+            return Self {
+                sun_dir: sun,
+                sky_top: [0.36, 0.41, 0.47],
+                sky_bottom: [0.68, 0.72, 0.76],
+                fog_color: [0.56, 0.60, 0.65],
+                fog_max: 0.68,
+                sky_mode: 3,
+                course_gain: 1.54,
+                shadow_floor: 0.025,
+                cloud_amount: 0.90,
+                sun_intensity: 0.0,
+            };
+        }
+
+        // Clear / crisp daylight (softened slightly for cool morning haze).
+        let sun = normalize([env.sun_dir[0], env.sun_dir[1].max(0.28), env.sun_dir[2]]);
+        let misty = fog_lum < 0.35 || env.sun_dir[1] < 0.40;
+        let sky_top = if misty { [0.28, 0.48, 0.74] } else { [0.15, 0.42, 0.84] };
         let fog_clamped = [
-            env.fog_color[0].clamp(0.18, 0.96),
-            env.fog_color[1].clamp(0.18, 0.96),
-            env.fog_color[2].clamp(0.18, 0.96),
+            env.fog_color[0].clamp(0.32, 0.94),
+            env.fog_color[1].clamp(0.34, 0.94),
+            env.fog_color[2].clamp(0.36, 0.96),
         ];
         let sky_clamped = [
-            env.sky_horizon[0].clamp(0.35, 1.0),
-            env.sky_horizon[1].clamp(0.35, 1.0),
-            env.sky_horizon[2].clamp(0.35, 1.0),
+            env.sky_horizon[0].clamp(0.42, 1.0),
+            env.sky_horizon[1].clamp(0.44, 1.0),
+            env.sky_horizon[2].clamp(0.46, 1.0),
         ];
         Self {
             sun_dir: sun,
-            sky_top: base.sky_top,
-            sky_bottom: lerp3(base.sky_bottom, sky_clamped, 0.35),
-            fog_color: lerp3(base.fog_color, fog_clamped, 0.55),
-            fog_max: base.fog_max,
+            sky_top,
+            sky_bottom: lerp3([0.80, 0.89, 0.97], sky_clamped, 0.35),
+            fog_color: lerp3([0.68, 0.78, 0.90], fog_clamped, 0.50),
+            fog_max: if misty { 0.58 } else { 0.50 },
+            sky_mode: 0,
+            course_gain: 1.72,
+            shadow_floor: 0.032,
+            cloud_amount: if misty { 0.62 } else { 0.50 },
+            sun_intensity: if misty { 0.80 } else { 0.95 },
         }
     }
 }
 
-const MAX_BATCH_QUADS: usize = 256;
+const MAX_BATCH_QUADS: usize = 512;
 
 pub struct Renderer {
     gpu: GfxDevice,
@@ -652,7 +738,7 @@ impl Renderer {
         };
         self.env = course
             .env
-            .map(EnvironmentStyle::from_course_env)
+            .map(|e| EnvironmentStyle::from_course_env(e, &course.name))
             .unwrap_or_default();
         let vls_coords = course
             .vls
@@ -687,7 +773,7 @@ impl Renderer {
         );
         self.env = course
             .env
-            .map(EnvironmentStyle::from_course_env)
+            .map(|e| EnvironmentStyle::from_course_env(e, &course.name))
             .unwrap_or_default();
         let draws = world.draws.len();
         self.course = Some(CourseGpu {
@@ -806,16 +892,16 @@ impl Renderer {
         if let Some((mesh, is_c, rad)) = viewer_scene {
             let vp = proj.mul(view);
             let frustum = if *is_c { Some(Frustum::from_view_proj(vp)) } else { None };
-            let frame = make_frame_uniforms(vp, eye, *is_c, (*rad * 1.1, *rad * 4.5), shading, env);
+            let frame = make_frame_uniforms(vp, eye, *is_c, *is_c, (*rad * 1.1, *rad * 4.5), shading, env);
             pass.set_uniform(0, &frame);
             stats.ubo_uploads += 1;
             draw_gpu_mesh(&mut pass, pipes, mesh, Mat4::IDENTITY, shading, frustum.as_ref(), None, 1, !*is_c, &mut stats);
-            draw_sky(&mut pass, pipes, is_course, false, env, &mut stats);
+            draw_sky(&mut pass, pipes, view, proj, is_course, false, env, &mut stats);
             pass.set_uniform(0, &frame);
             stats.ubo_uploads += 1;
             draw_gpu_mesh(&mut pass, pipes, mesh, Mat4::IDENTITY, shading, frustum.as_ref(), None, 2, true, &mut stats);
         } else {
-            draw_sky(&mut pass, pipes, is_course, false, env, &mut stats);
+            draw_sky(&mut pass, pipes, Mat4::IDENTITY, Mat4::IDENTITY, is_course, false, env, &mut stats);
         }
     }
 
@@ -960,7 +1046,8 @@ impl Renderer {
             visible_idx.push((ci, dx * dx + dy * dy + dz * dz));
         }
 
-        // Batch all shadows, brake-light glows, and tire-smoke/dust particles into ONE stream VBO
+        let env = self.env;
+        // Batch all shadows, lamp glows, headlight pools, and particles into ONE stream VBO
         // upload before starting the render pass (turns ~100+ draw/UBO pairs into at most 3).
         self.quad_verts.clear();
         let mut push_quad = |p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, color: Vec4| -> bool {
@@ -996,9 +1083,11 @@ impl Renderer {
             }
         }
         let mut brake_quads = 0u32;
+        let low_light = !is_showroom && env.sky_mode != 0;
         for &(ci, dist_sq) in &visible_idx {
             let inst = &cars[ci];
-            if !inst.braking || (!is_showroom && dist_sq > 90.0 * 90.0) {
+            let near_lamps = is_showroom || dist_sq <= 90.0 * 90.0;
+            if (!inst.braking && !low_light) || !near_lamps {
                 continue;
             }
             let gpu = self.cars[inst.handle.0].as_ref().unwrap();
@@ -1007,15 +1096,76 @@ impl Renderer {
             let by = gpu.rear_y_mid + body_lift;
             let bz = gpu.rear_z_edge + 0.03;
             let m = inst.body_matrix;
-            for &side in &[-bx, bx] {
+            if inst.braking {
+                let halo_a = if env.sky_mode == 2 { 0.56 } else { 0.36 };
+                for &side in &[-bx, bx] {
+                    // Wide soft crimson halo + bright inner core.
+                    if push_quad(
+                        m.transform_point([side - 0.36, by - 0.16, bz]),
+                        m.transform_point([side + 0.36, by - 0.16, bz]),
+                        m.transform_point([side + 0.36, by + 0.16, bz]),
+                        m.transform_point([side - 0.36, by + 0.16, bz]),
+                        [1.35, 0.08, 0.05, halo_a],
+                    ) {
+                        brake_quads += 1;
+                    }
+                    if push_quad(
+                        m.transform_point([side - 0.17, by - 0.065, bz + 0.005]),
+                        m.transform_point([side + 0.17, by - 0.065, bz + 0.005]),
+                        m.transform_point([side + 0.17, by + 0.065, bz + 0.005]),
+                        m.transform_point([side - 0.17, by + 0.065, bz + 0.005]),
+                        [1.90, 0.28, 0.14, 0.88],
+                    ) {
+                        brake_quads += 1;
+                    }
+                }
+            } else if low_light {
+                let run_a = match env.sky_mode {
+                    2 => 0.42,
+                    1 => 0.24,
+                    _ => 0.14,
+                };
+                for &side in &[-bx, bx] {
+                    if push_quad(
+                        m.transform_point([side - 0.20, by - 0.08, bz]),
+                        m.transform_point([side + 0.20, by - 0.08, bz]),
+                        m.transform_point([side + 0.20, by + 0.08, bz]),
+                        m.transform_point([side - 0.20, by + 0.08, bz]),
+                        [1.25, 0.10, 0.06, run_a],
+                    ) {
+                        brake_quads += 1;
+                    }
+                }
+            }
+
+            // Soft additive forward headlight ground pools in night / dusk / wet conditions.
+            if low_light && dist_sq <= 70.0 * 70.0 {
+                let front_z = gpu.rear_z_edge - gpu.body_size[2].max(3.2);
+                let sm = inst.shadow_matrix;
+                let (near_col, far_col) = match env.sky_mode {
+                    2 => ([1.15, 1.08, 0.90, 0.42], Some([0.85, 0.80, 0.68, 0.22])),
+                    1 => ([1.00, 0.92, 0.78, 0.18], Some([0.80, 0.74, 0.62, 0.09])),
+                    _ => ([0.90, 0.92, 0.96, 0.10], None),
+                };
                 if push_quad(
-                    m.transform_point([side - 0.18, by - 0.07, bz]),
-                    m.transform_point([side + 0.18, by - 0.07, bz]),
-                    m.transform_point([side + 0.18, by + 0.07, bz]),
-                    m.transform_point([side - 0.18, by + 0.07, bz]),
-                    [1.8, 0.22, 0.12, 0.88],
+                    sm.transform_point([-1.05, 0.045, front_z + 0.1]),
+                    sm.transform_point([1.05, 0.045, front_z + 0.1]),
+                    sm.transform_point([2.60, 0.045, front_z - 10.5]),
+                    sm.transform_point([-2.60, 0.045, front_z - 10.5]),
+                    near_col,
                 ) {
                     brake_quads += 1;
+                }
+                if let Some(fc) = far_col {
+                    if push_quad(
+                        sm.transform_point([-1.90, 0.04, front_z - 3.5]),
+                        sm.transform_point([1.90, 0.04, front_z - 3.5]),
+                        sm.transform_point([5.40, 0.04, front_z - 25.0]),
+                        sm.transform_point([-5.40, 0.04, front_z - 25.0]),
+                        fc,
+                    ) {
+                        brake_quads += 1;
+                    }
                 }
             }
         }
@@ -1055,7 +1205,6 @@ impl Renderer {
         }
 
         let shading = self.shading;
-        let env = self.env;
         let draw_dist = self.draw_dist.max(150.0);
         let pipes = &self.pipes;
         let turntable = &self.turntable;
@@ -1085,17 +1234,19 @@ impl Renderer {
                 world_env.fog_max = world_env.fog_max.max(0.78);
             }
             let mut world_frame =
-                make_frame_uniforms(vp, eye, true, (fog_near, fog_far), shading, world_env);
+                make_frame_uniforms(vp, eye, true, true, (fog_near, fog_far), shading, world_env);
             let mut car_env = env;
             if is_showroom {
                 // Studio front-3/4 elevated key light beside the showroom camera so the car's
                 // face, hood, and side panel are cleanly lit instead of backlit.
                 car_env.sun_dir = normalize([0.46, 0.72, 0.58]);
+                car_env.sky_mode = 0;
             }
             let car_frame = make_frame_uniforms(
                 vp,
                 eye,
                 false,
+                !is_showroom,
                 if is_showroom { (22.0, 90.0) } else { (fog_near, fog_far) },
                 shading,
                 car_env,
@@ -1191,7 +1342,7 @@ impl Renderer {
             }
 
             // Sky at z = 1.0 (LEQUAL_READ): Early-Z skips ~65% of screen pixels already covered.
-            draw_sky(&mut pass, pipes, !is_showroom, is_showroom, env, &mut stats);
+            draw_sky(&mut pass, pipes, view, proj, !is_showroom, is_showroom, env, &mut stats);
 
             // Pass B: alpha-blended course decals, shadows, car glass, brake lights, particles.
             if !is_showroom {
@@ -1388,6 +1539,7 @@ fn make_frame_uniforms(
     vp: Mat4,
     eye: Vec3,
     is_course: bool,
+    is_outdoor: bool,
     fog: (f32, f32),
     shading: ShadingMode,
     env: EnvironmentStyle,
@@ -1400,36 +1552,57 @@ fn make_frame_uniforms(
     };
     FrameUniforms {
         view_proj: vp.0,
-        eye_pos: [eye[0], eye[1], eye[2], 0.0],
-        sun_dir: [sun[0], sun[1], sun[2], 0.0],
+        eye_pos: [eye[0], eye[1], eye[2], env.shadow_floor],
+        sun_dir: [sun[0], sun[1], sun[2], env.course_gain],
         fog_range: [fog.0, fog.1, env.fog_max, 1.0],
         fog_color: [env.fog_color[0], env.fog_color[1], env.fog_color[2], 1.0],
-        params: [mode_i, i32::from(is_course), 0, 0],
+        params: [mode_i, i32::from(is_course), env.sky_mode, i32::from(is_outdoor)],
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_sky(
     pass: &mut Pass<'_>,
     pipes: &Pipelines,
-    is_day_sky: bool,
+    view: Mat4,
+    proj: Mat4,
+    is_outdoor_sky: bool,
     is_showroom: bool,
     env: EnvironmentStyle,
     stats: &mut FrameStats,
 ) {
-    let u = if is_day_sky {
+    let tan_x = 1.0 / proj.0[0].abs().max(0.05);
+    let tan_y = 1.0 / proj.0[5].abs().max(0.05);
+    let cam_right = [view.0[0] * tan_x, view.0[4] * tan_x, view.0[8] * tan_x, 0.0];
+    let cam_up = [view.0[1] * tan_y, view.0[5] * tan_y, view.0[9] * tan_y, 0.0];
+    let cam_fwd = [-view.0[2], -view.0[6], -view.0[10], 0.0];
+    let u = if is_outdoor_sky {
+        let sun = normalize(env.sun_dir);
         SkyUniforms {
-            top: [env.sky_top[0], env.sky_top[1], env.sky_top[2], 1.0],
-            bottom_horizon: [env.sky_bottom[0], env.sky_bottom[1], env.sky_bottom[2], 0.44],
+            top: [env.sky_top[0], env.sky_top[1], env.sky_top[2], env.sky_mode as f32],
+            bottom: [env.sky_bottom[0], env.sky_bottom[1], env.sky_bottom[2], env.cloud_amount],
+            sun: [sun[0], sun[1], sun[2], env.sun_intensity],
+            cam_right,
+            cam_up,
+            cam_fwd,
         }
     } else if is_showroom {
         SkyUniforms {
-            top: [0.09, 0.14, 0.24, 1.0],
-            bottom_horizon: [0.20, 0.24, 0.30, 0.0],
+            top: [0.03, 0.05, 0.10, 4.0],
+            bottom: [0.048, 0.068, 0.112, 0.0],
+            sun: [0.0; 4],
+            cam_right,
+            cam_up,
+            cam_fwd,
         }
     } else {
         SkyUniforms {
-            top: [0.16, 0.20, 0.27, 1.0],
-            bottom_horizon: [0.06, 0.08, 0.11, 0.0],
+            top: [0.16, 0.20, 0.27, 5.0],
+            bottom: [0.06, 0.08, 0.11, 0.0],
+            sun: [0.0; 4],
+            cam_right,
+            cam_up,
+            cam_fwd,
         }
     };
     pass.set_pipeline(pipes.sky);
@@ -1999,10 +2172,6 @@ fn upload_rgba_texture(
     .expect("create rgba texture")
 }
 
-fn push_v(verts: &mut Vec<GpuVertex>, p: Vec3, n: Vec3, uv: [f32; 2], c: Vec4) {
-    push_v_spec(verts, p, n, uv, c, 1.0);
-}
-
 fn push_v_spec(verts: &mut Vec<GpuVertex>, p: Vec3, n: Vec3, uv: [f32; 2], c: Vec4, spec: f32) {
     verts.push(GpuVertex {
         pos: p,
@@ -2154,37 +2323,92 @@ fn build_soft_disc_rgba(size: usize, r: u8, g: u8, b: u8, max_a: f32) -> Vec<u8>
 fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
     let mut verts = Vec::new();
     let mut indices = Vec::new();
-    let segs = 64usize;
-    let mut add_disc = |y: f32, r0: f32, r1: f32, c0: Vec4, c1: Vec4| {
+    let segs = 72usize;
+    #[allow(clippy::too_many_arguments)]
+    fn add_ring(
+        verts: &mut Vec<GpuVertex>,
+        indices: &mut Vec<u32>,
+        segs: usize,
+        y0: f32,
+        y1: f32,
+        r0: f32,
+        r1: f32,
+        c0: Vec4,
+        c1: Vec4,
+        spec: f32,
+    ) {
         let base = verts.len() as u32;
+        let dr = r1 - r0;
+        let dy = y1 - y0;
+        let len = (dr * dr + dy * dy).sqrt().max(1e-5);
+        // Outward-and-upward normal for a ring going from (r0, y0) to (r1, y1).
+        let nr = -dy / len;
+        let ny = dr / len;
         for i in 0..=segs {
             let a = (i as f32) * std::f32::consts::TAU / segs as f32;
             let (sa, ca) = a.sin_cos();
-            push_v(&mut verts, [ca * r0, y, sa * r0], [0.0, 1.0, 0.0], [0.0, 0.0], c0);
-            push_v(&mut verts, [ca * r1, y, sa * r1], [0.0, 1.0, 0.0], [1.0, 0.0], c1);
+            let n = [ca * nr, ny, sa * nr];
+            push_v_spec(verts, [ca * r0, y0, sa * r0], n, [0.0, 0.0], c0, spec);
+            push_v_spec(verts, [ca * r1, y1, sa * r1], n, [1.0, 0.0], c1, spec);
         }
         for i in 0..segs as u32 {
             let a = base + i * 2;
             indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
         }
-    };
-    add_disc(0.0, 0.0, 3.05, [0.22, 0.25, 0.30, 1.0], [0.14, 0.16, 0.21, 1.0]);
-    add_disc(0.004, 3.05, 3.22, [0.20, 0.56, 0.96, 1.0], [0.12, 0.36, 0.68, 1.0]);
-    add_disc(-0.08, 3.22, 18.0, [0.10, 0.12, 0.16, 1.0], [0.07, 0.09, 0.12, 1.0]);
-    let draws = vec![GpuDraw {
-        index_offset: 0,
-        index_count: indices.len() as u32,
-        texture: TextureId::INVALID,
-        is_wrapped: false,
-        max_grad: [1.0, 1.0],
-        alpha_mode: 0,
-        diffuse: [1.0; 4],
-        specular: [0.16, 0.19, 0.24],
-        emissive: [0.0; 3],
-        unlit: false,
-        bounds: Aabb::EMPTY,
-        bounds_radius: f32::INFINITY,
-        vls_mask: Vec::new(),
-    }];
+    }
+
+    // Glossy radial brushed-metal deck with subtle center highlight.
+    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 0.0, 1.55, [0.22, 0.25, 0.31, 1.0], [0.16, 0.19, 0.25, 1.0], 0.32);
+    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 1.55, 2.86, [0.16, 0.19, 0.25, 1.0], [0.11, 0.13, 0.18, 1.0], 0.26);
+    // Hairline polished chrome inlay ring.
+    add_ring(&mut verts, &mut indices, segs, 0.002, 0.002, 2.86, 2.91, [0.68, 0.72, 0.78, 1.0], [0.54, 0.58, 0.65, 1.0], 0.96);
+    // Recessed dark bezel channel framing the LED accent ring.
+    add_ring(&mut verts, &mut indices, segs, 0.002, -0.004, 2.91, 2.98, [0.07, 0.09, 0.13, 1.0], [0.05, 0.07, 0.11, 1.0], 0.18);
+    // Outer brushed-steel bevel + subtle cyan LED spill.
+    add_ring(&mut verts, &mut indices, segs, 0.002, -0.020, 3.16, 3.24, [0.28, 0.34, 0.44, 1.0], [0.18, 0.22, 0.29, 1.0], 0.68);
+    add_ring(&mut verts, &mut indices, segs, -0.020, -0.080, 3.24, 3.36, [0.16, 0.19, 0.25, 1.0], [0.07, 0.09, 0.13, 1.0], 0.52);
+    // Wide dark studio infinity floor fading into the cyclorama backdrop.
+    add_ring(&mut verts, &mut indices, segs, -0.080, -0.080, 3.36, 5.20, [0.058, 0.084, 0.132, 1.0], [0.042, 0.058, 0.095, 1.0], 0.10);
+    add_ring(&mut verts, &mut indices, segs, -0.080, -0.080, 5.20, 36.0, [0.042, 0.058, 0.095, 1.0], [0.038, 0.054, 0.090, 1.0], 0.0);
+    let lit_count = indices.len() as u32;
+
+    // Separate unlit glowing cobalt-cyan LED ring with a soft inner halo.
+    let led_offset = indices.len();
+    add_ring(&mut verts, &mut indices, segs, 0.003, 0.005, 2.98, 3.04, [0.08, 0.18, 0.32, 1.0], [0.20, 0.64, 0.98, 1.0], 0.0);
+    add_ring(&mut verts, &mut indices, segs, 0.005, 0.005, 3.04, 3.16, [0.34, 0.78, 1.0, 1.0], [0.18, 0.58, 0.94, 1.0], 0.0);
+    let led_count = (indices.len() - led_offset) as u32;
+
+    let draws = vec![
+        GpuDraw {
+            index_offset: 0,
+            index_count: lit_count,
+            texture: TextureId::INVALID,
+            is_wrapped: false,
+            max_grad: [1.0, 1.0],
+            alpha_mode: 0,
+            diffuse: [1.0; 4],
+            specular: [0.68, 0.72, 0.80],
+            emissive: [0.0; 3],
+            unlit: false,
+            bounds: Aabb::EMPTY,
+            bounds_radius: f32::INFINITY,
+            vls_mask: Vec::new(),
+        },
+        GpuDraw {
+            index_offset: led_offset,
+            index_count: led_count,
+            texture: TextureId::INVALID,
+            is_wrapped: false,
+            max_grad: [1.0, 1.0],
+            alpha_mode: 0,
+            diffuse: [1.0; 4],
+            specular: [0.0; 3],
+            emissive: [0.08, 0.24, 0.42],
+            unlit: true,
+            bounds: Aabb::EMPTY,
+            bounds_radius: f32::INFINITY,
+            vls_mask: Vec::new(),
+        },
+    ];
     upload_raw_mesh(gpu, &verts, &indices, Vec::new(), draws, 0)
 }

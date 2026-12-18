@@ -100,6 +100,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "game-kit-pack"
+version = "0.2.1"
+source = "git+https://github.com/gizlet/game-kit?tag=v0.2.1#340d65545265c9675e29d002861c56e8dbd746ce"
+
+[[package]]
 name = "gizlet-device-input"
 version = "2.1.0"
 source = "git+https://github.com/gizlet/device-input?tag=v2.1.0#fa2b3626ebbae174829ede3bf3805324e5bbbe85"
@@ -187,6 +192,7 @@ dependencies = [
  "game-kit-gfx",
  "game-kit-host",
  "opengt4-formats",
+ "opengt4-pack",
 ]
 
 [[package]]
@@ -194,6 +200,7 @@ name = "opengt4-pack"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "game-kit-pack",
  "opengt4-formats",
 ]
 

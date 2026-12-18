@@ -3,7 +3,7 @@
 
 mod ui;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use opengt4_formats::ads;
 use opengt4_formats::math::{dot, length, sub, Aabb, Mat4};
-use opengt4_formats::mdls::{self, CarAsset, CourseAsset, SceneMesh};
-use opengt4_formats::runway::SurfaceKind;
+use opengt4_formats::mdls::{self, CarAsset, CourseAsset, SceneMesh, WheelPlacement};
+use opengt4_formats::runway::{Runway, SurfaceKind};
 use opengt4_formats::AssetSource;
 use opengt4_gfx::font::FontConfig;
 use opengt4_gfx::gfx::{BackendPreference, GfxDevice};
@@ -23,7 +23,8 @@ use opengt4_gfx::{
     AudioMixer, CarGpuHandle, CarRender, EngineAudioState, FrameStats, ParticleRender, Renderer,
     SfxEvent, ShadingMode, SAMPLE_RATE,
 };
-use opengt4_pack::{self, PackMode, PackOptions};
+use opengt4_pack::v2::{BakedCarAsset, PackV2Reader};
+use opengt4_pack::{self, PackFormat, PackMode, PackOptions};
 use opengt4_sim::physics::{CarSpecs, DriveInput};
 use opengt4_sim::race::{RaceCameraMode, RaceMode, RacePhase, RaceSession};
 use opengt4_sim::{CameraMode, SimCatalog, ViewerCamera};
@@ -80,6 +81,7 @@ GAME & VIEWER OPTIONS:
   --width <PX>              Viewport width (default: 1280)
   --height <PX>             Viewport height (default: 720)
   --render-scale <0.5..1.0> Internal 3D scale (16px-aligned; HUD stays native)
+  --max-tex <DIM>           Runtime max texture dimension (0 = unlimited)
   --backend <MODE>          auto | gl | vk | vk-or-gl (default: auto)
   --vsync <on|off>          Override swap interval (default: on)
   --font <FILE>             Optional TTF/OTF/TTC override for HUD/CJK text
@@ -101,15 +103,18 @@ GAME & VIEWER OPTIONS:
 PACK OPTIONS:
   --input <FILE|DIR>        Source ISO, .VOL, or directory
   --output <DIR>            Output directory for personal handheld pack
+  --format <v2|v1>          og4-v2 (ETC2+atlased+LOD, default) or raw-v1
   --mode <MODE>             standalone | subset (default: standalone)
   --car <ID>                Include only specified car(s) (repeatable; implies subset)
   --course <ID>             Include only specified course(s) (repeatable; implies subset)
+  --paints <N>              Max Pat0 factory paints per car in v2 (default: 1)
+  --no-qem-lod              Disable QEM-decimated distant-car LOD1 in v2
   --include-bgm             Include bgm/ and music/ audio
-  --include-narration       Include narration/ audio
-  --no-sound                Exclude sound/ SFX
-  --no-lod                  Exclude car/lod/
-  --no-wheels               Exclude wheel/, tire/, wing/
-  --no-ui                   Exclude UI/font/menu/project assets
+  --include-narration       Include narration/ audio (v1)
+  --no-sound                Exclude sound/ SFX (v1)
+  --no-lod                  Exclude car/lod/ (v1)
+  --no-wheels               Exclude wheel/, tire/, wing/ (v1)
+  --no-ui                   Exclude UI/font/menu/project assets (v1)
   --max-tex <DIM>           Target max texture dimension (default: 512)"
     );
 }
@@ -146,6 +151,14 @@ fn run_pack(args: &[String]) -> Result<(), String> {
                 i += 1;
                 output = Some(PathBuf::from(args.get(i).ok_or("--output requires a path")?));
             }
+            "--format" => {
+                i += 1;
+                opts.format = match args.get(i).ok_or("--format requires v1|v2")?.as_str() {
+                    "v1" | "raw-v1" => PackFormat::RawV1,
+                    "v2" | "og4-v2" => PackFormat::Og4V2,
+                    other => return Err(format!("unknown pack format: {other}")),
+                };
+            }
             "--mode" => {
                 i += 1;
                 opts.mode = match args.get(i).ok_or("--mode requires a value")?.as_str() {
@@ -162,6 +175,16 @@ fn run_pack(args: &[String]) -> Result<(), String> {
                 i += 1;
                 opts.courses.push(args.get(i).ok_or("--course requires an ID")?.clone());
             }
+            "--paints" => {
+                i += 1;
+                opts.max_paints = args
+                    .get(i)
+                    .ok_or("--paints requires a number")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --paints")?
+                    .clamp(1, 32);
+            }
+            "--no-qem-lod" => opts.generate_lod = false,
             "--include-bgm" => opts.include_bgm = true,
             "--include-narration" => opts.include_narration = true,
             "--no-sound" => opts.include_sound = false,
@@ -187,19 +210,33 @@ fn run_pack(args: &[String]) -> Result<(), String> {
     println!("Opening {} ...", input.display());
     let source = open_input_auto(&input)?;
     let report = opengt4_pack::pack_source(&source, &output, &opts, |done, total, rel| {
-        if total > 0 && (done % 500 == 0 || done == total) {
+        if total > 0 && (done == 1 || done % 250 == 0 || done == total || rel.starts_with("encode ")) {
             println!("  [{done}/{total}] {rel}");
         }
     })
     .map_err(|e| e.to_string())?;
-    println!(
-        "Packed {} files ({:.2} MiB written, {} skipped) to {} in {:.2}s",
-        report.files_written,
-        report.output_bytes as f64 / (1024.0 * 1024.0),
-        report.files_skipped,
-        output.display(),
-        t0.elapsed().as_secs_f64()
-    );
+    if report.textures_encoded > 0 {
+        println!(
+            "Packed {} files ({:.2} MiB total: {:.2} MiB ETC2 ({} tex), {:.2} MiB meshes; {} skipped) to {} in {:.2}s",
+            report.files_written,
+            report.output_bytes as f64 / (1024.0 * 1024.0),
+            report.texture_pack_bytes as f64 / (1024.0 * 1024.0),
+            report.textures_encoded,
+            report.mesh_pack_bytes as f64 / (1024.0 * 1024.0),
+            report.files_skipped,
+            output.display(),
+            t0.elapsed().as_secs_f64()
+        );
+    } else {
+        println!(
+            "Packed {} files ({:.2} MiB written, {} skipped) to {} in {:.2}s",
+            report.files_written,
+            report.output_bytes as f64 / (1024.0 * 1024.0),
+            report.files_skipped,
+            output.display(),
+            t0.elapsed().as_secs_f64()
+        );
+    }
     Ok(())
 }
 
@@ -232,6 +269,7 @@ struct AppArgs {
     width: i32,
     height: i32,
     render_scale: f32,
+    max_tex_dim: u32,
     backend: BackendPreference,
     vsync: Option<bool>,
     font_path: Option<PathBuf>,
@@ -268,6 +306,7 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
         width: 1280,
         height: 720,
         render_scale: 1.0,
+        max_tex_dim: 0,
         backend: BackendPreference::Auto,
         vsync: None,
         font_path: None,
@@ -370,6 +409,14 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
                     .map_err(|_| "invalid --render-scale")?
                     .clamp(0.5, 1.0);
             }
+            "--max-tex" => {
+                i += 1;
+                cfg.max_tex_dim = args
+                    .get(i)
+                    .ok_or("--max-tex requires a number")?
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --max-tex")?;
+            }
             "--backend" => {
                 i += 1;
                 cfg.backend = match args.get(i).ok_or("--backend requires a value")?.as_str() {
@@ -451,12 +498,20 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
 
 fn run_app(args: &[String]) -> Result<(), String> {
     let cfg = parse_app_args(args)?;
+    let mut pack_v2: Option<PackV2Reader> = None;
     let source = if let Some(p) = &cfg.iso {
         AssetSource::open_iso(p).map_err(|e| e.to_string())?
     } else if let Some(p) = &cfg.vol {
         AssetSource::open_volume(p).map_err(|e| e.to_string())?
     } else if let Some(p) = &cfg.data {
-        if opengt4_pack::is_packed_dir(p) {
+        pack_v2 = PackV2Reader::open(p).map_err(|e| e.to_string())?;
+        if let Some(ref pv) = pack_v2 {
+            eprintln!(
+                "Detected og4-v2 pack at {} ({} ETC2 textures)",
+                p.display(),
+                pv.texture_count()
+            );
+        } else if opengt4_pack::is_packed_dir(p) {
             eprintln!("Detected packed dataset at {}", p.display());
         }
         AssetSource::open_dir(p).map_err(|e| e.to_string())?
@@ -464,7 +519,15 @@ fn run_app(args: &[String]) -> Result<(), String> {
         return Err("provide one of --iso <FILE>, --vol <FILE>, or --data <DIR>".to_string());
     };
 
-    let catalog = SimCatalog::from_source(&source).map_err(|e| e.to_string())?;
+    let mut catalog = SimCatalog::from_source(&source).map_err(|e| e.to_string())?;
+    if let Some(ref pv) = pack_v2 {
+        let mut cars: BTreeSet<String> = catalog.cars.into_iter().collect();
+        cars.extend(pv.list_cars());
+        catalog.cars = cars.into_iter().collect();
+        let mut courses: BTreeSet<String> = catalog.courses.into_iter().collect();
+        courses.extend(pv.list_courses());
+        catalog.courses = courses.into_iter().collect();
+    }
 
     if cfg.info {
         print_info(&source, &catalog);
@@ -489,12 +552,12 @@ fn run_app(args: &[String]) -> Result<(), String> {
         return run_viewer(&source, &catalog, &cfg);
     }
     if let Some(frames) = cfg.bench_frames {
-        return run_bench(&source, &catalog, &cfg, frames);
+        return run_bench(&source, pack_v2.as_ref(), &catalog, &cfg, frames);
     }
     if let Some(out_dir) = &cfg.test_drive {
-        return run_test_drive(&source, &catalog, &cfg, out_dir);
+        return run_test_drive(&source, pack_v2.as_ref(), &catalog, &cfg, out_dir);
     }
-    run_game(&source, &catalog, &cfg)
+    run_game(&source, pack_v2.as_ref(), &catalog, &cfg)
 }
 
 fn find_default_course_idx(source: &AssetSource, catalog: &SimCatalog) -> usize {
@@ -548,8 +611,117 @@ fn load_course_asset(
     mdls::parse_course_asset(course_id, &bytes).map_err(|e| e.to_string())
 }
 
+enum LoadedCar {
+    Raw(Box<CarAsset>),
+    Baked(Box<BakedCarAsset>, usize),
+}
+
+impl LoadedCar {
+    fn name(&self) -> &str {
+        match self {
+            Self::Raw(c) => &c.name,
+            Self::Baked(c, _) => &c.name,
+        }
+    }
+
+    fn bounds(&self) -> Aabb {
+        match self {
+            Self::Raw(c) => c.bounds,
+            Self::Baked(c, _) => c.bounds,
+        }
+    }
+
+    fn wheels(&self) -> WheelPlacement {
+        match self {
+            Self::Raw(c) => c.wheels,
+            Self::Baked(c, _) => c.wheels,
+        }
+    }
+
+    fn paint_count(&self) -> usize {
+        match self {
+            Self::Raw(c) => c.paint_count,
+            Self::Baked(c, _) => c.paints.len().max(1),
+        }
+    }
+
+    fn paint_index(&self) -> usize {
+        match self {
+            Self::Raw(c) => c.paint_index,
+            Self::Baked(_, p) => *p,
+        }
+    }
+
+    fn paint_preview_rgb(&self) -> [f32; 3] {
+        match self {
+            Self::Raw(c) => c.paint_preview_rgb,
+            Self::Baked(c, p) => c
+                .paints
+                .get(*p % c.paints.len().max(1))
+                .map_or([0.75, 0.78, 0.82], |pt| pt.preview_rgb),
+        }
+    }
+
+    fn upload(&self, renderer: &mut Renderer, pack_v2: Option<&PackV2Reader>) -> CarGpuHandle {
+        match (self, pack_v2) {
+            (Self::Baked(c, p), Some(pv)) => renderer.upload_baked_car(c, *p, pv),
+            (Self::Raw(c), _) => renderer.upload_car(c),
+            (Self::Baked(..), None) => unreachable!("baked car without PackV2Reader"),
+        }
+    }
+}
+
+fn load_car_any(
+    source: &AssetSource,
+    pack_v2: Option<&PackV2Reader>,
+    catalog: &SimCatalog,
+    car_id: &str,
+    paint: usize,
+    prefer_lod: bool,
+) -> Result<LoadedCar, String> {
+    if let Some(pv) = pack_v2 {
+        if let Some(baked) = pv.load_car(car_id).map_err(|e| e.to_string())? {
+            if !baked.paints.is_empty() {
+                let p = paint % baked.paints.len();
+                return Ok(LoadedCar::Baked(Box::new(baked), p));
+            }
+        }
+    }
+    load_car_asset(source, catalog, car_id, paint, prefer_lod).map(|c| LoadedCar::Raw(Box::new(c)))
+}
+
+fn load_and_upload_course(
+    source: &AssetSource,
+    pack_v2: Option<&PackV2Reader>,
+    catalog: &SimCatalog,
+    renderer: &mut Renderer,
+    course_id: &str,
+) -> Result<(Runway, usize, usize, bool, usize, &'static str), String> {
+    if let Some(pv) = pack_v2 {
+        if let Some(baked) = pv.load_course(course_id).map_err(|e| e.to_string())? {
+            let runway = if !baked.rnw4_bytes.is_empty() {
+                Runway::parse(&baked.rnw4_bytes)
+                    .unwrap_or_else(|_| Runway::fallback_from_bounds(baked.bounds))
+            } else {
+                Runway::fallback_from_bounds(baked.bounds)
+            };
+            let has_env = baked.env.is_some();
+            let vls_n = baked.vls_coords.len();
+            let (draws, vram) = renderer.upload_baked_course(&baked, pv);
+            return Ok((runway, draws, vram, has_env, vls_n, "og4-v2"));
+        }
+    }
+    let course = load_course_asset(source, catalog, course_id)?;
+    let has_env = course.env.is_some();
+    let vls_n = course.vls.as_ref().map_or(0, |v| v.nodes.len());
+    let (draws, vram) = renderer.upload_course(&course);
+    Ok((course.runway, draws, vram, has_env, vls_n, "raw"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_race_session(
     source: &AssetSource,
+    pack_v2: Option<&PackV2Reader>,
     catalog: &SimCatalog,
     renderer: &mut Renderer,
     player_car_idx: usize,
@@ -562,15 +734,17 @@ fn build_race_session(
     prefer_lod: bool,
 ) -> Result<(RaceSession, Vec<CarGpuHandle>), String> {
     let t0 = Instant::now();
-    let course = load_course_asset(source, catalog, course_id)?;
-    let (draws, vram) = renderer.upload_course(&course);
+    let (runway, draws, vram, has_env, vls_n, src_tag) =
+        load_and_upload_course(source, pack_v2, catalog, renderer, course_id)?;
     eprintln!(
-        "Course {course_id}: length={:.0}m ribbon={} road_tris={} walls={} grid={} | {} batched draws, {:.1} MiB tex ({:.0} ms)",
-        course.runway.track_length,
-        course.runway.ribbon.len(),
-        course.runway.road_tris.len(),
-        course.runway.wall_segments.len(),
-        course.runway.grid.len(),
+        "Course {course_id} [{src_tag}]: length={:.0}m ribbon={} road_tris={} walls={} grid={} env0={} vls={} | {} batched draws, {:.1} MiB tex ({:.0} ms)",
+        runway.track_length,
+        runway.ribbon.len(),
+        runway.road_tris.len(),
+        runway.wall_segments.len(),
+        runway.grid.len(),
+        has_env,
+        vls_n,
         draws,
         vram as f64 / (1024.0 * 1024.0),
         t0.elapsed().as_secs_f64() * 1000.0
@@ -586,6 +760,7 @@ fn build_race_session(
 
     let mut handles = Vec::new();
     let mut entries = Vec::new();
+    let mut uploaded: HashMap<(String, usize), (usize, CarSpecs)> = HashMap::new();
     let stride = (catalog.cars.len() / 11).max(1);
 
     for slot in 0..total_cars {
@@ -597,22 +772,40 @@ fn build_race_session(
             (ci, (slot + 1) % 6)
         };
         let cid = &catalog.cars[cidx];
-        // Use full menu body when available (single clean LOD + embedded Pat0 paints, falls
-        // back to car/lod/ automatically when running --lod or a lightweight pack).
-        let asset = match load_car_asset(source, catalog, cid, paint, prefer_lod) {
+        let loaded = match load_car_any(source, pack_v2, catalog, cid, paint, prefer_lod) {
             Ok(a) => a,
-            Err(_) => load_car_asset(source, catalog, &catalog.cars[player_car_idx], paint, prefer_lod)?,
+            Err(_) => load_car_any(
+                source,
+                pack_v2,
+                catalog,
+                &catalog.cars[player_car_idx],
+                paint,
+                prefer_lod,
+            )?,
         };
-        let specs = CarSpecs::derive(&asset.name, asset.bounds, asset.wheels);
-        let handle = renderer.upload_car(&asset);
-        let gpu_slot = handles.len();
-        handles.push(handle);
-        entries.push((asset.name, asset.paint_index, gpu_slot, specs, is_player));
+        let key = (loaded.name().to_string(), loaded.paint_index());
+        let (gpu_slot, specs) = if let Some(&cached) = uploaded.get(&key) {
+            cached
+        } else {
+            let specs = CarSpecs::derive(loaded.name(), loaded.bounds(), loaded.wheels());
+            let handle = loaded.upload(renderer, pack_v2);
+            let slot_idx = handles.len();
+            handles.push(handle);
+            uploaded.insert(key, (slot_idx, specs));
+            (slot_idx, specs)
+        };
+        entries.push((
+            loaded.name().to_string(),
+            loaded.paint_index(),
+            gpu_slot,
+            specs,
+            is_player,
+        ));
     }
 
     let session = RaceSession::new(
         course_id.to_string(),
-        course.runway,
+        runway,
         mode,
         laps,
         entries,
@@ -648,7 +841,12 @@ enum Screen {
     Race(Box<RaceSession>, Vec<CarGpuHandle>),
 }
 
-fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result<(), String> {
+fn run_game(
+    source: &AssetSource,
+    pack_v2: Option<&PackV2Reader>,
+    catalog: &SimCatalog,
+    cfg: &AppArgs,
+) -> Result<(), String> {
     if catalog.cars.is_empty() || catalog.courses.is_empty() {
         return Err("dataset must contain at least one car and one course".to_string());
     }
@@ -717,6 +915,7 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
     };
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
     renderer.render_scale = cfg.render_scale;
+    renderer.max_tex_dim = cfg.max_tex_dim;
     if let Some(m) = cfg.shading {
         renderer.shading = m;
     }
@@ -727,10 +926,10 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
         .unwrap_or_else(|| "LOCAL-PACK".to_string());
 
     // Showroom live car state.
-    let mut sr_car = load_car_asset(source, catalog, &catalog.cars[car_idx], paint_idx, cfg.prefer_lod)?;
-    paint_idx = sr_car.paint_index;
-    let mut sr_specs = CarSpecs::derive(&sr_car.name, sr_car.bounds, sr_car.wheels);
-    let mut sr_handle = Some(renderer.upload_car(&sr_car));
+    let mut sr_car = load_car_any(source, pack_v2, catalog, &catalog.cars[car_idx], paint_idx, cfg.prefer_lod)?;
+    paint_idx = sr_car.paint_index();
+    let mut sr_specs = CarSpecs::derive(sr_car.name(), sr_car.bounds(), sr_car.wheels());
+    let mut sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
     let mut sr_angle = std::f32::consts::PI - 0.65;
 
     let mut screen = match cfg.launch {
@@ -740,6 +939,7 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
             }
             let (sess, handles) = build_race_session(
                 source,
+                pack_v2,
                 catalog,
                 &mut renderer,
                 car_idx,
@@ -760,7 +960,8 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
         let aspect = cfg.width as f32 / cfg.height as f32;
         match &screen {
             Screen::Showroom => {
-                let (view, proj, eye, cars) = showroom_frame_params(sr_handle.unwrap(), sr_car.bounds, sr_angle, aspect);
+                let (view, proj, eye, cars) = showroom_frame_params(sr_handle.unwrap(), sr_car.bounds(), sr_angle, aspect);
+                let sr_wheels = sr_car.wheels();
                 let ui_st = ShowroomUiState {
                     selected_row: showroom_row,
                     mode,
@@ -768,16 +969,16 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                     car_index: car_idx,
                     car_count: catalog.cars.len(),
                     paint_index: paint_idx,
-                    paint_count: sr_car.paint_count,
-                    paint_rgb: sr_car.paint_preview_rgb,
+                    paint_count: sr_car.paint_count(),
+                    paint_rgb: sr_car.paint_preview_rgb(),
                     course_id: &catalog.courses[course_idx],
                     course_index: course_idx,
                     course_count: catalog.courses.len(),
                     laps,
                     auto_tx,
                     specs: sr_specs,
-                    wheelbase_m: (sr_car.wheels.rear_z - sr_car.wheels.front_z).abs(),
-                    track_m: sr_car.wheels.half_track * 2.0,
+                    wheelbase_m: (sr_wheels.rear_z - sr_wheels.front_z).abs(),
+                    track_m: sr_wheels.half_track * 2.0,
                     disc_serial: &disc_serial,
                     status_msg: None,
                     muted: mixer.muted,
@@ -947,7 +1148,7 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                             reload_showroom_car = true;
                         }
                         2 => {
-                            let n = sr_car.paint_count.max(1) as isize;
+                            let n = sr_car.paint_count().max(1) as isize;
                             paint_idx = ((paint_idx as isize + delta).rem_euclid(n)) as usize;
                             reload_showroom_car = true;
                         }
@@ -1122,14 +1323,14 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
         }
 
         if reload_showroom_car {
-            match load_car_asset(source, catalog, &catalog.cars[car_idx], paint_idx, cfg.prefer_lod) {
+            match load_car_any(source, pack_v2, catalog, &catalog.cars[car_idx], paint_idx, cfg.prefer_lod) {
                 Ok(next) => {
                     if let Some(h) = sr_handle.take() {
                         renderer.remove_car(h);
                     }
-                    paint_idx = next.paint_index;
-                    sr_specs = CarSpecs::derive(&next.name, next.bounds, next.wheels);
-                    sr_handle = Some(renderer.upload_car(&next));
+                    paint_idx = next.paint_index();
+                    sr_specs = CarSpecs::derive(next.name(), next.bounds(), next.wheels());
+                    sr_handle = Some(next.upload(&mut renderer, pack_v2));
                     sr_car = next;
                 }
                 Err(e) => {
@@ -1145,6 +1346,7 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
             let cid = catalog.courses[course_idx].clone();
             match build_race_session(
                 source,
+                pack_v2,
                 catalog,
                 &mut renderer,
                 car_idx,
@@ -1162,13 +1364,13 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                 }
                 Err(e) => {
                     status_msg = Some(format!("COURSE FAILED: {e}"));
-                    sr_handle = Some(renderer.upload_car(&sr_car));
+                    sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
                 }
             }
         } else if transition_to_showroom {
             renderer.clear_course();
             renderer.clear_cars();
-            sr_handle = Some(renderer.upload_car(&sr_car));
+            sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
             win.set_title("opengt4");
             screen = Screen::Showroom;
         }
@@ -1212,7 +1414,8 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
         match &screen {
             Screen::Showroom => {
                 if let Some(h) = sr_handle {
-                    let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds, sr_angle, aspect);
+                    let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
+                    let sr_wheels = sr_car.wheels();
                     let ui_st = ShowroomUiState {
                         selected_row: showroom_row,
                         mode,
@@ -1220,16 +1423,16 @@ fn run_game(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Result
                         car_index: car_idx,
                         car_count: catalog.cars.len(),
                         paint_index: paint_idx,
-                        paint_count: sr_car.paint_count,
-                        paint_rgb: sr_car.paint_preview_rgb,
+                        paint_count: sr_car.paint_count(),
+                        paint_rgb: sr_car.paint_preview_rgb(),
                         course_id: &catalog.courses[course_idx],
                         course_index: course_idx,
                         course_count: catalog.courses.len(),
                         laps,
                         auto_tx,
                         specs: sr_specs,
-                        wheelbase_m: (sr_car.wheels.rear_z - sr_car.wheels.front_z).abs(),
-                        track_m: sr_car.wheels.half_track * 2.0,
+                        wheelbase_m: (sr_wheels.rear_z - sr_wheels.front_z).abs(),
+                        track_m: sr_wheels.half_track * 2.0,
                         disc_serial: &disc_serial,
                         status_msg: status_msg.as_deref(),
                         muted: mixer.muted,
@@ -1345,6 +1548,7 @@ fn collect_race_render(
 
 fn run_test_drive(
     source: &AssetSource,
+    pack_v2: Option<&PackV2Reader>,
     catalog: &SimCatalog,
     cfg: &AppArgs,
     out_dir: &Path,
@@ -1371,6 +1575,7 @@ fn run_test_drive(
     };
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
     renderer.render_scale = cfg.render_scale;
+    renderer.max_tex_dim = cfg.max_tex_dim;
     println!(
         "Renderer: backend={} gpu=\"{}\" etc2={} font=\"{}\" scale={:.2}",
         renderer.backend_label(),
@@ -1381,22 +1586,23 @@ fn run_test_drive(
     );
 
     // 1. Showroom + Pat0 paint swatch check.
-    let car0 = load_car_asset(source, catalog, &catalog.cars[car_idx], 0, false)?;
+    let car0 = load_car_any(source, pack_v2, catalog, &catalog.cars[car_idx], 0, false)?;
+    let w0 = car0.wheels();
     println!(
         "Car {}: wheels fz={:.3} rz={:.3} track={:.3} rf={:.3} rr={:.3} paints={} swatch0={:?}",
-        car0.name,
-        car0.wheels.front_z,
-        car0.wheels.rear_z,
-        car0.wheels.half_track * 2.0,
-        car0.wheels.radius_front,
-        car0.wheels.radius_rear,
-        car0.paint_count,
-        car0.paint_preview_rgb
+        car0.name(),
+        w0.front_z,
+        w0.rear_z,
+        w0.half_track * 2.0,
+        w0.radius_front,
+        w0.radius_rear,
+        car0.paint_count(),
+        car0.paint_preview_rgb()
     );
-    let paint_count = car0.paint_count;
-    let specs0 = CarSpecs::derive(&car0.name, car0.bounds, car0.wheels);
-    let h0 = renderer.upload_car(&car0);
-    let (view, proj, eye, cars) = showroom_frame_params(h0, car0.bounds, std::f32::consts::PI - 0.62, aspect);
+    let paint_count = car0.paint_count();
+    let specs0 = CarSpecs::derive(car0.name(), car0.bounds(), w0);
+    let h0 = car0.upload(&mut renderer, pack_v2);
+    let (view, proj, eye, cars) = showroom_frame_params(h0, car0.bounds(), std::f32::consts::PI - 0.62, aspect);
     let ui0 = ShowroomUiState {
         selected_row: SHOWROOM_ROWS - 1,
         mode: RaceMode::ArcadeRace,
@@ -1405,15 +1611,15 @@ fn run_test_drive(
         car_count: catalog.cars.len(),
         paint_index: 0,
         paint_count,
-        paint_rgb: car0.paint_preview_rgb,
+        paint_rgb: car0.paint_preview_rgb(),
         course_id: &catalog.courses[course_idx],
         course_index: course_idx,
         course_count: catalog.courses.len(),
         laps: 3,
         auto_tx: true,
         specs: specs0,
-        wheelbase_m: (car0.wheels.rear_z - car0.wheels.front_z).abs(),
-        track_m: car0.wheels.half_track * 2.0,
+        wheelbase_m: (w0.rear_z - w0.front_z).abs(),
+        track_m: w0.half_track * 2.0,
         disc_serial: source.disc_info().and_then(|d| d.boot_serial.as_deref()).unwrap_or("LOCAL"),
         status_msg: None,
         muted: false,
@@ -1425,13 +1631,13 @@ fn run_test_drive(
 
     // 2. Alternate factory paint color (Pat0).
     let alt_paint = if paint_count > 1 { 2 % paint_count } else { 0 };
-    let car1 = load_car_asset(source, catalog, &catalog.cars[car_idx], alt_paint, false)?;
-    println!("Car {} paint {}: swatch={:?}", car1.name, alt_paint, car1.paint_preview_rgb);
-    let h1 = renderer.upload_car(&car1);
-    let (view1, proj1, eye1, cars1) = showroom_frame_params(h1, car1.bounds, std::f32::consts::PI + 0.55, aspect);
+    let car1 = load_car_any(source, pack_v2, catalog, &catalog.cars[car_idx], alt_paint, false)?;
+    println!("Car {} paint {}: swatch={:?}", car1.name(), alt_paint, car1.paint_preview_rgb());
+    let h1 = car1.upload(&mut renderer, pack_v2);
+    let (view1, proj1, eye1, cars1) = showroom_frame_params(h1, car1.bounds(), std::f32::consts::PI + 0.55, aspect);
     let mut ui1 = ui0;
     ui1.paint_index = alt_paint;
-    ui1.paint_rgb = car1.paint_preview_rgb;
+    ui1.paint_rgb = car1.paint_preview_rgb();
     ui1.selected_row = 2;
     renderer.render_race_to_ppm(w, h, view1, proj1, eye1, &cars1, &[], true, &out_dir.join("02_paint.ppm"), |hud| {
         draw_showroom_ui(hud, w, h, &ui1);
@@ -1442,6 +1648,7 @@ fn run_test_drive(
     let course_id = &catalog.courses[course_idx];
     let (mut sess, handles) = build_race_session(
         source,
+        pack_v2,
         catalog,
         &mut renderer,
         car_idx,
@@ -1639,6 +1846,7 @@ fn run_test_drive(
 
 fn run_bench(
     source: &AssetSource,
+    pack_v2: Option<&PackV2Reader>,
     catalog: &SimCatalog,
     cfg: &AppArgs,
     frames: usize,
@@ -1672,12 +1880,14 @@ fn run_bench(
     };
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
     renderer.render_scale = cfg.render_scale;
+    renderer.max_tex_dim = cfg.max_tex_dim;
     if let Some(m) = cfg.shading {
         renderer.shading = m;
     }
 
     let (mut sess, handles) = build_race_session(
         source,
+        pack_v2,
         catalog,
         &mut renderer,
         car_idx,
@@ -1896,6 +2106,7 @@ fn run_viewer(source: &AssetSource, catalog: &SimCatalog, cfg: &AppArgs) -> Resu
         cfg.vsync,
     )?;
     let mut renderer = Renderer::new(gpu)?;
+    renderer.max_tex_dim = cfg.max_tex_dim;
     if let Some(m) = cfg.shading {
         renderer.shading = m;
     }

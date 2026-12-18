@@ -18,6 +18,7 @@ repository = "https://github.com/gizlet/opengt4"
 flate2 = "1.0"
 game-kit-gfx = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false, features = ["gl", "vk", "sdl", "font"] }
 game-kit-host = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false, features = ["sdl", "font", "input"] }
+game-kit-pack = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1" }
 opengt4-formats = { path = "crates/opengt4-formats" }
 opengt4-sim = { path = "crates/opengt4-sim" }
 opengt4-pack = { path = "crates/opengt4-pack" }

@@ -7,4 +7,5 @@ repository.workspace = true
 
 [dependencies]
 flate2.workspace = true
+game-kit-pack.workspace = true
 opengt4-formats.workspace = true

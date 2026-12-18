@@ -1,7 +1,9 @@
 //! Race session state machine, AI drivers, lap/position tracking, smooth chase
 //! cameras, car-to-car collision, slipstream drafting, and tire smoke/dust particles.
 
-use opengt4_formats::math::{add, dot, length, scale_v3, sub, Mat4, Vec3, Vec4};
+use std::collections::VecDeque;
+
+use opengt4_formats::math::{add, dot, length, normalize, scale_v3, sub, Mat4, Vec3, Vec4};
 use opengt4_formats::runway::{Runway, SurfaceKind};
 
 use crate::physics::{CarSpecs, CarState, DriveInput};
@@ -153,6 +155,29 @@ pub struct RaceEntry {
     pub is_player: bool,
 }
 
+pub const MAX_SKID_MARKS: usize = 180;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SkidMark {
+    pub p: [Vec3; 4],
+    pub age: f32,
+    pub life: f32,
+    pub peak_alpha: f32,
+}
+
+impl SkidMark {
+    pub fn alpha(&self) -> f32 {
+        let t = (self.age / self.life.max(0.01)).clamp(0.0, 1.0);
+        // Hold dark for most of the lifetime, then fade gently in the last 35%.
+        let fade = if t < 0.65 {
+            1.0
+        } else {
+            (1.0 - (t - 0.65) / 0.35).clamp(0.0, 1.0)
+        };
+        self.peak_alpha * fade
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SimParticle {
     pub pos: Vec3,
@@ -161,6 +186,7 @@ pub struct SimParticle {
     pub grow: f32,
     pub age: f32,
     pub life: f32,
+    pub peak_alpha: f32,
     pub color: Vec4,
 }
 
@@ -198,6 +224,7 @@ pub struct Racer {
     pub ai_lane_offset: f32,
     pub ai_skill: f32,
     pub ai_stuck_timer: f32,
+    prev_skid_rear: Option<[Vec3; 2]>,
 }
 
 pub struct RaceCamera {
@@ -206,6 +233,9 @@ pub struct RaceCamera {
     pub eye: Vec3,
     pub target: Vec3,
     pub fov_deg: f32,
+    cam_fwd: Vec3,
+    shake: f32,
+    shake_time: f32,
     was_look_back: bool,
     initialized: bool,
 }
@@ -218,6 +248,9 @@ impl Default for RaceCamera {
             eye: [0.0, 2.0, -5.0],
             target: [0.0, 0.8, 4.0],
             fov_deg: 52.0,
+            cam_fwd: [0.0, 0.0, 1.0],
+            shake: 0.0,
+            shake_time: 0.0,
             was_look_back: false,
             initialized: false,
         }
@@ -225,7 +258,13 @@ impl Default for RaceCamera {
 }
 
 impl RaceCamera {
+    pub fn add_shake(&mut self, amount: f32) {
+        self.shake = (self.shake + amount.max(0.0)).min(1.0);
+    }
+
     pub fn snap_to(&mut self, car: &CarState) {
+        self.cam_fwd = car.forward();
+        self.shake = 0.0;
         let (eye, target, fov) = self.desired(car);
         self.eye = eye;
         self.target = target;
@@ -239,14 +278,42 @@ impl RaceCamera {
             self.snap_to(car);
             return;
         }
+        self.shake_time += dt;
+        self.shake *= (-dt * 11.0).exp();
+        if self.shake < 0.002 {
+            self.shake = 0.0;
+        }
+        let raw_fwd = car.forward();
+        if matches!(self.mode, RaceCameraMode::Chase | RaceCameraMode::ChaseFar) && !self.look_back
+        {
+            // Blend heading slightly toward travel velocity for subtle drift yaw-lag.
+            let goal = if car.speed_mps > 6.0 && car.forward_speed > 2.0 {
+                let vdir = normalize([car.vel[0], 0.0, car.vel[2]]);
+                normalize([
+                    raw_fwd[0] * 0.72 + vdir[0] * 0.28,
+                    0.0,
+                    raw_fwd[2] * 0.72 + vdir[2] * 0.28,
+                ])
+            } else {
+                raw_fwd
+            };
+            let k_yaw = 1.0 - (-dt * 6.4).exp();
+            self.cam_fwd = normalize([
+                self.cam_fwd[0] + (goal[0] - self.cam_fwd[0]) * k_yaw,
+                0.0,
+                self.cam_fwd[2] + (goal[2] - self.cam_fwd[2]) * k_yaw,
+            ]);
+        } else {
+            self.cam_fwd = raw_fwd;
+        }
         let (d_eye, d_target, d_fov) = self.desired(car);
         let k_eye = match self.mode {
             RaceCameraMode::Hood | RaceCameraMode::Bumper => 1.0,
-            RaceCameraMode::Chase | RaceCameraMode::ChaseFar => 1.0 - (-dt * 8.5).exp(),
+            RaceCameraMode::Chase | RaceCameraMode::ChaseFar => 1.0 - (-dt * 9.5).exp(),
         };
         let k_tgt = match self.mode {
             RaceCameraMode::Hood | RaceCameraMode::Bumper => 1.0,
-            _ => 1.0 - (-dt * 12.0).exp(),
+            _ => 1.0 - (-dt * 13.0).exp(),
         };
         for i in 0..3 {
             self.eye[i] += (d_eye[i] - self.eye[i]) * k_eye;
@@ -259,6 +326,8 @@ impl RaceCamera {
         let raw_fwd = car.forward();
         let fwd = if self.look_back {
             [-raw_fwd[0], -raw_fwd[1], -raw_fwd[2]]
+        } else if matches!(self.mode, RaceCameraMode::Chase | RaceCameraMode::ChaseFar) {
+            self.cam_fwd
         } else {
             raw_fwd
         };
@@ -314,6 +383,19 @@ impl RaceCamera {
     }
 
     pub fn view_matrix(&self) -> Mat4 {
+        if self.shake > 0.002 {
+            let amp = if matches!(self.mode, RaceCameraMode::Hood | RaceCameraMode::Bumper) {
+                self.shake * 0.032
+            } else {
+                self.shake * 0.075
+            };
+            let ox = (self.shake_time * 53.0).sin() * amp;
+            let oy = (self.shake_time * 71.0).cos() * amp * 0.72;
+            let oz = (self.shake_time * 37.0).sin() * amp * 0.5;
+            let eye = [self.eye[0] + ox, self.eye[1] + oy, self.eye[2] + oz];
+            let tgt = [self.target[0] + ox * 0.35, self.target[1] + oy * 0.35, self.target[2] + oz * 0.35];
+            return Mat4::look_at(eye, tgt, [0.0, 1.0, 0.0]);
+        }
         Mat4::look_at(self.eye, self.target, [0.0, 1.0, 0.0])
     }
 
@@ -346,6 +428,7 @@ pub struct RaceSession {
     pub player_idx: usize,
     pub camera: RaceCamera,
     pub particles: Vec<SimParticle>,
+    pub skidmarks: VecDeque<SkidMark>,
     pub rng: u32,
     pub race_clock: f32,
     pub runway: Runway,
@@ -415,6 +498,7 @@ impl RaceSession {
                 ai_lane_offset: 0.0,
                 ai_skill: skill,
                 ai_stuck_timer: 0.0,
+                prev_skid_rear: None,
             });
         }
 
@@ -449,6 +533,7 @@ impl RaceSession {
             player_idx,
             camera,
             particles: Vec::with_capacity(256),
+            skidmarks: VecDeque::with_capacity(MAX_SKID_MARKS),
             rng: 0x9E37_79B9,
             race_clock: 0.0,
             runway,
@@ -499,6 +584,7 @@ impl RaceSession {
         let p = &mut self.racers[self.player_idx];
         let v = p.v_coord;
         p.state.reset_to_ribbon(&self.runway, v);
+        p.prev_skid_rear = None;
         self.camera.snap_to(&p.state);
     }
 
@@ -528,8 +614,10 @@ impl RaceSession {
             r.rank = i + 1;
             r.ai_lane_offset = 0.0;
             r.ai_stuck_timer = 0.0;
+            r.prev_skid_rear = None;
         }
         self.particles.clear();
+        self.skidmarks.clear();
         self.race_clock = 0.0;
         self.banner_timer = 0.0;
         self.new_record_this_race = false;
@@ -664,6 +752,7 @@ impl RaceSession {
                         self.racers[i].state.reset_to_ribbon(&self.runway, v);
                         self.racers[i].ai_stuck_timer = 0.0;
                         self.racers[i].ai_lane_offset = 0.0;
+                        self.racers[i].prev_skid_rear = None;
                     }
                 } else {
                     self.racers[i].ai_stuck_timer = 0.0;
@@ -805,9 +894,25 @@ impl RaceSession {
             self.racers[idx].rank = rank_0 + 1;
         }
 
-        self.update_particles(dt);
+        self.update_particles(dt, locked);
 
         let p_state = self.racers[self.player_idx].state;
+        if events.player_impact > 0.08 {
+            self.camera.add_shake(events.player_impact * 0.85);
+        }
+        if !locked && p_state.on_ground {
+            match p_state.surface {
+                SurfaceKind::Curb if p_state.speed_mps > 8.0 => {
+                    self.camera
+                        .add_shake((p_state.speed_mps / 55.0).min(1.0) * dt * 2.8);
+                }
+                SurfaceKind::OffTrack if p_state.speed_mps > 5.0 => {
+                    self.camera
+                        .add_shake((p_state.speed_mps / 45.0).min(1.0) * dt * 4.2);
+                }
+                _ => {}
+            }
+        }
         self.camera.update(dt, &p_state);
 
         events
@@ -822,50 +927,132 @@ impl RaceSession {
         (x as f32) / (u32::MAX as f32)
     }
 
-    fn update_particles(&mut self, dt: f32) {
+    fn update_particles(&mut self, dt: f32, locked: bool) {
         for p in &mut self.particles {
             p.age += dt;
             p.pos = add(p.pos, scale_v3(p.vel, dt));
             p.size += p.grow * dt;
-            p.vel[0] *= 0.96;
-            p.vel[2] *= 0.96;
-            p.color[3] = ((1.0 - p.age / p.life) * 0.42).max(0.0);
+            let drag = (-dt * 2.4).exp();
+            p.vel[0] *= drag;
+            p.vel[2] *= drag;
+            let t = (p.age / p.life.max(0.01)).clamp(0.0, 1.0);
+            let fade_in = (t / 0.12).min(1.0);
+            let fade_out = (1.0 - t) * (1.0 - t);
+            p.color[3] = p.peak_alpha * fade_in * fade_out;
         }
         self.particles.retain(|p| p.age < p.life);
 
+        for sk in &mut self.skidmarks {
+            sk.age += dt;
+        }
+        while self.skidmarks.front().is_some_and(|sk| sk.age >= sk.life) {
+            self.skidmarks.pop_front();
+        }
+
         for i in 0..self.racers.len() {
             let st = self.racers[i].state;
-            let dust = st.surface == SurfaceKind::OffTrack && st.speed_mps > 5.0;
-            let smoke = st.tire_slip > 0.30 && st.speed_mps > 4.0;
-            if (dust || smoke) && self.particles.len() < 180 {
-                let fwd = st.forward();
-                let right = st.right();
-                let col = if dust {
-                    [0.64, 0.56, 0.42, 0.38]
+            let specs = self.racers[i].specs;
+            let fwd = st.forward();
+            let right = st.right();
+            let ht = specs.half_track.clamp(0.55, 0.95);
+            let rz = specs.wheelbase * 0.48;
+
+            // Continuous fading rubber skidmarks behind rear tires on asphalt.
+            let skid_now = !locked
+                && st.on_ground
+                && st.surface == SurfaceKind::Asphalt
+                && st.speed_mps > 6.0
+                && (st.tire_slip > 0.24 || (st.braking && st.speed_mps > 14.0 && !st.abs_enabled));
+            if skid_now {
+                let y = st.pos[1] + 0.024;
+                let cur_l = [
+                    st.pos[0] - fwd[0] * rz - right[0] * ht,
+                    y,
+                    st.pos[2] - fwd[2] * rz - right[2] * ht,
+                ];
+                let cur_r = [
+                    st.pos[0] - fwd[0] * rz + right[0] * ht,
+                    y,
+                    st.pos[2] - fwd[2] * rz + right[2] * ht,
+                ];
+                if let Some([pl, pr]) = self.racers[i].prev_skid_rear {
+                    let step_d = length([cur_l[0] - pl[0], 0.0, cur_l[2] - pl[2]]);
+                    if (0.55..=4.5).contains(&step_d) {
+                        let hw = 0.135f32;
+                        let peak_alpha =
+                            (0.28 + (st.tire_slip - 0.24).max(0.14) * 0.55).clamp(0.28, 0.58);
+                        for &(a, b) in &[(pl, cur_l), (pr, cur_r)] {
+                            let seg = [b[0] - a[0], 0.0, b[2] - a[2]];
+                            let sl = length(seg).max(1e-3);
+                            let sx = -seg[2] / sl * hw;
+                            let sz = seg[0] / sl * hw;
+                            let quad = [
+                                [a[0] - sx, a[1], a[2] - sz],
+                                [a[0] + sx, a[1], a[2] + sz],
+                                [b[0] + sx, b[1], b[2] + sz],
+                                [b[0] - sx, b[1], b[2] - sz],
+                            ];
+                            if self.skidmarks.len() >= MAX_SKID_MARKS {
+                                self.skidmarks.pop_front();
+                            }
+                            self.skidmarks.push_back(SkidMark {
+                                p: quad,
+                                age: 0.0,
+                                life: 12.0,
+                                peak_alpha,
+                            });
+                        }
+                        self.racers[i].prev_skid_rear = Some([cur_l, cur_r]);
+                    } else if step_d > 4.5 {
+                        self.racers[i].prev_skid_rear = Some([cur_l, cur_r]);
+                    }
                 } else {
-                    [0.88, 0.90, 0.94, 0.36]
+                    self.racers[i].prev_skid_rear = Some([cur_l, cur_r]);
+                }
+            } else {
+                self.racers[i].prev_skid_rear = None;
+            }
+
+            let dust = st.surface == SurfaceKind::OffTrack && st.speed_mps > 5.0;
+            let smoke = st.tire_slip > 0.28 && st.speed_mps > 4.0;
+            if (dust || smoke) && self.particles.len() < 200 {
+                let (rgb, peak_alpha, size0, grow, carry) = if dust {
+                    ([0.64, 0.55, 0.40], 0.30, 0.34, 1.30, 0.30)
+                } else {
+                    let s_int = ((st.tire_slip - 0.25) / 0.65).clamp(0.35, 1.0);
+                    ([0.88, 0.90, 0.94], 0.14 + s_int * 0.10, 0.28, 1.12, 0.40)
                 };
-                for &side in &[-0.78f32, 0.78] {
-                    if self.next_rand() > 0.45 {
+                for &side in &[-ht, ht] {
+                    if self.next_rand() > 0.78 {
                         continue;
                     }
-                    let jx = (self.next_rand() - 0.5) * 0.25;
-                    let jz = (self.next_rand() - 0.5) * 0.25;
+                    let jx = (self.next_rand() - 0.5) * 0.20;
+                    let jz = (self.next_rand() - 0.5) * 0.20;
+                    let back = rz + 0.08 + self.next_rand() * 0.18;
                     let pos = [
-                        st.pos[0] - fwd[0] * 1.35 + right[0] * side + jx,
-                        st.pos[1] + 0.18,
-                        st.pos[2] - fwd[2] * 1.35 + right[2] * side + jz,
+                        st.pos[0] - fwd[0] * back + right[0] * side + jx,
+                        st.pos[1] + 0.16,
+                        st.pos[2] - fwd[2] * back + right[2] * side + jz,
                     ];
-                    let vy = 0.9 + self.next_rand() * 0.8;
-                    let life = 0.55 + self.next_rand() * 0.35;
+                    let vy = if dust {
+                        0.72 + self.next_rand() * 0.60
+                    } else {
+                        0.50 + self.next_rand() * 0.42
+                    };
+                    let life = 0.60 + self.next_rand() * 0.35;
                     self.particles.push(SimParticle {
                         pos,
-                        vel: [-fwd[0] * 1.2 + jx * 2.0, vy, -fwd[2] * 1.2 + jz * 2.0],
-                        size: 0.45,
-                        grow: 1.6,
+                        vel: [
+                            st.vel[0] * carry + jx * 1.8,
+                            vy,
+                            st.vel[2] * carry + jz * 1.8,
+                        ],
+                        size: size0,
+                        grow,
                         age: 0.0,
                         life,
-                        color: col,
+                        peak_alpha,
+                        color: [rgb[0], rgb[1], rgb[2], 0.0],
                     });
                 }
             }
@@ -885,13 +1072,57 @@ fn compute_ai_input(
     }
     let st = r.state;
     let speed = st.speed_mps;
-    let lookahead = (11.0 + speed * 0.52).clamp(11.0, 56.0);
+
+    // Dense kinematic hairpin braking scan across 6..198 m ahead matched to `physics.rs` grip.
+    let grip = r.specs.grip_scale.clamp(1.0, 1.45);
+    let a_lat_max = 6.8 * grip * (0.78 + 0.22 * r.ai_skill);
+    let a_brake = (7.2 * grip * (0.80 + 0.20 * r.ai_skill)).clamp(6.0, 10.8);
+    let mut v_target = 110.0 * r.ai_skill;
+    let mut near_curv = 0.0f32;
+    let scan_steps = [
+        6.0f32, 12.0, 19.0, 27.0, 36.0, 46.0, 58.0, 72.0, 88.0, 106.0, 126.0, 148.0, 172.0, 198.0,
+    ];
+    for &ds in &scan_steps {
+        if let Some(rp) = runway.sample_ribbon_at(r.v_coord + ds) {
+            let mut curv = rp.curvature.abs().max(0.0005);
+            // Catch smoothed or double-apex hairpins via chord turning angle over a 28 m window.
+            if let (Some(ra), Some(rb)) = (
+                runway.sample_ribbon_at(r.v_coord + ds - 14.0),
+                runway.sample_ribbon_at(r.v_coord + ds + 14.0),
+            ) {
+                let d = (ra.tangent[0] * rb.tangent[0] + ra.tangent[2] * rb.tangent[2])
+                    .clamp(-1.0, 1.0);
+                let arc_curv = d.acos() / 28.0;
+                curv = curv.max(arc_curv);
+            }
+            if ds <= 36.0 {
+                near_curv = near_curv.max(curv);
+            }
+            let v_corner = (a_lat_max / curv).sqrt();
+            let brake_dist = (ds - 12.0).max(0.0);
+            let v_allow = (v_corner * v_corner + 2.0 * a_brake * brake_dist).sqrt();
+            v_target = v_target.min(v_allow);
+        }
+    }
+    if st.surface == SurfaceKind::OffTrack {
+        // Rejoin asphalt safely instead of blasting through gravel into outer barriers.
+        v_target = v_target.min(18.0);
+    }
+    v_target = v_target.max(8.5);
+
+    let lookahead = (8.5 + speed * 0.36).clamp(8.5, 42.0);
     let Some(tgt_rp) = runway.sample_ribbon_at(r.v_coord + lookahead) else {
         return (DriveInput::default(), r.ai_lane_offset);
     };
 
-    let lane_lim = (tgt_rp.half_width * 0.58).max(1.8);
-    let base_lane = r.ai_lane.clamp(-lane_lim * 0.78, lane_lim * 0.78);
+    // Clamp lateral lane to actual paved asphalt (never the wide gravel-trap `half_width`).
+    let corner_tight = if near_curv > 0.015 { 0.68 } else { 1.0 };
+    let lane_lim = ((tgt_rp.road_half_width - 1.45) * corner_tight).clamp(1.0, 4.8);
+    let base_lane = if st.surface == SurfaceKind::OffTrack {
+        0.0
+    } else {
+        r.ai_lane.clamp(-lane_lim * 0.72, lane_lim * 0.72)
+    };
     let fwd = st.forward();
     let right = st.right();
 
@@ -933,10 +1164,10 @@ fn compute_ai_input(
         } else {
             room_left >= room_right
         };
-        target_offset = if go_left { -3.2 } else { 3.2 };
+        target_offset = if go_left { -2.8 } else { 2.8 };
     }
 
-    let rate = if target_offset != 0.0 { 2.4 } else { 0.9 };
+    let rate = if target_offset != 0.0 { 2.4 } else { 1.1 };
     let next_offset = r.ai_lane_offset + (target_offset - r.ai_lane_offset) * (dt * rate).min(1.0);
     let lane = (base_lane + next_offset).clamp(-lane_lim, lane_lim);
 
@@ -948,28 +1179,16 @@ fn compute_ai_input(
     let sin_err = dot(dir, right);
     let cos_err = dot(dir, fwd);
     let steer_err = sin_err.atan2(cos_err);
-    let steer = (steer_err * 2.1).clamp(-1.0, 1.0);
+    // Note: in `physics.rs`, positive `steer` turns right (`yaw_rate < 0`), so `+yaw_rate` damps yaw.
+    let damp = if speed > 12.0 { st.yaw_rate * 0.16 } else { 0.0 };
+    let steer = (steer_err * 2.2 + damp).clamp(-1.0, 1.0);
 
-    // Kinematic hairpin braking across 12..165 m ahead: v_allow = sqrt(v_corner^2 + 2*a_brake*ds).
-    let a_lat_max = 9.6 * r.specs.grip_scale.clamp(1.0, 1.45) * r.ai_skill;
-    let a_brake = (9.8 * r.specs.grip_scale.clamp(1.0, 1.4) * (0.78 + 0.16 * r.ai_skill)).clamp(7.5, 14.5);
-    let mut v_target = 110.0 * r.ai_skill;
-    let scan_steps = [12.0f32, 22.0, 34.0, 48.0, 65.0, 85.0, 110.0, 138.0, 165.0];
-    for &ds in &scan_steps {
-        if let Some(rp) = runway.sample_ribbon_at(r.v_coord + ds) {
-            let curv = rp.curvature.abs().max(0.0005);
-            let v_corner = (a_lat_max / curv).sqrt() * r.ai_skill;
-            let brake_dist = (ds - 6.0).max(0.0);
-            let v_allow = (v_corner * v_corner + 2.0 * a_brake * brake_dist).sqrt();
-            v_target = v_target.min(v_allow);
-        }
-    }
-    v_target = v_target.max(12.5);
-
-    let (throttle, brake) = if speed > v_target + 3.0 {
-        (0.0, ((speed - v_target) / 13.0).clamp(0.25, 0.98))
-    } else if speed > v_target {
-        (0.22, 0.0)
+    let (throttle, brake) = if speed > v_target + 1.5 {
+        (0.0, ((speed - v_target) / 6.0).clamp(0.35, 1.0))
+    } else if speed > v_target - 0.5 {
+        (0.28, 0.0)
+    } else if steer_err.abs() > 0.48 && speed > 15.0 {
+        (0.38, 0.0)
     } else {
         (1.0, 0.0)
     };
@@ -1078,5 +1297,27 @@ mod tests {
 
         sess.restart(true);
         assert_eq!(sess.player().best_lap, Some(65.25));
+        assert!(sess.skidmarks.is_empty());
+
+        // Camera shake decays smoothly and snaps cleanly to zero.
+        let car = CarState::spawn([0.0, 0.0, 0.0], 0.0, true);
+        let mut cam = RaceCamera::default();
+        cam.snap_to(&car);
+        cam.add_shake(0.8);
+        for _ in 0..30 {
+            cam.update(1.0 / 60.0, &car);
+        }
+        assert!(cam.shake < 0.02, "expected camera shake to decay, got {}", cam.shake);
+
+        // Skidmark alpha holds early and fades to zero at life end.
+        let mut sk = SkidMark {
+            p: [[0.0; 3]; 4],
+            age: 1.0,
+            life: 10.0,
+            peak_alpha: 0.5,
+        };
+        assert!((sk.alpha() - 0.5).abs() < 1e-4);
+        sk.age = 10.0;
+        assert_eq!(sk.alpha(), 0.0);
     }
 }

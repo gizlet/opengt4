@@ -178,10 +178,11 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
     };
     hud.text_right(&badge, fw - 28.0 * s, 26.0 * s, 1.65 * s, [0.76, 0.82, 0.90, 0.9]);
 
-    // Left selector card (9 rows, sized cleanly for 640x480 and 1280x720).
-    let px = 26.0 * s;
+    // Left selector card (9 rows, compact on 640x480 so the turntable vehicle stays unobstructed).
+    let narrow = fw <= 700.0;
+    let px = if narrow { 16.0 * s } else { 26.0 * s };
     let py = 92.0 * s;
-    let pw = 404.0 * s;
+    let pw = if narrow { 342.0 * s } else { 404.0 * s };
     let row_h = 49.0 * s;
     let ph = row_h * SHOWROOM_ROWS as f32 + 24.0 * s;
     hud.rect(px, py, pw, ph, [0.05, 0.08, 0.14, 0.82]);
@@ -352,9 +353,9 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
     }
 
     // Right compact vehicle spec card.
-    let sw = 272.0 * s;
+    let sw = if narrow { 244.0 * s } else { 272.0 * s };
     let sh = 206.0 * s;
-    let sx = fw - sw - 26.0 * s;
+    let sx = fw - sw - if narrow { 16.0 * s } else { 26.0 * s };
     let sy = 92.0 * s;
     hud.rect(sx, sy, sw, sh, [0.05, 0.08, 0.14, 0.78]);
     hud.rect_outline(sx, sy, sw, sh, 1.5, [0.24, 0.44, 0.72, 0.55]);
@@ -429,12 +430,12 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
     hud.rect(0.0, fh - 36.0 * s, fw, 36.0 * s, [0.02, 0.04, 0.08, 0.84]);
     let hint_raw = if zh {
         format!(
-            "方向: 选择/切换   确认/A: 开始   M: {}   ESC: 退出",
+            "方向: 选择/切换   Q/E/拖动: 旋转   确认/A: 开始   M: {}   ESC: 退出",
             if st.muted { "取消静音" } else { "静音" }
         )
     } else {
         format!(
-            "UP/DN: SELECT  L/R: CHANGE  ENTER/A: START  M: {}  ESC: QUIT",
+            "UP/DN: SELECT  L/R: CHANGE  Q/E/DRAG: ROTATE  ENTER/A: START  M: {}  ESC: QUIT",
             if st.muted { "UNMUTE" } else { "MUTE" }
         )
     };
@@ -616,11 +617,23 @@ pub fn draw_race_hud(
         "WASD: DRIVE  SPACE: DRIFT  C: CAM  V: REAR  R: RESET  ESC: PAUSE",
         "A/R2: 油门  X/L2: 刹车  Y: 视角  SELECT: 后视  START: 暂停",
     );
-    let hint_fit = hud.truncate_text(hint_raw, 1.2 * s, (brk_x - 36.0 * s).max(120.0));
-    hud.text_shadow(&hint_fit, 22.0 * s, fh - 22.0 * s, 1.2 * s, [0.86, 0.90, 0.96, 0.80]);
+    let hint_fit = hud.truncate_text(hint_raw, 1.2 * s, (brk_x - 42.0 * s).max(120.0));
+    let hint_w = hud.text_width(&hint_fit, 1.2 * s);
+    hud.rect(18.0 * s, fh - 26.0 * s, hint_w + 12.0 * s, 18.0 * s, [0.03, 0.05, 0.09, 0.62]);
+    hud.text_shadow(&hint_fit, 24.0 * s, fh - 22.0 * s, 1.2 * s, [0.88, 0.92, 0.98, 0.88]);
 
     // Bottom-right: circular tachometer + gear + digital km/h + throttle/brake bars.
     hud.circle(cx, cy, dial_r + 6.0 * s, 40, [0.03, 0.05, 0.09, 0.82]);
+    hud.arc_ring(
+        cx,
+        cy,
+        dial_r + 4.4 * s,
+        dial_r + 6.4 * s,
+        0.0,
+        std::f32::consts::TAU,
+        44,
+        [0.28, 0.50, 0.78, 0.52],
+    );
     let a0 = std::f32::consts::PI * 0.75;
     let span = std::f32::consts::PI * 1.50;
     hud.arc_ring(
@@ -633,17 +646,19 @@ pub fn draw_race_hud(
         36,
         [0.16, 0.20, 0.28, 0.95],
     );
+    let max_rpm = p.specs.rev_limit_rpm.max(p.specs.redline_rpm).max(3000.0);
+    let red_t = (p.specs.redline_rpm / max_rpm).clamp(0.70, 0.96);
     hud.arc_ring(
         cx,
         cy,
         dial_r - 12.0 * s,
         dial_r + 2.0 * s,
-        a0 + span * 0.84,
+        a0 + span * red_t,
         a0 + span,
         12,
         [0.72, 0.14, 0.16, 0.85],
     );
-    let rpm_t = (st.rpm / p.specs.rev_limit_rpm.max(p.specs.redline_rpm).max(3000.0)).clamp(0.0, 1.0);
+    let rpm_t = (st.rpm / max_rpm).clamp(0.0, 1.0);
     let rpm_col = if st.rpm >= p.specs.redline_rpm * 0.96 {
         [1.0, 0.22, 0.18, 1.0]
     } else if rpm_t > 0.72 {
@@ -661,6 +676,33 @@ pub fn draw_race_hud(
         30,
         rpm_col,
     );
+    // Radial RPM tick marks (every 1000 RPM, or 2000 RPM for ultra-high-rev engines).
+    let tick_step = if max_rpm > 12_000.0 { 2000.0 } else { 1000.0 };
+    let tick_count = (max_rpm / tick_step).floor() as usize;
+    for k in 0..=tick_count {
+        let rpm = k as f32 * tick_step;
+        let ta = a0 + span * (rpm / max_rpm);
+        let is_red = rpm >= p.specs.redline_rpm * 0.99;
+        let is_major = k % 2 == 0 || is_red;
+        let r_in = dial_r - if is_major { 18.0 * s } else { 14.5 * s };
+        let r_out = dial_r - 9.5 * s;
+        let (sa, ca) = ta.sin_cos();
+        let col = if is_red {
+            [1.0, 0.34, 0.26, 0.96]
+        } else if is_major {
+            [0.86, 0.92, 0.98, 0.88]
+        } else {
+            [0.70, 0.78, 0.88, 0.52]
+        };
+        hud.line(
+            cx + ca * r_in,
+            cy + sa * r_in,
+            cx + ca * r_out,
+            cy + sa * r_out,
+            if is_major { 2.0 * s } else { 1.2 * s },
+            col,
+        );
+    }
     let na = a0 + span * rpm_t;
     hud.line(
         cx,
@@ -1048,18 +1090,48 @@ fn draw_minimap(hud: &mut Hud2D, x: f32, y: f32, size: f32, race: &RaceSession) 
         hud.line(a.0, a.1, b.0, b.1, 6.0, [0.0, 0.0, 0.0, 0.55]);
         hud.line(a.0, a.1, b.0, b.1, 3.2, [0.76, 0.80, 0.86, 0.88]);
     }
+    let ms = (size / 145.0).clamp(0.72, 1.15);
+    // Perpendicular start/finish line tick at ribbon[0].
     let sf = map_pt(ribbon[0].center[0], ribbon[0].center[2]);
-    hud.circle(sf.0, sf.1, 3.8, 12, [1.0, 1.0, 1.0, 1.0]);
+    let st = ribbon[0].tangent;
+    let stl = (st[0] * st[0] + st[2] * st[2]).sqrt().max(1e-4);
+    let pnx = -st[2] / stl;
+    let pnz = st[0] / stl;
+    hud.line(sf.0 - pnx * 6.5 * ms, sf.1 - pnz * 6.5 * ms, sf.0 + pnx * 6.5 * ms, sf.1 + pnz * 6.5 * ms, 4.2 * ms, [0.0, 0.0, 0.0, 0.85]);
+    hud.line(sf.0 - pnx * 5.8 * ms, sf.1 - pnz * 5.8 * ms, sf.0 + pnx * 5.8 * ms, sf.1 + pnz * 5.8 * ms, 2.2 * ms, [1.0, 1.0, 1.0, 1.0]);
 
     for r in &race.racers {
         if r.is_player {
             continue;
         }
         let pt = map_pt(r.state.pos[0], r.state.pos[2]);
-        hud.circle(pt.0, pt.1, 3.8, 12, [0.22, 0.78, 1.0, 0.96]);
+        hud.circle(pt.0, pt.1, 3.6 * ms, 12, [0.22, 0.78, 1.0, 0.96]);
     }
+    // Heading-oriented player chevron arrow.
     let p = race.player();
     let pp = map_pt(p.state.pos[0], p.state.pos[2]);
-    hud.circle(pp.0, pp.1, 5.8, 14, [1.0, 1.0, 1.0, 1.0]);
-    hud.circle(pp.0, pp.1, 4.0, 14, [1.0, 0.22, 0.18, 1.0]);
+    let pf = p.state.forward();
+    let pfl = (pf[0] * pf[0] + pf[2] * pf[2]).sqrt().max(1e-4);
+    let fx = pf[0] / pfl;
+    let fz = pf[2] / pfl;
+    let rx = -fz;
+    let rz = fx;
+    hud.tri(
+        pp.0 + fx * 8.6 * ms,
+        pp.1 + fz * 8.6 * ms,
+        pp.0 - fx * 5.0 * ms + rx * 5.6 * ms,
+        pp.1 - fz * 5.0 * ms + rz * 5.6 * ms,
+        pp.0 - fx * 5.0 * ms - rx * 5.6 * ms,
+        pp.1 - fz * 5.0 * ms - rz * 5.6 * ms,
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    hud.tri(
+        pp.0 + fx * 6.0 * ms,
+        pp.1 + fz * 6.0 * ms,
+        pp.0 - fx * 3.4 * ms + rx * 3.6 * ms,
+        pp.1 - fz * 3.4 * ms + rz * 3.6 * ms,
+        pp.0 - fx * 3.4 * ms - rx * 3.6 * ms,
+        pp.1 - fz * 3.4 * ms - rz * 3.6 * ms,
+        [1.0, 0.22, 0.18, 1.0],
+    );
 }

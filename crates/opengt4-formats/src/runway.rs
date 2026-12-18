@@ -23,8 +23,10 @@ pub struct RibbonPoint {
     pub right: Vec3,
     /// Cumulative distance from start/finish along track (meters).
     pub v_coord: f32,
-    /// Approximate road half-width (meters).
+    /// Approximate corridor half-width including runoff/gravel (meters).
     pub half_width: f32,
+    /// Paved asphalt/curb half-width around `center` excluding gravel traps (meters).
+    pub road_half_width: f32,
     /// Horizontal forward tangent `(tx, 0, tz)`.
     pub tangent: Vec3,
     /// Estimated curvature (`1/R`, rad/m) for AI cornering speed.
@@ -286,6 +288,7 @@ impl Runway {
                     right,
                     v_coord,
                     half_width: hw.clamp(3.5, 45.0),
+                    road_half_width: hw.clamp(3.5, 9.0),
                     tangent: [1.0, 0.0, 0.0],
                     curvature: 0.0,
                 });
@@ -370,6 +373,184 @@ impl Runway {
                 self.ribbon[i].right[1] = hit.y;
             }
         }
+        // 1. Subdivide coarse ribbon segments (> 18 m, common on 50-100 m sector ribbons) so
+        //    hairpins track the actual paved tarmac rather than cutting straight across gravel.
+        if !self.road_tris.is_empty() && n >= 3 {
+            let mut dense = Vec::with_capacity(n * 3);
+            let track_len = self.track_length.max(100.0);
+            let segs = if self.is_circuit { n } else { n - 1 };
+            for i in 0..segs {
+                let a = self.ribbon[i];
+                let b = self.ribbon[(i + 1) % n];
+                let dist = length([b.center[0] - a.center[0], 0.0, b.center[2] - a.center[2]]);
+                let parts = ((dist / 15.0).ceil() as usize).clamp(1, 10);
+                let mut dv = b.v_coord - a.v_coord;
+                if self.is_circuit && dv < 0.0 {
+                    dv += track_len;
+                }
+                for p in 0..parts {
+                    let t = p as f32 / parts as f32;
+                    let lerp3 = |u: Vec3, v: Vec3| {
+                        [u[0] + (v[0] - u[0]) * t, u[1] + (v[1] - u[1]) * t, u[2] + (v[2] - u[2]) * t]
+                    };
+                    let mut rp = a;
+                    rp.left = lerp3(a.left, b.left);
+                    rp.center = lerp3(a.center, b.center);
+                    rp.right = lerp3(a.right, b.right);
+                    rp.v_coord = if self.is_circuit {
+                        (a.v_coord + dv * t).rem_euclid(track_len)
+                    } else {
+                        a.v_coord + dv * t
+                    };
+                    rp.half_width = a.half_width + (b.half_width - a.half_width) * t;
+                    if dense.len() < 2048 {
+                        dense.push(rp);
+                    }
+                }
+            }
+            if !self.is_circuit {
+                dense.push(self.ribbon[n - 1]);
+            } else {
+                dense.sort_by(|a, b| a.v_coord.total_cmp(&b.v_coord));
+                dense.dedup_by(|a, b| (a.v_coord - b.v_coord).abs() < 0.5);
+            }
+            if dense.len() > n {
+                self.ribbon = dense;
+            }
+        }
+        let n = self.ribbon.len();
+
+        // 2. Snap & center every ribbon point onto actual wall-free paved asphalt.
+        //    Stopping outward probes at BOTH `OffTrack` and `resolve_walls` guarantees we center
+        //    strictly on the main track between curbs/pit walls without ever crossing into pits.
+        if !self.road_tris.is_empty() {
+            let mut rough_tan = vec![[0.0f32, 0.0, 1.0]; n];
+            for (i, rt) in rough_tan.iter_mut().enumerate() {
+                let prev = if i == 0 {
+                    if self.is_circuit { n - 1 } else { 0 }
+                } else {
+                    i - 1
+                };
+                let next = if i + 1 == n {
+                    if self.is_circuit { 0 } else { n - 1 }
+                } else {
+                    i + 1
+                };
+                let p_prev = self.ribbon[prev].center;
+                let p_next = self.ribbon[next].center;
+                *rt = normalize([p_next[0] - p_prev[0], 0.0, p_next[2] - p_prev[2]]);
+            }
+            let is_paved = |x: f32, z: f32, y_ref: f32| -> Option<f32> {
+                let h = self.sample_ground(x, z, y_ref + 4.0)?;
+                if (h.y - y_ref).abs() < 6.0
+                    && matches!(h.surface, SurfaceKind::Asphalt | SurfaceKind::Curb)
+                {
+                    Some(h.y)
+                } else {
+                    None
+                }
+            };
+            let center_on_paved = |seed: Vec3, rx: f32, rz: f32, max_d: f32| -> (Vec3, f32) {
+                let probe = |dir: f32| -> f32 {
+                    let mut reach = 0.0f32;
+                    let mut d = 0.75f32;
+                    while d <= max_d {
+                        let px = seed[0] + rx * dir * d;
+                        let pz = seed[2] + rz * dir * d;
+                        if self.resolve_walls(px, pz, seed[1], 0.85).is_some()
+                            || is_paved(px, pz, seed[1]).is_none()
+                        {
+                            break;
+                        }
+                        reach = d;
+                        d += 0.75;
+                    }
+                    reach
+                };
+                let left_r = probe(-1.0);
+                let right_r = probe(1.0);
+                let mid = 0.5 * (right_r - left_r);
+                let nx = seed[0] + rx * mid;
+                let nz = seed[2] + rz * mid;
+                let half_w = (0.5 * (left_r + right_r)).clamp(2.5, 8.5);
+                if let Some(ny) = is_paved(nx, nz, seed[1]) {
+                    ([nx, ny, nz], half_w)
+                } else {
+                    (seed, left_r.min(right_r).clamp(2.5, 8.5))
+                }
+            };
+            let mut centers: Vec<Vec3> = self.ribbon.iter().map(|r| r.center).collect();
+            let mut widths: Vec<f32> = self.ribbon.iter().map(|r| r.road_half_width).collect();
+            for (i, t) in rough_tan.iter().enumerate() {
+                let c = centers[i];
+                let rx = -t[2];
+                let rz = t[0];
+                let max_d = self.ribbon[i].half_width.clamp(4.0, 16.0);
+                if let Some(cy) = is_paved(c[0], c[2], c[1]) {
+                    let (nc, rhw) = center_on_paved([c[0], cy, c[2]], rx, rz, max_d);
+                    centers[i] = nc;
+                    widths[i] = rhw;
+                } else {
+                    // Stranded in gravel trap (e.g. coarse outer hairpin apex): search an expanding
+                    // ring up to 64 m for the nearest wall-free asphalt point, then center across it.
+                    let mut found: Option<Vec3> = None;
+                    let mut best_d2 = f32::INFINITY;
+                    let prev_c = if i > 0 { centers[i - 1] } else { c };
+                    let mut ring = 4.0f32;
+                    while ring <= 64.0 && found.is_none() {
+                        let dirs = 24usize;
+                        for k in 0..dirs {
+                            let a = (k as f32) * std::f32::consts::TAU / dirs as f32;
+                            let px = c[0] + a.cos() * ring;
+                            let pz = c[2] + a.sin() * ring;
+                            if self.resolve_walls(px, pz, c[1], 1.2).is_some() {
+                                continue;
+                            }
+                            if let Some(py) = is_paved(px, pz, c[1]) {
+                                let dc = (px - c[0]).powi(2) + (pz - c[2]).powi(2);
+                                let dp = (px - prev_c[0]).powi(2) + (pz - prev_c[2]).powi(2);
+                                let score = dc + dp * 0.25;
+                                if score < best_d2 {
+                                    best_d2 = score;
+                                    found = Some([px, py, pz]);
+                                }
+                            }
+                        }
+                        ring += 4.0;
+                    }
+                    if let Some(seed) = found {
+                        let (nc, rhw) = center_on_paved(seed, rx, rz, 14.0);
+                        centers[i] = nc;
+                        widths[i] = rhw;
+                    } else {
+                        widths[i] = max_d.min(6.5);
+                    }
+                }
+            }
+            // Gentle 2-pass smoothing of snapped centers, accepting only moves that stay paved.
+            for _ in 0..2 {
+                let prev_pts = centers.clone();
+                for (i, out) in centers.iter_mut().enumerate() {
+                    if !self.is_circuit && (i == 0 || i + 1 == n) {
+                        continue;
+                    }
+                    let pa = prev_pts[(i + n - 1) % n];
+                    let pb = prev_pts[i];
+                    let pc = prev_pts[(i + 1) % n];
+                    let sx = pb[0] * 0.5 + (pa[0] + pc[0]) * 0.25;
+                    let sz = pb[2] * 0.5 + (pa[2] + pc[2]) * 0.25;
+                    if let Some(sy) = is_paved(sx, sz, pb[1]) {
+                        if self.resolve_walls(sx, sz, sy, 1.5).is_none() {
+                            *out = [sx, sy, sz];
+                        }
+                    }
+                }
+            }
+            for i in 0..n {
+                self.ribbon[i].center = centers[i];
+                self.ribbon[i].road_half_width = widths[i];
+            }
+        }
         // Compute tangents & curvatures.
         for i in 0..n {
             let prev = if i == 0 {
@@ -394,7 +575,14 @@ impl Runway {
             let l2 = length(v2).max(1e-3);
             let d = (dot(v1, v2) / (l1 * l2)).clamp(-1.0, 1.0);
             let ang = d.acos();
-            self.ribbon[i].curvature = ang / (0.5 * (l1 + l2));
+            let seg_len = 0.5 * (l1 + l2);
+            // Coarse ribbons (50-90 m spacing) flatten sharp hairpins; boost apex curvature slightly.
+            let coarse_boost = if ang > 0.45 && seg_len > 36.0 {
+                1.0 + ((seg_len - 36.0) / 70.0).clamp(0.0, 0.65)
+            } else {
+                1.0
+            };
+            self.ribbon[i].curvature = (ang / seg_len * coarse_boost).min(0.14);
         }
     }
 
@@ -570,6 +758,7 @@ impl Runway {
             right: lerp3(a.right, b.right),
             v_coord: v,
             half_width: a.half_width + (b.half_width - a.half_width) * t,
+            road_half_width: a.road_half_width + (b.road_half_width - a.road_half_width) * t,
             tangent: normalize(lerp3(a.tangent, b.tangent)),
             curvature: a.curvature + (b.curvature - a.curvature) * t,
         })
@@ -597,6 +786,7 @@ impl Runway {
                 right: [rx, y, rz],
                 v_coord: acc,
                 half_width: 8.0,
+                road_half_width: 8.0,
                 tangent: [-a.sin(), 0.0, a.cos()],
                 curvature: 1.0 / r,
             });

@@ -169,6 +169,16 @@ impl Hud2D {
         self.push(x1 + nx, y1 + ny, c);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn tri(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, c: [f32; 4]) {
+        if c[3] <= 0.001 {
+            return;
+        }
+        self.push(x0, y0, c);
+        self.push(x1, y1, c);
+        self.push(x2, y2, c);
+    }
+
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, segs: usize, c: [f32; 4]) {
         let n = segs.max(6);
         for i in 0..n {

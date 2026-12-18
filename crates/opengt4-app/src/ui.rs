@@ -29,6 +29,39 @@ impl UiLang {
                 .any(|v| v.to_ascii_lowercase().starts_with("zh")),
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::En => "en",
+            Self::Zh => "zh",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "en" => Some(Self::En),
+            "zh" | "zh-cn" | "zh-tw" | "cn" => Some(Self::Zh),
+            _ => None,
+        }
+    }
+}
+
+pub const RENDER_SCALES: [f32; 5] = [0.50, 0.60, 0.70, 0.85, 1.00];
+
+pub fn step_render_scale(cur: f32, delta: isize) -> f32 {
+    let mut best_idx = 0usize;
+    let mut best_diff = f32::INFINITY;
+    for (i, &v) in RENDER_SCALES.iter().enumerate() {
+        let d = (cur - v).abs();
+        if d < best_diff {
+            best_diff = d;
+            best_idx = i;
+        }
+    }
+    let next = (best_idx as isize + delta.signum()).rem_euclid(RENDER_SCALES.len() as isize);
+    RENDER_SCALES[next as usize]
 }
 
 pub struct ShowroomUiState<'a> {
@@ -47,6 +80,7 @@ pub struct ShowroomUiState<'a> {
     pub course_name: &'a str,
     pub course_index: usize,
     pub course_count: usize,
+    pub course_best_lap: Option<f32>,
     pub laps: u32,
     pub auto_tx: bool,
     pub difficulty: AiDifficulty,
@@ -60,7 +94,7 @@ pub struct ShowroomUiState<'a> {
 }
 
 pub const SHOWROOM_ROWS: usize = 9;
-pub const PAUSE_ITEM_COUNT: usize = 9;
+pub const PAUSE_ITEM_COUNT: usize = 11;
 
 #[inline]
 fn tr<'a>(zh: bool, en: &'a str, cn: &'a str) -> &'a str {
@@ -264,6 +298,18 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
                 [0.56, 0.64, 0.74, 0.9]
             },
         );
+        if i == 3 {
+            if let Some(best) = st.course_best_lap {
+                let rec = format!("{} {}", tr(zh, "BEST", "纪录"), format_lap_time(best));
+                hud.text_right(
+                    &rec,
+                    px + pw - 20.0 * s,
+                    ry + 6.0 * s,
+                    1.20 * s,
+                    [0.42, 0.94, 0.58, 0.95],
+                );
+            }
+        }
         let tx = if *is_paint {
             hud.rect(
                 px + 20.0 * s,
@@ -405,6 +451,7 @@ pub fn draw_race_hud(
     pause_sel: usize,
     muted: bool,
     bgm_label: Option<&str>,
+    render_scale: f32,
     zh: bool,
 ) {
     let fw = w as f32;
@@ -445,8 +492,8 @@ pub fn draw_race_hud(
     let crs_line = hud.truncate_text(&crs_raw, 1.3 * s, tl_w - 24.0 * s);
     hud.text_shadow(&crs_line, tl_x + 14.0 * s, tl_y + 62.0 * s, 1.3 * s, [0.72, 0.80, 0.90, 0.9]);
 
-    // Top-right: Timers + camera/gearbox badge.
-    let tr_w = 248.0 * s;
+    // Top-right: Timers + live gap + camera/gearbox badge.
+    let tr_w = 272.0 * s;
     let tr_x = fw - tr_w - 22.0 * s;
     let tr_y = 18.0 * s;
     hud.rect(tr_x, tr_y, tr_w, 84.0 * s, [0.04, 0.06, 0.11, 0.72]);
@@ -471,17 +518,71 @@ pub fn draw_race_hud(
         1.85 * s,
         [0.42, 0.92, 0.56, 1.0],
     );
+    if race.mode == RaceMode::ArcadeRace {
+        if let Some((ref_rank, gap)) = race.gap_to_ahead_seconds(race.player_idx) {
+            let (gap_s, gap_col) = if gap < 0.0 {
+                (format!("P{ref_rank} {:.2}s", gap), [0.36, 0.96, 0.54, 0.96])
+            } else {
+                (format!("P{ref_rank} +{:.2}s", gap), [1.0, 0.76, 0.30, 0.96])
+            };
+            hud.text_shadow(&gap_s, tr_x + 14.0 * s, tr_y + 62.0 * s, 1.32 * s, gap_col);
+        }
+    }
     let meta = format!(
         "{} | {} | {}",
         cam_label(race, zh),
         if st.auto_transmission { "AT" } else { "MT" },
         if muted { tr(zh, "MUTE", "静音") } else { "SFX" }
     );
-    hud.text_right(&meta, tr_x + tr_w - 14.0 * s, tr_y + 62.0 * s, 1.28 * s, [0.72, 0.80, 0.90, 0.9]);
+    hud.text_right(&meta, tr_x + tr_w - 14.0 * s, tr_y + 62.0 * s, 1.24 * s, [0.72, 0.80, 0.90, 0.9]);
+
+    let mut sub_y = tr_y + 92.0 * s;
+    if race.lap_delta_timer > 0.0 && race.phase != RacePhase::Paused {
+        if let Some(delta) = race.last_lap_delta {
+            let faster = delta <= 0.0;
+            let (txt, col, bg) = if race.last_lap_was_record {
+                (
+                    format!("{}  {:+.3}s", tr(zh, "NEW RECORD!", "新纪录!"), delta),
+                    [0.32, 0.98, 0.54, 1.0],
+                    [0.05, 0.24, 0.12, 0.88],
+                )
+            } else if faster {
+                (
+                    format!("{:+.3}s", delta),
+                    [0.36, 0.96, 0.54, 1.0],
+                    [0.05, 0.20, 0.11, 0.84],
+                )
+            } else {
+                (
+                    format!("{:+.3}s", delta),
+                    [1.0, 0.42, 0.36, 1.0],
+                    [0.24, 0.07, 0.07, 0.84],
+                )
+            };
+            let ts = 1.55 * s;
+            let bw = (hud.text_width(&txt, ts) + 22.0 * s).min(tr_w);
+            let bx = tr_x + tr_w - bw;
+            let bh = 26.0 * s;
+            hud.rect(bx, sub_y, bw, bh, bg);
+            hud.rect(bx + bw - 4.0 * s, sub_y, 4.0 * s, bh, col);
+            hud.text_right(&txt, bx + bw - 12.0 * s, sub_y + 7.0 * s, ts, col);
+            sub_y += bh + 6.0 * s;
+        } else if race.last_lap_was_record {
+            let txt = tr(zh, "NEW RECORD!", "新纪录!");
+            let ts = 1.55 * s;
+            let bw = (hud.text_width(txt, ts) + 22.0 * s).min(tr_w);
+            let bx = tr_x + tr_w - bw;
+            let bh = 26.0 * s;
+            hud.rect(bx, sub_y, bw, bh, [0.05, 0.24, 0.12, 0.88]);
+            hud.rect(bx + bw - 4.0 * s, sub_y, 4.0 * s, bh, [1.0, 0.86, 0.26, 1.0]);
+            hud.text_right(txt, bx + bw - 12.0 * s, sub_y + 7.0 * s, ts, [1.0, 0.90, 0.32, 1.0]);
+            sub_y += bh + 6.0 * s;
+        }
+    }
 
     if let Some(track) = bgm_label {
         if !muted {
-            hud.text_right(track, fw - 24.0 * s, tr_y + 92.0 * s, 1.2 * s, [0.80, 0.86, 0.94, 0.72]);
+            hud.text_right(track, fw - 24.0 * s, sub_y, 1.2 * s, [0.80, 0.86, 0.94, 0.72]);
         }
     }
 
@@ -512,8 +613,8 @@ pub fn draw_race_hud(
 
     let hint_raw = tr(
         zh,
-        "WASD: DRIVE  SPACE: DRIFT  C: CAM  R: RESET  ESC: PAUSE",
-        "A/R2: 油门  X/L2: 刹车  B: 手刹  Y: 视角  START: 暂停",
+        "WASD: DRIVE  SPACE: DRIFT  C: CAM  V: REAR  R: RESET  ESC: PAUSE",
+        "A/R2: 油门  X/L2: 刹车  Y: 视角  SELECT: 后视  START: 暂停",
     );
     let hint_fit = hud.truncate_text(hint_raw, 1.2 * s, (brk_x - 36.0 * s).max(120.0));
     hud.text_shadow(&hint_fit, 22.0 * s, fh - 22.0 * s, 1.2 * s, [0.86, 0.90, 0.96, 0.80]);
@@ -569,10 +670,62 @@ pub fn draw_race_hud(
         2.8 * s,
         [1.0, 0.30, 0.20, 1.0],
     );
-    hud.circle(cx, cy, 34.0 * s, 28, [0.05, 0.08, 0.13, 0.96]);
+    let near_redline = st.rpm >= p.specs.redline_rpm * 0.96
+        && st.gear >= 1
+        && st.gear < p.specs.max_gear() as i8
+        && race.phase == RacePhase::Racing;
+    let shift_flash = near_redline && ((race.race_clock * 10.0) as u32) % 2 == 0;
+    if shift_flash {
+        hud.circle(cx, cy, 38.0 * s, 28, [1.0, 0.22, 0.14, 0.48]);
+        hud.arc_ring(
+            cx,
+            cy,
+            32.0 * s,
+            36.5 * s,
+            0.0,
+            std::f32::consts::TAU,
+            28,
+            [1.0, 0.30, 0.18, 0.96],
+        );
+    }
+    hud.circle(
+        cx,
+        cy,
+        34.0 * s,
+        28,
+        if shift_flash {
+            [0.24, 0.05, 0.05, 0.96]
+        } else {
+            [0.05, 0.08, 0.13, 0.96]
+        },
+    );
 
-    hud.text_center(st.gear_label(), cx, cy - 22.0 * s, 5.2 * s, [1.0, 0.90, 0.30, 1.0]);
-    hud.text_center(tr(zh, "GEAR", "挡"), cx, cy + 16.0 * s, 1.2 * s, [0.62, 0.70, 0.80, 0.9]);
+    hud.text_center(
+        st.gear_label(),
+        cx,
+        cy - 22.0 * s,
+        5.2 * s,
+        if shift_flash {
+            [1.0, 0.96, 0.90, 1.0]
+        } else {
+            [1.0, 0.90, 0.30, 1.0]
+        },
+    );
+    hud.text_center(
+        if near_redline {
+            tr(zh, "SHIFT", "升挡")
+        } else {
+            tr(zh, "GEAR", "挡")
+        },
+        cx,
+        cy + 16.0 * s,
+        1.2 * s,
+        if near_redline {
+            [1.0, 0.36, 0.24, 1.0]
+        } else {
+            [0.62, 0.70, 0.80, 0.9]
+        },
+    );
 
     let kmh = st.speed_kmh().round() as i32;
     let kmh_s = format!("{kmh:3}");
@@ -630,6 +783,21 @@ pub fn draw_race_hud(
         hud.text_center(&banner, fw * 0.5, fh * 0.28, 6.0 * s, col);
     }
 
+    if race.camera.look_back && matches!(race.phase, RacePhase::Countdown | RacePhase::Racing) {
+        let rw = 138.0 * s;
+        let rx = (fw - rw) * 0.5;
+        let ry = 42.0 * s;
+        hud.rect(rx, ry, rw, 26.0 * s, [0.04, 0.06, 0.11, 0.80]);
+        hud.rect_outline(rx, ry, rw, 26.0 * s, 1.2, [0.36, 0.72, 1.0, 0.85]);
+        hud.text_center(
+            tr(zh, "REAR VIEW", "后视"),
+            fw * 0.5,
+            ry + 7.0 * s,
+            1.4 * s,
+            [0.86, 0.94, 1.0, 0.96],
+        );
+    }
+
     if p.wrong_way && race.phase == RacePhase::Racing {
         hud.rect(fw * 0.5 - 150.0 * s, fh * 0.16, 300.0 * s, 44.0 * s, [0.76, 0.10, 0.10, 0.88]);
         hud.text_center(tr(zh, "WRONG WAY!", "逆行!"), fw * 0.5, fh * 0.16 + 11.0 * s, 3.0 * s, [1.0, 1.0, 1.0, 1.0]);
@@ -639,41 +807,52 @@ pub fn draw_race_hud(
     if race.phase == RacePhase::Paused {
         let on = tr(zh, "ON", "开");
         let off = tr(zh, "OFF", "关");
-        let items: [String; PAUSE_ITEM_COUNT] = [
-            tr(zh, "RESUME", "继续比赛").to_string(),
-            tr(zh, "RESTART RACE", "重新开始").to_string(),
-            format!(
-                "{}: {}",
-                tr(zh, "GEARBOX", "变速箱"),
-                if st.auto_transmission { tr(zh, "AUTO (AT)", "自动") } else { tr(zh, "MANUAL (MT)", "手动") }
+        let scale_pct = (render_scale.clamp(0.5, 1.0) * 100.0).round() as u32;
+        let items: [(String, bool); PAUSE_ITEM_COUNT] = [
+            (tr(zh, "RESUME", "继续比赛").to_string(), false),
+            (tr(zh, "RESTART RACE", "重新开始").to_string(), false),
+            (
+                format!(
+                    "{}: {}",
+                    tr(zh, "GEARBOX", "变速箱"),
+                    if st.auto_transmission { tr(zh, "AUTO (AT)", "自动") } else { tr(zh, "MANUAL (MT)", "手动") }
+                ),
+                true,
             ),
-            format!("{}: {}", tr(zh, "TCS", "牵引力 TCS"), if st.tcs_enabled { on } else { off }),
-            format!("{}: {}", tr(zh, "ABS", "防抱死 ABS"), if st.abs_enabled { on } else { off }),
-            format!("{}: {}", tr(zh, "AUDIO", "音频"), if muted { tr(zh, "MUTE", "静音") } else { on }),
-            tr(zh, "NEXT BGM TRACK", "下一首配乐").to_string(),
-            tr(zh, "BACK TO SHOWROOM", "返回展厅").to_string(),
-            tr(zh, "QUIT", "退出").to_string(),
+            (format!("{}: {}", tr(zh, "TCS", "牵引力 TCS"), if st.tcs_enabled { on } else { off }), true),
+            (format!("{}: {}", tr(zh, "ABS", "防抱死 ABS"), if st.abs_enabled { on } else { off }), true),
+            (format!("{}: {}%", tr(zh, "RENDER SCALE", "渲染精度"), scale_pct), true),
+            (format!("{}: {}", tr(zh, "LANGUAGE", "界面语言"), if zh { "中文" } else { "EN" }), true),
+            (format!("{}: {}", tr(zh, "AUDIO", "音频"), if muted { tr(zh, "MUTE", "静音") } else { on }), true),
+            (tr(zh, "NEXT BGM TRACK", "下一首配乐").to_string(), false),
+            (tr(zh, "BACK TO SHOWROOM", "返回展厅").to_string(), false),
+            (tr(zh, "QUIT", "退出").to_string(), false),
         ];
         hud.rect(0.0, 0.0, fw, fh, [0.02, 0.03, 0.06, 0.62]);
-        let mw = 368.0 * s;
-        let row_h = 40.0 * s;
-        let mh = 72.0 * s + PAUSE_ITEM_COUNT as f32 * row_h;
+        let mw = 392.0 * s;
+        let row_h = 37.0 * s;
+        let mh = 68.0 * s + PAUSE_ITEM_COUNT as f32 * row_h;
         let mx = (fw - mw) * 0.5;
         let my = (fh - mh) * 0.5;
         hud.rect(mx, my, mw, mh, [0.05, 0.08, 0.14, 0.94]);
         hud.rect_outline(mx, my, mw, mh, 2.0, [0.22, 0.60, 0.98, 0.9]);
-        hud.text_center(tr(zh, "PAUSED", "已暂停"), fw * 0.5, my + 18.0 * s, 3.2 * s, [1.0, 1.0, 1.0, 1.0]);
-        for (i, item) in items.iter().enumerate() {
-            let ry = my + 58.0 * s + i as f32 * row_h;
+        hud.text_center(tr(zh, "PAUSED", "已暂停"), fw * 0.5, my + 16.0 * s, 3.0 * s, [1.0, 1.0, 1.0, 1.0]);
+        for (i, (item, toggle)) in items.iter().enumerate() {
+            let ry = my + 54.0 * s + i as f32 * row_h;
             let sel = i == pause_sel;
             if sel {
-                hud.rect(mx + 14.0 * s, ry, mw - 28.0 * s, row_h - 6.0 * s, [0.16, 0.52, 0.92, 0.92]);
+                hud.rect(mx + 14.0 * s, ry, mw - 28.0 * s, row_h - 5.0 * s, [0.16, 0.52, 0.92, 0.92]);
             }
+            let disp = if sel && *toggle {
+                format!("< {item} >")
+            } else {
+                item.clone()
+            };
             hud.text_center(
-                item,
+                &disp,
                 fw * 0.5,
-                ry + 10.0 * s,
-                1.75 * s,
+                ry + 9.0 * s,
+                1.65 * s,
                 if sel { [1.0, 1.0, 1.0, 1.0] } else { [0.80, 0.86, 0.94, 0.92] },
             );
         }
@@ -693,7 +872,16 @@ pub fn draw_race_hud(
         } else {
             format!("FINISH - {}", ordinal(p.rank))
         };
-        hud.text_center(&headline, fw * 0.5, my + 22.0 * s, 3.6 * s, [1.0, 0.90, 0.28, 1.0]);
+        hud.text_center(&headline, fw * 0.5, my + 20.0 * s, 3.6 * s, [1.0, 0.90, 0.28, 1.0]);
+        if race.new_record_this_race {
+            hud.text_center(
+                tr(zh, "NEW COURSE RECORD!", "刷新赛道纪录!"),
+                fw * 0.5,
+                my + 52.0 * s,
+                1.55 * s,
+                [0.36, 0.98, 0.54, 1.0],
+            );
+        }
         let mut sorted: Vec<usize> = (0..race.racers.len()).collect();
         sorted.sort_by_key(|&i| race.racers[i].rank);
         for (row, idx) in sorted.into_iter().enumerate() {

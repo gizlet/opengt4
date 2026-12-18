@@ -517,6 +517,44 @@ impl SpecDatabase {
             }
         }
 
+        // Overlay full localized course names from `projects/arcade/*/rtext.rt2` (or `gtmode`)
+        // `CourseName` RT03 category so all ~110 courses receive real names beyond the 23 legacy
+        // `COURSE_NAME_*.dbt` rows.
+        let rt_candidate = source
+            .list_paths()
+            .iter()
+            .find(|p| p.starts_with("projects/arcade/") && p.ends_with("/rtext.rt2"))
+            .or_else(|| {
+                source
+                    .list_paths()
+                    .iter()
+                    .find(|p| p.starts_with("projects/gtmode/") && p.ends_with("/rtext.rt2"))
+            })
+            .cloned();
+        if let Some(rt_path) = rt_candidate {
+            if let Ok(rt_bytes) = source.read_file(&rt_path) {
+                let region = rt_path.split('/').nth(2).unwrap_or("").to_ascii_uppercase();
+                let is_cjk = matches!(region.as_str(), "TW" | "CN" | "HK" | "JP" | "KR" | "SC" | "TC");
+                for (key, val) in parse_rt03_category(&rt_bytes, "CourseName") {
+                    let clean = clean_spec_string(&val);
+                    if key.is_empty() || clean.is_empty() {
+                        continue;
+                    }
+                    let entry = courses.entry(key.clone()).or_insert_with(|| CourseSpecRecord {
+                        code: key,
+                        name_en: String::new(),
+                        name_zh: String::new(),
+                    });
+                    // Prefer authoritative RT03 UI strings over legacy COURSE_NAME_*.dbt rows.
+                    if is_cjk {
+                        entry.name_zh = clean;
+                    } else {
+                        entry.name_en = clean;
+                    }
+                }
+            }
+        }
+
         Ok(Some(Self {
             db_dir,
             cars,
@@ -576,6 +614,24 @@ impl SpecDatabase {
                 return rec.name_en.clone();
             }
         }
+        if let Some(base) = code.strip_prefix("r_") {
+            if let Some(rec) = self.courses.get(base) {
+                let label = if zh && !rec.name_zh.is_empty() {
+                    Some(rec.name_zh.as_str())
+                } else if !rec.name_en.is_empty() {
+                    Some(rec.name_en.as_str())
+                } else {
+                    None
+                };
+                if let Some(l) = label {
+                    return if zh {
+                        format!("{l} (逆向)")
+                    } else {
+                        format!("{l} (Reverse)")
+                    };
+                }
+            }
+        }
         title_case_code(code)
     }
 
@@ -596,18 +652,40 @@ impl SpecDatabase {
     }
 }
 
-/// Replace disc backtick apostrophes and collapse repeated whitespace.
+/// Normalize disc backticks, fullwidth ASCII, hyphenation dots, common Latin-1 diacritics
+/// (for compact CJK/bitmap fonts without extended Latin glyphs), and repeated whitespace.
 pub fn clean_spec_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_ws = true;
-    for ch in s.chars() {
+    for raw_ch in s.chars() {
+        let ch = match raw_ch {
+            '\u{3000}' => ' ',
+            '`' | '\u{2019}' | '\u{2018}' => '\'',
+            '\u{2027}' | '\u{30FB}' => '·',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(raw_ch as u32 - 0xFEE0).unwrap_or(raw_ch),
+            'ä' | 'à' | 'á' | 'â' | 'ã' => 'a',
+            'Ä' | 'À' | 'Á' | 'Â' | 'Ã' => 'A',
+            'ë' | 'è' | 'é' | 'ê' => 'e',
+            'Ë' | 'È' | 'É' | 'Ê' => 'E',
+            'ï' | 'ì' | 'í' | 'î' => 'i',
+            'Ï' | 'Ì' | 'Í' | 'Î' => 'I',
+            'ö' | 'ò' | 'ó' | 'ô' | 'õ' => 'o',
+            'Ö' | 'Ò' | 'Ó' | 'Ô' | 'Õ' => 'O',
+            'ü' | 'ù' | 'ú' | 'û' => 'u',
+            'Ü' | 'Ù' | 'Ú' | 'Û' => 'U',
+            'ñ' => 'n',
+            'Ñ' => 'N',
+            'ç' => 'c',
+            'Ç' => 'C',
+            other => other,
+        };
         if ch.is_whitespace() {
             if !prev_ws {
                 out.push(' ');
                 prev_ws = true;
             }
         } else {
-            out.push(if ch == '`' { '\'' } else { ch });
+            out.push(ch);
             prev_ws = false;
         }
     }
@@ -751,6 +829,50 @@ pub fn parse_rt03_category_count(data: &[u8]) -> Result<u32> {
         return Err(Error::Format("invalid RT03 header".to_string()));
     }
     Ok(u32::from_le_bytes(data[12..16].try_into().unwrap()))
+}
+
+/// Extract `(key, value)` string pairs from a named category inside an `RT03` `.rt2` bundle.
+pub fn parse_rt03_category(data: &[u8], category: &str) -> Vec<(String, String)> {
+    let Ok(ncat) = parse_rt03_category_count(data) else {
+        return Vec::new();
+    };
+    let read_cstr = |off: usize| -> String {
+        if off >= data.len() {
+            return String::new();
+        }
+        let end = data[off..].iter().position(|&b| b == 0).unwrap_or(0);
+        String::from_utf8_lossy(&data[off..off + end]).into_owned()
+    };
+    let mut out = Vec::new();
+    for i in 0..(ncat as usize).min(4096) {
+        let Some(o) = 16usize.checked_add(i * 16) else {
+            break;
+        };
+        if o + 16 > data.len() {
+            break;
+        }
+        let name_off = read_u32(data, o) as usize;
+        if read_cstr(name_off) != category {
+            continue;
+        }
+        let count = read_u32(data, o + 4) as usize;
+        let entries_off = read_u32(data, o + 8) as usize;
+        for k in 0..count.min(8192) {
+            let Some(eo) = entries_off.checked_add(k * 8) else {
+                break;
+            };
+            if eo + 8 > data.len() {
+                break;
+            }
+            let key = read_cstr(read_u32(data, eo) as usize);
+            let val = read_cstr(read_u32(data, eo + 4) as usize);
+            if !key.is_empty() {
+                out.push((key, val));
+            }
+        }
+        break;
+    }
+    out
 }
 
 /// Parse a `GTST` string table (`*_StrDB.sdb`) into lossy UTF-8 strings.
@@ -946,7 +1068,28 @@ mod tests {
     #[test]
     fn clean_and_title_case_helpers() {
         assert_eq!(clean_spec_string("Coupe   Type S  `02 "), "Coupe Type S '02");
+        assert_eq!(clean_spec_string("東京Ｒ２４６"), "東京R246");
+        assert_eq!(clean_spec_string("Nürburgring"), "Nurburgring");
+        assert_eq!(clean_spec_string("A\u{2027}B"), "A·B");
         assert_eq!(title_case_code("coastal_highway_loop"), "Coastal Highway Loop");
         assert_eq!(strip_trailing_index("veh0042_0"), "veh0042");
+    }
+
+    #[test]
+    fn parse_synthetic_rt03_category() {
+        let mut buf = vec![0u8; 0x80];
+        buf[0..4].copy_from_slice(b"RT03");
+        buf[12..16].copy_from_slice(&1u32.to_le_bytes()); // 1 category
+        buf[16..20].copy_from_slice(&0x30u32.to_le_bytes()); // name_off
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // count
+        buf[24..28].copy_from_slice(&0x20u32.to_le_bytes()); // entries_off
+        buf[0x20..0x24].copy_from_slice(&0x40u32.to_le_bytes()); // key_off
+        buf[0x24..0x28].copy_from_slice(&0x48u32.to_le_bytes()); // val_off
+        buf[0x30..0x3B].copy_from_slice(b"CourseName\0");
+        buf[0x40..0x46].copy_from_slice(b"trk_a\0");
+        let val = "賽道甲\0".as_bytes();
+        buf[0x48..0x48 + val.len()].copy_from_slice(val);
+        let pairs = parse_rt03_category(&buf, "CourseName");
+        assert_eq!(pairs, vec![("trk_a".to_string(), "賽道甲".to_string())]);
     }
 }

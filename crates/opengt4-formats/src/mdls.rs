@@ -297,8 +297,8 @@ pub fn parse_env0(data: &[u8]) -> Option<CourseEnv> {
     }
     let finite_rgb = |off: usize, hi: f32| -> Option<Vec3> {
         let c = [r_f32(data, off), r_f32(data, off + 4), r_f32(data, off + 8)];
-        if c.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= hi) {
-            Some(c)
+        if c.iter().all(|v| v.is_finite() && *v >= -0.05 && *v <= hi) {
+            Some([c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)])
         } else {
             None
         }
@@ -313,13 +313,21 @@ pub fn parse_env0(data: &[u8]) -> Option<CourseEnv> {
     let sky_horizon = finite_rgb(0x80, 1.5)?;
     let raw_sun = [r_f32(data, 0xD0), r_f32(data, 0xD4), r_f32(data, 0xD8)];
     let sun_len = (raw_sun[0] * raw_sun[0] + raw_sun[1] * raw_sun[1] + raw_sun[2] * raw_sun[2]).sqrt();
-    if !sun_len.is_finite() || !(0.5..=1.5).contains(&sun_len) {
+    if !sun_len.is_finite() || sun_len > 1.5 {
         return None;
     }
-    let sun_dir = [raw_sun[0] / sun_len, raw_sun[1] / sun_len, raw_sun[2] / sun_len];
-    if sun_dir[1] < 0.02 {
-        return None;
-    }
+    // Night/tunnel circuits store an all-zero sun vector; keep it zero so the renderer selects
+    // night lighting and sky palette instead of discarding the entire Env0 chunk.
+    let sun_dir = if sun_len >= 0.1 {
+        let d = [raw_sun[0] / sun_len, raw_sun[1] / sun_len, raw_sun[2] / sun_len];
+        if d[1] < -0.25 {
+            [0.0, 0.0, 0.0]
+        } else {
+            [d[0], d[1].max(0.0), d[2]]
+        }
+    } else {
+        [0.0, 0.0, 0.0]
+    };
     let ambient = finite_rgb(0xE0, 1.5).unwrap_or([0.32, 0.32, 0.32]);
     let sun_diffuse = finite_rgb(0xF0, 1.5).unwrap_or([1.0, 0.98, 0.95]);
     Some(CourseEnv {
@@ -2023,6 +2031,20 @@ mod tests {
         let env = parse_env0(&e).expect("parse env0");
         assert!((env.sun_dir[1] - 0.8).abs() < 1e-4);
         assert_eq!(env.far_clip, 5000.0);
+
+        // Night Env0 with zero sun vector and tiny negative RGB clamp.
+        let mut n = vec![0u8; 0x100];
+        n[0..4].copy_from_slice(b"Env0");
+        n[0x20..0x24].copy_from_slice(&(3000.0f32).to_le_bytes());
+        for (i, f) in [0.10f32, 0.10, 0.10, 1.0].iter().enumerate() {
+            n[0x60 + i * 4..0x64 + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        for (i, f) in [-0.01f32, 0.05, 0.08, 1.0].iter().enumerate() {
+            n[0x80 + i * 4..0x84 + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        let nenv = parse_env0(&n).expect("parse night env0");
+        assert_eq!(nenv.sun_dir, [0.0, 0.0, 0.0]);
+        assert_eq!(nenv.sky_horizon[0], 0.0);
     }
 
     #[test]

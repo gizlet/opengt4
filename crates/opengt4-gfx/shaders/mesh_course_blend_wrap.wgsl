@@ -37,8 +37,22 @@ fn vs_main(in: VsIn) -> VsOut {
     let n = in.normal.xyz;
     let ndotl = max(dot(n, frame.sun_dir.xyz), 0.0);
     let hemi = n.y * 0.5 + 0.5;
-    let sun_tint = mix(vec3<f32>(0.84, 0.89, 0.96), vec3<f32>(1.18, 1.15, 1.07), ndotl * 0.55 + hemi * 0.45);
-    let vlit = in.color.rgb * (255.0 / 128.0) * sun_tint * 1.62;
+    let sky_mode = frame.params.z;
+    var shd_tint = vec3<f32>(0.84, 0.89, 0.96);
+    var lit_tint = vec3<f32>(1.18, 1.15, 1.07);
+    if (sky_mode == 1) {
+        shd_tint = vec3<f32>(0.72, 0.64, 0.78);
+        lit_tint = vec3<f32>(1.26, 0.96, 0.76);
+    } else if (sky_mode == 2) {
+        shd_tint = vec3<f32>(0.58, 0.66, 0.86);
+        lit_tint = vec3<f32>(0.92, 0.94, 1.04);
+    } else if (sky_mode == 3) {
+        shd_tint = vec3<f32>(0.84, 0.88, 0.93);
+        lit_tint = vec3<f32>(1.00, 1.03, 1.06);
+    }
+    let sun_tint = mix(shd_tint, lit_tint, ndotl * 0.55 + hemi * 0.45);
+    let vcol = in.color.rgb * (255.0 / 128.0) + vec3<f32>(frame.eye_pos.w);
+    let vlit = vcol * sun_tint * max(frame.sun_dir.w, 0.5);
 
     let dist = length(frame.eye_pos.xyz - in.pos);
     let inv_span = 1.0 / max(frame.fog_range.y - frame.fog_range.x, 1.0);

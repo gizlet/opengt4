@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/opengt4-formats",
+    "crates/opengt4-sim",
+    "crates/opengt4-pack",
+    "crates/opengt4-gfx",
+    "crates/opengt4-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/gizlet/opengt4"
+
+[workspace.dependencies]
+flate2 = "1.0"
+libc = "0.2"
+opengt4-formats = { path = "crates/opengt4-formats" }
+opengt4-sim = { path = "crates/opengt4-sim" }
+opengt4-pack = { path = "crates/opengt4-pack" }
+opengt4-gfx = { path = "crates/opengt4-gfx" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

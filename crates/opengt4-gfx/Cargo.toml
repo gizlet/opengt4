@@ -1,0 +1,12 @@
+[package]
+name = "opengt4-gfx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+opengt4-formats.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libc.workspace = true

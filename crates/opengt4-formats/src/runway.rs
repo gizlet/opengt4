@@ -1,0 +1,691 @@
+//! `RNW4` (Runway4) course collision mesh, boundary ribbon, starting grid,
+//! checkpoints, and guardrail polylines.
+
+use std::collections::HashMap;
+
+use crate::math::{cross, dot, length, normalize, sub, Aabb, Vec3};
+use crate::{Error, Result};
+
+const RNW4_MAGIC: &[u8; 4] = b"RNW4";
+const GRID_CELL_SIZE: f32 = 16.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct GridSlot {
+    pub pos: Vec3,
+    /// Heading angle in radians (`forward = (sin(yaw), 0, cos(yaw))`).
+    pub yaw: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RibbonPoint {
+    pub left: Vec3,
+    pub center: Vec3,
+    pub right: Vec3,
+    /// Cumulative distance from start/finish along track (meters).
+    pub v_coord: f32,
+    /// Approximate road half-width (meters).
+    pub half_width: f32,
+    /// Horizontal forward tangent `(tx, 0, tz)`.
+    pub tangent: Vec3,
+    /// Estimated curvature (`1/R`, rad/m) for AI cornering speed.
+    pub curvature: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceKind {
+    Asphalt,
+    Curb,
+    OffTrack,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RoadTri {
+    pub v: [u16; 3],
+    pub surface: u8,
+    pub flags: u8,
+    pub normal: Vec3,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WallSegment {
+    pub a: [f32; 2],
+    pub b: [f32; 2],
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GroundHit {
+    pub y: f32,
+    pub normal: Vec3,
+    pub surface: SurfaceKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct Runway {
+    pub track_length: f32,
+    pub bounds: Aabb,
+    pub grid: Vec<GridSlot>,
+    pub checkpoints: Vec<f32>,
+    /// Ordered ribbon points from start/finish around the track.
+    pub ribbon: Vec<RibbonPoint>,
+    pub road_verts: Vec<Vec3>,
+    pub road_tris: Vec<RoadTri>,
+    pub wall_segments: Vec<WallSegment>,
+    pub is_circuit: bool,
+    tri_grid: HashMap<(i32, i32), Vec<u32>>,
+    wall_grid: HashMap<(i32, i32), Vec<u32>>,
+}
+
+#[inline]
+fn r_u16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+}
+#[inline]
+fn r_i16(b: &[u8], o: usize) -> i16 {
+    i16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+}
+#[inline]
+fn r_u32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+#[inline]
+fn r_f32(b: &[u8], o: usize) -> f32 {
+    f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+#[inline]
+fn cell_of(x: f32, z: f32) -> (i32, i32) {
+    ((x / GRID_CELL_SIZE).floor() as i32, (z / GRID_CELL_SIZE).floor() as i32)
+}
+
+impl Runway {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.len() < 0xA0 || &data[0..4] != RNW4_MAGIC {
+            return Err(Error::Format("invalid RNW4 header".to_string()));
+        }
+        let size = r_u32(data, 0x08) as usize;
+        let bound = size.min(data.len());
+        let flags = r_u32(data, 0x10);
+        let raw_len = r_f32(data, 0x14);
+        let bounds = Aabb {
+            min: [r_f32(data, 0x20), r_f32(data, 0x24), r_f32(data, 0x28)],
+            max: [r_f32(data, 0x2C), r_f32(data, 0x30), r_f32(data, 0x34)],
+        };
+
+        let grid_count = r_u16(data, 0x3A) as usize;
+        let ribbon_count = r_u16(data, 0x3C) as usize;
+        let road_vert_count = r_u16(data, 0x46) as usize;
+        let road_tri_count = r_u16(data, 0x48) as usize;
+        let wall_vert_count = r_u16(data, 0x4E) as usize;
+
+        let cp_hdr_off = r_u32(data, 0x58) as usize;
+        let grid_off = r_u32(data, 0x5C) as usize;
+        let ribbon_off = r_u32(data, 0x60) as usize;
+        let road_verts_off = r_u32(data, 0x74) as usize;
+        let road_tris_off = r_u32(data, 0x78) as usize;
+        let wall_verts_off = r_u32(data, 0x84) as usize;
+
+        // Checkpoints
+        let mut checkpoints = Vec::new();
+        if cp_hdr_off > 0 && cp_hdr_off + 8 <= bound {
+            let cp_cnt = r_u32(data, cp_hdr_off) as usize;
+            let cp_list = r_u32(data, cp_hdr_off + 4) as usize;
+            if cp_cnt <= 64 && cp_list > 0 && cp_list + cp_cnt * 4 <= bound {
+                for i in 0..cp_cnt {
+                    let v = r_f32(data, cp_list + i * 4);
+                    if v.is_finite() && v > 0.0 {
+                        checkpoints.push(v);
+                    }
+                }
+            }
+        }
+
+        // Starting grid
+        let mut grid = Vec::new();
+        if grid_off > 0 && grid_count <= 32 && grid_off + grid_count * 16 <= bound {
+            for i in 0..grid_count {
+                let o = grid_off + i * 16;
+                let x = r_f32(data, o);
+                let y = r_f32(data, o + 4);
+                let z = r_f32(data, o + 8);
+                let yaw = r_f32(data, o + 12);
+                if x.is_finite() && y.is_finite() && z.is_finite() && yaw.is_finite() {
+                    grid.push(GridSlot { pos: [x, y, z], yaw });
+                }
+            }
+        }
+
+        // Road collision vertices & triangles
+        let mut road_verts = Vec::with_capacity(road_vert_count);
+        if road_verts_off > 0 && road_verts_off + road_vert_count * 16 <= bound {
+            for i in 0..road_vert_count {
+                let o = road_verts_off + i * 16;
+                road_verts.push([r_f32(data, o), r_f32(data, o + 4), r_f32(data, o + 8)]);
+            }
+        }
+
+        let mut road_tris = Vec::with_capacity(road_tri_count);
+        let mut tri_grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        if road_tris_off > 0 && road_tris_off + road_tri_count * 12 <= bound && !road_verts.is_empty()
+        {
+            for i in 0..road_tri_count {
+                let o = road_tris_off + i * 12;
+                let i0 = r_u16(data, o);
+                let i1 = r_u16(data, o + 2);
+                let i2 = r_u16(data, o + 4);
+                let surface = data[o + 6];
+                let tflags = data[o + 7];
+                if (i0 as usize) >= road_verts.len()
+                    || (i1 as usize) >= road_verts.len()
+                    || (i2 as usize) >= road_verts.len()
+                {
+                    continue;
+                }
+                let p0 = road_verts[i0 as usize];
+                let p1 = road_verts[i1 as usize];
+                let p2 = road_verts[i2 as usize];
+                let mut n = cross(sub(p1, p0), sub(p2, p0));
+                let l = length(n);
+                if l < 1e-5 {
+                    continue;
+                }
+                n = [n[0] / l, n[1] / l, n[2] / l];
+                if n[1] < 0.0 {
+                    n = [-n[0], -n[1], -n[2]];
+                }
+                // Skip near-vertical triangles in the ground surface grid.
+                if n[1] < 0.35 {
+                    continue;
+                }
+                let tid = road_tris.len() as u32;
+                road_tris.push(RoadTri {
+                    v: [i0, i1, i2],
+                    surface,
+                    flags: tflags,
+                    normal: n,
+                });
+                let min_x = p0[0].min(p1[0]).min(p2[0]);
+                let max_x = p0[0].max(p1[0]).max(p2[0]);
+                let min_z = p0[2].min(p1[2]).min(p2[2]);
+                let max_z = p0[2].max(p1[2]).max(p2[2]);
+                let (cx0, cz0) = cell_of(min_x, min_z);
+                let (cx1, cz1) = cell_of(max_x, max_z);
+                if (cx1 - cx0) < 64 && (cz1 - cz0) < 64 {
+                    for cz in cz0..=cz1 {
+                        for cx in cx0..=cx1 {
+                            tri_grid.entry((cx, cz)).or_default().push(tid);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Wall / guardrail polylines (stored as contiguous closed loops delimited by signed i16 span in w).
+        let mut wall_segments = Vec::new();
+        let mut wall_grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        if wall_verts_off > 0 && wall_verts_off + wall_vert_count * 16 <= bound && wall_vert_count >= 2
+        {
+            let mut loop_start = 0usize;
+            for i in 0..wall_vert_count {
+                let o = wall_verts_off + i * 16;
+                let span = r_i16(data, o + 12);
+                if span > 1 && i > loop_start {
+                    loop_start = i;
+                }
+                let is_loop_end = span < -1 || i + 1 == wall_vert_count;
+                let next_idx = if is_loop_end { loop_start } else { i + 1 };
+                if next_idx < wall_vert_count && next_idx != i {
+                    let a = [r_f32(data, o), r_f32(data, o + 8)];
+                    let ay = r_f32(data, o + 4);
+                    let no = wall_verts_off + next_idx * 16;
+                    let b = [r_f32(data, no), r_f32(data, no + 8)];
+                    let dx = b[0] - a[0];
+                    let dz = b[1] - a[1];
+                    let seg_len = (dx * dx + dz * dz).sqrt();
+                    if seg_len > 0.1 && seg_len < 150.0 {
+                        let wid = wall_segments.len() as u32;
+                        wall_segments.push(WallSegment { a, b, y: ay });
+                        let (cx0, cz0) = cell_of(a[0].min(b[0]) - 2.0, a[1].min(b[1]) - 2.0);
+                        let (cx1, cz1) = cell_of(a[0].max(b[0]) + 2.0, a[1].max(b[1]) + 2.0);
+                        if (cx1 - cx0) < 32 && (cz1 - cz0) < 32 {
+                            for cz in cz0..=cz1 {
+                                for cx in cx0..=cx1 {
+                                    wall_grid.entry((cx, cz)).or_default().push(wid);
+                                }
+                            }
+                        }
+                    }
+                }
+                if span < -1 {
+                    loop_start = i + 1;
+                }
+            }
+        }
+
+        // Ribbon (40-byte entries: left vec3, center vec3, right vec3, vCoord f32).
+        let mut raw_ribbon: Vec<RibbonPoint> = Vec::with_capacity(ribbon_count);
+        if ribbon_off > 0 && ribbon_count <= 4096 && ribbon_off + ribbon_count * 40 <= bound {
+            for i in 0..ribbon_count {
+                let o = ribbon_off + i * 40;
+                let left = [r_f32(data, o), r_f32(data, o + 4), r_f32(data, o + 8)];
+                let center = [r_f32(data, o + 12), r_f32(data, o + 16), r_f32(data, o + 20)];
+                let right = [r_f32(data, o + 24), r_f32(data, o + 28), r_f32(data, o + 32)];
+                let v_coord = r_f32(data, o + 36);
+                if !v_coord.is_finite()
+                    || !center[0].is_finite()
+                    || !center[2].is_finite()
+                    || v_coord < -10.0
+                    || v_coord > 100_000.0
+                {
+                    continue;
+                }
+                let hw = 0.5
+                    * ((right[0] - left[0]).powi(2) + (right[2] - left[2]).powi(2)).sqrt();
+                raw_ribbon.push(RibbonPoint {
+                    left,
+                    center,
+                    right,
+                    v_coord,
+                    half_width: hw.clamp(3.5, 45.0),
+                    tangent: [1.0, 0.0, 0.0],
+                    curvature: 0.0,
+                });
+            }
+        }
+        raw_ribbon.sort_by(|a, b| a.v_coord.total_cmp(&b.v_coord));
+        // Deduplicate near-identical v_coord points.
+        let mut ribbon: Vec<RibbonPoint> = Vec::with_capacity(raw_ribbon.len());
+        for pt in raw_ribbon {
+            if let Some(last) = ribbon.last() {
+                if (pt.v_coord - last.v_coord).abs() < 1.0 {
+                    continue;
+                }
+            }
+            ribbon.push(pt);
+        }
+
+        let track_length = if raw_len.is_finite() && raw_len > 50.0 {
+            raw_len
+        } else {
+            ribbon.last().map_or(1000.0, |p| p.v_coord + 25.0)
+        };
+        let is_circuit = (flags & 0x04) != 0 || is_ribbon_closed(&ribbon);
+
+        let mut runway = Self {
+            track_length,
+            bounds,
+            grid,
+            checkpoints,
+            ribbon,
+            road_verts,
+            road_tris,
+            wall_segments,
+            is_circuit,
+            tri_grid,
+            wall_grid,
+        };
+        runway.finalize_ribbon();
+
+        // Ensure grid positions sit squarely on the road collision surface.
+        for i in 0..runway.grid.len() {
+            let g = runway.grid[i];
+            if let Some(hit) = runway.sample_ground(g.pos[0], g.pos[2], g.pos[1] + 2.0) {
+                runway.grid[i].pos[1] = hit.y;
+            }
+        }
+        // Synthesize starting grid from ribbon if missing.
+        if runway.grid.is_empty() && runway.ribbon.len() >= 2 {
+            let p0 = runway.ribbon[0];
+            let yaw = p0.tangent[0].atan2(p0.tangent[2]);
+            let right = [-p0.tangent[2], 0.0, p0.tangent[0]];
+            for i in 0..6 {
+                let back = (i as f32) * 7.5 + 8.0;
+                let side = if i % 2 == 0 { -2.8 } else { 2.8 };
+                let x = p0.center[0] - p0.tangent[0] * back + right[0] * side;
+                let z = p0.center[2] - p0.tangent[2] * back + right[2] * side;
+                let y = runway
+                    .sample_ground(x, z, p0.center[1] + 20.0)
+                    .map_or(p0.center[1], |h| h.y);
+                runway.grid.push(GridSlot { pos: [x, y, z], yaw });
+            }
+        }
+
+        Ok(runway)
+    }
+
+    fn finalize_ribbon(&mut self) {
+        let n = self.ribbon.len();
+        if n < 2 {
+            return;
+        }
+        // Snap ribbon Y onto the real road collision surface when available.
+        let hint_y = self
+            .grid
+            .first()
+            .map_or(self.bounds.center()[1] + 20.0, |g| g.pos[1] + 20.0);
+        for i in 0..n {
+            let c = self.ribbon[i].center;
+            if let Some(hit) = self.sample_ground(c[0], c[2], hint_y.max(c[1] + 40.0)) {
+                self.ribbon[i].center[1] = hit.y;
+                self.ribbon[i].left[1] = hit.y;
+                self.ribbon[i].right[1] = hit.y;
+            }
+        }
+        // Compute tangents & curvatures.
+        for i in 0..n {
+            let prev = if i == 0 {
+                if self.is_circuit { n - 1 } else { 0 }
+            } else {
+                i - 1
+            };
+            let next = if i + 1 == n {
+                if self.is_circuit { 0 } else { n - 1 }
+            } else {
+                i + 1
+            };
+            let p_prev = self.ribbon[prev].center;
+            let p_cur = self.ribbon[i].center;
+            let p_next = self.ribbon[next].center;
+            let t = normalize([p_next[0] - p_prev[0], 0.0, p_next[2] - p_prev[2]]);
+            self.ribbon[i].tangent = t;
+
+            let v1 = [p_cur[0] - p_prev[0], 0.0, p_cur[2] - p_prev[2]];
+            let v2 = [p_next[0] - p_cur[0], 0.0, p_next[2] - p_cur[2]];
+            let l1 = length(v1).max(1e-3);
+            let l2 = length(v2).max(1e-3);
+            let d = (dot(v1, v2) / (l1 * l2)).clamp(-1.0, 1.0);
+            let ang = d.acos();
+            self.ribbon[i].curvature = ang / (0.5 * (l1 + l2));
+        }
+    }
+
+    /// Sample ground elevation, normal, and surface type directly beneath `(x, ref_y, z)`.
+    /// Picks the highest triangle at or below `ref_y + 1.5`, falling back to the nearest above.
+    pub fn sample_ground(&self, x: f32, z: f32, ref_y: f32) -> Option<GroundHit> {
+        let cell = cell_of(x, z);
+        let list = self.tri_grid.get(&cell)?;
+        let mut best_below: Option<GroundHit> = None;
+        let mut best_above: Option<(f32, GroundHit)> = None;
+
+        for &tid in list {
+            let tri = self.road_tris[tid as usize];
+            let a = self.road_verts[tri.v[0] as usize];
+            let b = self.road_verts[tri.v[1] as usize];
+            let c = self.road_verts[tri.v[2] as usize];
+            if let Some(y) = barycentric_y(x, z, a, b, c) {
+                let surf = match tri.surface {
+                    0 => SurfaceKind::Asphalt,
+                    1 => SurfaceKind::Curb,
+                    _ => SurfaceKind::OffTrack,
+                };
+                let hit = GroundHit {
+                    y,
+                    normal: tri.normal,
+                    surface: surf,
+                };
+                if y <= ref_y + 1.5 {
+                    if best_below.is_none_or(|prev| y > prev.y) {
+                        best_below = Some(hit);
+                    }
+                } else {
+                    let dy = y - ref_y;
+                    if best_above.is_none_or(|(pd, _)| dy < pd) {
+                        best_above = Some((dy, hit));
+                    }
+                }
+            }
+        }
+        best_below.or_else(|| best_above.map(|(_, h)| h))
+    }
+
+    /// Push a horizontal circle `(x, z, radius)` outside any intersecting guardrail segment.
+    /// Returns `(push_x, push_z, normal_x, normal_z)` if a collision occurred.
+    pub fn resolve_walls(&self, x: f32, z: f32, y: f32, radius: f32) -> Option<([f32; 2], [f32; 2])> {
+        let cell = cell_of(x, z);
+        let mut push = [0.0f32; 2];
+        let mut hit_n = [0.0f32; 2];
+        let mut hit = false;
+        let r2 = radius * radius;
+
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let Some(list) = self.wall_grid.get(&(cell.0 + dx, cell.1 + dz)) else {
+                    continue;
+                };
+                for &wid in list {
+                    let seg = self.wall_segments[wid as usize];
+                    if (seg.y - y).abs() > 8.0 {
+                        continue;
+                    }
+                    let abx = seg.b[0] - seg.a[0];
+                    let abz = seg.b[1] - seg.a[1];
+                    let denom = (abx * abx + abz * abz).max(1e-6);
+                    let t = (((x + push[0] - seg.a[0]) * abx + (z + push[1] - seg.a[1]) * abz)
+                        / denom)
+                        .clamp(0.0, 1.0);
+                    let cx = seg.a[0] + abx * t;
+                    let cz = seg.a[1] + abz * t;
+                    let px = x + push[0] - cx;
+                    let pz = z + push[1] - cz;
+                    let d2 = px * px + pz * pz;
+                    if d2 < r2 && d2 > 1e-8 {
+                        let d = d2.sqrt();
+                        let pen = radius - d;
+                        let nx = px / d;
+                        let nz = pz / d;
+                        push[0] += nx * pen;
+                        push[1] += nz * pen;
+                        hit_n = [nx, nz];
+                        hit = true;
+                    }
+                }
+            }
+        }
+        hit.then_some((push, hit_n))
+    }
+
+    /// Project a world position onto the closest ribbon segment and return
+    /// `(ribbon_index, v_coord_meters, signed_lateral_offset, closest_center)`.
+    pub fn project_onto_ribbon(&self, x: f32, z: f32) -> Option<(usize, f32, f32, Vec3)> {
+        let n = self.ribbon.len();
+        if n < 2 {
+            return None;
+        }
+        let seg_count = if self.is_circuit { n } else { n - 1 };
+        let mut best_d2 = f32::INFINITY;
+        let mut best = (0usize, 0.0f32, 0.0f32, self.ribbon[0].center);
+
+        for i in 0..seg_count {
+            let j = (i + 1) % n;
+            let a = self.ribbon[i];
+            let b = self.ribbon[j];
+            let abx = b.center[0] - a.center[0];
+            let abz = b.center[2] - a.center[2];
+            let denom = (abx * abx + abz * abz).max(1e-6);
+            let t = (((x - a.center[0]) * abx + (z - a.center[2]) * abz) / denom).clamp(0.0, 1.0);
+            let cx = a.center[0] + abx * t;
+            let cy = a.center[1] + (b.center[1] - a.center[1]) * t;
+            let cz = a.center[2] + abz * t;
+            let dx = x - cx;
+            let dz = z - cz;
+            let d2 = dx * dx + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                let mut dv = b.v_coord - a.v_coord;
+                if dv < 0.0 && self.is_circuit {
+                    dv += self.track_length;
+                }
+                let v = (a.v_coord + dv * t).rem_euclid(self.track_length.max(1.0));
+                let len = denom.sqrt();
+                let rx = -abz / len;
+                let rz = abx / len;
+                let lat = dx * rx + dz * rz;
+                best = (i, v, lat, [cx, cy, cz]);
+            }
+        }
+        Some(best)
+    }
+
+    /// Sample an interpolated `(center, tangent, half_width, curvature)` at `v_coord` meters.
+    pub fn sample_ribbon_at(&self, v_coord: f32) -> Option<RibbonPoint> {
+        let n = self.ribbon.len();
+        if n == 0 {
+            return None;
+        }
+        if n == 1 {
+            return Some(self.ribbon[0]);
+        }
+        let len = self.track_length.max(1.0);
+        let v = if self.is_circuit {
+            v_coord.rem_euclid(len)
+        } else {
+            v_coord.clamp(self.ribbon[0].v_coord, self.ribbon[n - 1].v_coord)
+        };
+        let mut idx = 0usize;
+        for i in 0..n {
+            if self.ribbon[i].v_coord <= v {
+                idx = i;
+            } else {
+                break;
+            }
+        }
+        if v < self.ribbon[0].v_coord && self.is_circuit {
+            idx = n - 1;
+        }
+        let next = (idx + 1) % n;
+        let a = self.ribbon[idx];
+        let b = self.ribbon[next];
+        let mut span = b.v_coord - a.v_coord;
+        if span <= 0.0 {
+            span += len;
+        }
+        let mut dv = v - a.v_coord;
+        if dv < 0.0 {
+            dv += len;
+        }
+        let t = (dv / span.max(1e-3)).clamp(0.0, 1.0);
+        let lerp3 = |p: Vec3, q: Vec3| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t];
+        Some(RibbonPoint {
+            left: lerp3(a.left, b.left),
+            center: lerp3(a.center, b.center),
+            right: lerp3(a.right, b.right),
+            v_coord: v,
+            half_width: a.half_width + (b.half_width - a.half_width) * t,
+            tangent: normalize(lerp3(a.tangent, b.tangent)),
+            curvature: a.curvature + (b.curvature - a.curvature) * t,
+        })
+    }
+
+    /// Synthesize a flat fallback runway when a course lacks an `RNW4` chunk.
+    pub fn fallback_from_bounds(bounds: Aabb) -> Self {
+        let c = bounds.center();
+        let y = bounds.min[1].is_finite().then_some(bounds.min[1] + 0.5).unwrap_or(0.0);
+        let r = (bounds.radius() * 0.25).clamp(25.0, 120.0);
+        let mut ribbon = Vec::new();
+        let segs = 32;
+        let mut acc = 0.0f32;
+        for i in 0..segs {
+            let a = (i as f32) * std::f32::consts::TAU / segs as f32;
+            let cx = c[0] + a.cos() * r;
+            let cz = c[2] + a.sin() * r;
+            let lx = c[0] + a.cos() * (r - 8.0);
+            let lz = c[2] + a.sin() * (r - 8.0);
+            let rx = c[0] + a.cos() * (r + 8.0);
+            let rz = c[2] + a.sin() * (r + 8.0);
+            ribbon.push(RibbonPoint {
+                left: [lx, y, lz],
+                center: [cx, y, cz],
+                right: [rx, y, rz],
+                v_coord: acc,
+                half_width: 8.0,
+                tangent: [-a.sin(), 0.0, a.cos()],
+                curvature: 1.0 / r,
+            });
+            acc += std::f32::consts::TAU * r / segs as f32;
+        }
+        let mut rw = Self {
+            track_length: acc,
+            bounds,
+            grid: Vec::new(),
+            checkpoints: vec![acc * 0.33, acc * 0.66],
+            ribbon,
+            road_verts: Vec::new(),
+            road_tris: Vec::new(),
+            wall_segments: Vec::new(),
+            is_circuit: true,
+            tri_grid: HashMap::new(),
+            wall_grid: HashMap::new(),
+        };
+        let p0 = rw.ribbon[0];
+        let yaw = p0.tangent[0].atan2(p0.tangent[2]);
+        for i in 0..6 {
+            let back = i as f32 * 7.0;
+            let side = if i % 2 == 0 { -2.5 } else { 2.5 };
+            rw.grid.push(GridSlot {
+                pos: [
+                    p0.center[0] - p0.tangent[0] * back + p0.tangent[2] * side,
+                    y,
+                    p0.center[2] - p0.tangent[2] * back - p0.tangent[0] * side,
+                ],
+                yaw,
+            });
+        }
+        rw
+    }
+}
+
+fn is_ribbon_closed(ribbon: &[RibbonPoint]) -> bool {
+    if ribbon.len() < 4 {
+        return false;
+    }
+    let a = ribbon[0].center;
+    let b = ribbon[ribbon.len() - 1].center;
+    let dx = b[0] - a[0];
+    let dz = b[2] - a[2];
+    (dx * dx + dz * dz).sqrt() < 120.0
+}
+
+#[inline]
+fn barycentric_y(px: f32, pz: f32, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    let v0x = c[0] - a[0];
+    let v0z = c[2] - a[2];
+    let v1x = b[0] - a[0];
+    let v1z = b[2] - a[2];
+    let v2x = px - a[0];
+    let v2z = pz - a[2];
+
+    let dot00 = v0x * v0x + v0z * v0z;
+    let dot01 = v0x * v1x + v0z * v1z;
+    let dot02 = v0x * v2x + v0z * v2z;
+    let dot11 = v1x * v1x + v1z * v1z;
+    let dot12 = v1x * v2x + v1z * v2z;
+
+    let denom = dot00 * dot11 - dot01 * dot01;
+    if denom.abs() < 1e-8 {
+        return None;
+    }
+    let inv = 1.0 / denom;
+    let u = (dot11 * dot02 - dot01 * dot12) * inv;
+    let v = (dot00 * dot12 - dot01 * dot02) * inv;
+    if u >= -1e-4 && v >= -1e-4 && (u + v) <= 1.0 + 1e-4 {
+        Some(a[1] + u * (c[1] - a[1]) + v * (b[1] - a[1]))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_runway_projection_works() {
+        let rw = Runway::fallback_from_bounds(Aabb {
+            min: [-100.0, 0.0, -100.0],
+            max: [100.0, 10.0, 100.0],
+        });
+        assert_eq!(rw.grid.len(), 6);
+        let p = rw.sample_ribbon_at(rw.track_length * 0.25).unwrap();
+        let proj = rw.project_onto_ribbon(p.center[0], p.center[2]).unwrap();
+        assert!((proj.1 - rw.track_length * 0.25).abs() < 5.0);
+    }
+}

@@ -4,10 +4,12 @@
 //! No copyrighted data is embedded; callers mount their own ISO9660 image or
 //! unpacked/locally-packed directory at runtime via [`AssetSource`].
 
+pub mod ads;
 pub mod iso;
 pub mod math;
 pub mod mdls;
 pub mod rofs;
+pub mod runway;
 pub mod specdb;
 pub mod tex1;
 

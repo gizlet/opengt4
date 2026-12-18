@@ -61,6 +61,7 @@ pub struct DecodedTexture {
     pub wrap_s: WrapMode,
     pub wrap_t: WrapMode,
     pub has_alpha: bool,
+    pub has_translucent: bool,
     pub is_all_zero: bool,
     pub rgba: Vec<u8>,
 }
@@ -328,6 +329,8 @@ impl GsVram {
         let h = t.height.clamp(1, 1024);
         let mut rgba = vec![0u8; w * h * 4];
         let mut has_alpha = false;
+        let mut mid_alpha = 0usize;
+        let mut opaque_alpha = 0usize;
         let mut any_nonzero = false;
 
         let pal = match t.psm {
@@ -399,6 +402,11 @@ impl GsVram {
                 };
                 if a < 250 {
                     has_alpha = true;
+                    if a >= 20 {
+                        mid_alpha += 1;
+                    }
+                } else {
+                    opaque_alpha += 1;
                 }
                 if (px[0] | px[1] | px[2] | px[3]) != 0 {
                     any_nonzero = true;
@@ -411,6 +419,11 @@ impl GsVram {
             }
         }
 
+        let total_px = w * h;
+        let has_translucent = has_alpha
+            && mid_alpha > 16
+            && (mid_alpha * 100 >= total_px * 6 || opaque_alpha * 100 < total_px * 12);
+
         DecodedTexture {
             width: w as u32,
             height: h as u32,
@@ -418,6 +431,7 @@ impl GsVram {
             wrap_s,
             wrap_t,
             has_alpha,
+            has_translucent,
             is_all_zero: !any_nonzero,
             rgba,
         }

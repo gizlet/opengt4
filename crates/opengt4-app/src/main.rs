@@ -1166,6 +1166,8 @@ fn run_game(
     let mut sr_specs = resolve_car_specs(specdb, sr_car.name(), sr_car.bounds(), sr_car.wheels());
     let mut sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
     let mut sr_angle = std::f32::consts::PI - 0.65;
+    let mut sr_auto_pause = 0.0f32;
+    let mut sr_dragging = false;
 
     let mut screen = match cfg.launch {
         LaunchMode::DirectRace(rm) => {
@@ -1350,6 +1352,22 @@ fn run_game(
                         keys[sc] = false;
                     }
                 }
+                SdlEvent::MouseButtonDown { button, .. } => {
+                    if button == 1 && matches!(screen, Screen::Showroom) {
+                        sr_dragging = true;
+                    }
+                }
+                SdlEvent::MouseButtonUp { button, .. } => {
+                    if button == 1 {
+                        sr_dragging = false;
+                    }
+                }
+                SdlEvent::MouseMotion { xrel, state, .. } => {
+                    if matches!(screen, Screen::Showroom) && (sr_dragging || (state & 1) != 0) {
+                        sr_angle += xrel as f32 * 0.0085;
+                        sr_auto_pause = 3.0;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1405,7 +1423,28 @@ fn run_game(
 
         match &mut screen {
             Screen::Showroom => {
-                sr_angle += dt * 0.36;
+                let spin_kb = (if keys[SCANCODE_E] { 1.0f32 } else { 0.0 })
+                    - (if keys[SCANCODE_Q] { 1.0f32 } else { 0.0 });
+                let spin_gc = if has_pad {
+                    pad_frame
+                        .mapped
+                        .sticks
+                        .get(1)
+                        .map_or(0.0, |st| if st.0.abs() > 0.14 { st.0 } else { 0.0 })
+                } else {
+                    0.0
+                };
+                let spin = if spin_kb != 0.0 { spin_kb } else { spin_gc };
+                if spin.abs() > 0.01 {
+                    sr_angle += spin * dt * 1.9;
+                    sr_auto_pause = 3.0;
+                } else if !sr_dragging {
+                    if sr_auto_pause > 0.0 {
+                        sr_auto_pause = (sr_auto_pause - dt).max(0.0);
+                    } else {
+                        sr_angle += dt * 0.36;
+                    }
+                }
                 let step = if keys[SCANCODE_LSHIFT] { 10isize } else { 1isize };
                 if nav_up {
                     showroom_row = (showroom_row + SHOWROOM_ROWS - 1) % SHOWROOM_ROWS;
@@ -1925,13 +1964,19 @@ fn showroom_frame_params(
     aspect: f32,
 ) -> (Mat4, Mat4, [f32; 3], [CarRender; 1]) {
     let rad = bounds.radius().max(2.0);
-    // Keep car centered on the turntable (origin) and shift camera left so the
-    // left selector card never touches the front bumper.
+    // Keep car centered on the turntable (origin) and pull back / shift framing on 4:3 displays
+    // so neither the left selector card nor the top-right spec card overlaps the vehicle.
+    let narrow = ((1.65 - aspect) / 0.35).clamp(0.0, 1.0);
+    let lerp = |a: f32, b: f32| a + (b - a) * narrow;
     let car_mat = Mat4::rotation_y(yaw);
-    let eye = [-1.20, 1.48, rad * 2.22 + 0.95];
-    let target = [-0.95, 0.62, 0.0];
+    let eye = [
+        lerp(-1.20, -1.04),
+        lerp(1.48, 1.70),
+        rad * lerp(2.22, 3.16) + lerp(0.95, 1.30),
+    ];
+    let target = [lerp(-0.95, -0.82), lerp(0.62, 0.88), 0.0];
     let view = Mat4::look_at(eye, target, [0.0, 1.0, 0.0]);
-    let proj = Mat4::perspective(40.0f32.to_radians(), aspect, 0.1, 200.0);
+    let proj = Mat4::perspective(lerp(40.0, 44.0).to_radians(), aspect, 0.1, 200.0);
     let inst = CarRender {
         handle,
         body_matrix: car_mat,
@@ -1962,15 +2007,30 @@ fn collect_race_render(
             hidden: r.is_player && hide_player,
         })
         .collect();
-    let parts = sess
-        .particles
-        .iter()
-        .map(|p| ParticleRender {
+    let mut parts: Vec<ParticleRender> =
+        Vec::with_capacity(sess.skidmarks.len() + sess.particles.len());
+    for sk in &sess.skidmarks {
+        let a = sk.alpha();
+        if a > 0.005 {
+            let cx = (sk.p[0][0] + sk.p[1][0] + sk.p[2][0] + sk.p[3][0]) * 0.25;
+            let cy = (sk.p[0][1] + sk.p[1][1] + sk.p[2][1] + sk.p[3][1]) * 0.25;
+            let cz = (sk.p[0][2] + sk.p[1][2] + sk.p[2][2] + sk.p[3][2]) * 0.25;
+            parts.push(ParticleRender {
+                pos: [cx, cy, cz],
+                size: 0.0,
+                color: [0.04, 0.04, 0.05, a],
+                flat_quad: Some(sk.p),
+            });
+        }
+    }
+    for p in &sess.particles {
+        parts.push(ParticleRender {
             pos: p.pos,
             size: p.size,
             color: p.color,
-        })
-        .collect();
+            flat_quad: None,
+        });
+    }
     (cars, parts)
 }
 
@@ -2247,26 +2307,38 @@ fn run_test_drive(
     // 6. Drive another 5s with Chase cam (braking/cornering into turn 1) + Pause overlay.
     sess.camera.mode = RaceCameraMode::Chase;
     sess.camera.snap_to(&ps);
-    for _ in 0..300 {
+    for step in 0..300 {
         let p = sess.player();
-        let steer = if let Some(tgt) = sess.runway.sample_ribbon_at(p.v_coord + 20.0) {
+        let steer = if let Some(tgt) = sess.runway.sample_ribbon_at(p.v_coord + 14.0) {
             let to = sub(tgt.center, p.state.pos);
             let fwd = p.state.forward();
             let right = p.state.right();
-            (dot(to, right).atan2(dot(to, fwd)) * 2.1).clamp(-1.0, 1.0)
+            let err = dot(to, right).atan2(dot(to, fwd));
+            (err * 2.2 + p.state.yaw_rate * 0.14).clamp(-1.0, 1.0)
         } else {
             0.0
         };
         let speed = p.state.speed_mps;
-        let mut max_c = 0.0005f32;
-        for &la in &[22.0f32, 42.0, 68.0] {
-            if let Some(r) = sess.runway.sample_ribbon_at(p.v_coord + la) {
-                max_c = max_c.max(r.curvature.abs());
+        let mut v_target = 95.0f32;
+        for &ds in &[8.0f32, 16.0, 26.0, 38.0, 54.0, 74.0, 98.0, 128.0, 160.0] {
+            if let Some(r) = sess.runway.sample_ribbon_at(p.v_coord + ds) {
+                let mut c = r.curvature.abs().max(0.0005);
+                if let (Some(ra), Some(rb)) = (
+                    sess.runway.sample_ribbon_at(p.v_coord + ds - 14.0),
+                    sess.runway.sample_ribbon_at(p.v_coord + ds + 14.0),
+                ) {
+                    let d = (ra.tangent[0] * rb.tangent[0] + ra.tangent[2] * rb.tangent[2])
+                        .clamp(-1.0, 1.0);
+                    c = c.max(d.acos() / 28.0);
+                }
+                let vc = (6.0 / c).sqrt();
+                let va = (vc * vc + 2.0 * 6.8 * (ds - 12.0).max(0.0)).sqrt();
+                v_target = v_target.min(va);
             }
         }
-        let target_v = (9.2 / max_c).sqrt().clamp(14.0, 95.0);
-        let brake = if speed > target_v + 2.5 {
-            ((speed - target_v) / 14.0).clamp(0.25, 0.95)
+        let target_v = v_target.clamp(10.0, 95.0);
+        let brake = if speed > target_v + 1.2 || step >= 288 {
+            ((speed - target_v) / 6.0).clamp(0.40, 1.0)
         } else {
             0.0
         };

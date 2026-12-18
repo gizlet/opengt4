@@ -116,6 +116,9 @@ pub struct ParticleRender {
     pub pos: Vec3,
     pub size: f32,
     pub color: Vec4,
+    /// When `Some`, emitted as a flat world-space quad (e.g. asphalt skidmark) instead of a
+    /// camera-facing soft-disc billboard.
+    pub flat_quad: Option<[Vec3; 4]>,
 }
 
 struct GpuDraw {
@@ -853,7 +856,7 @@ impl Renderer {
             body_size: sz,
             body_min_y: bounds.min[1],
             rear_z_edge: bounds.max[2],
-            rear_y_mid: (bounds.min[1] + sz[1] * 0.44).clamp(0.42, 0.85),
+            rear_y_mid: (bounds.min[1] + sz[1] * 0.56).clamp(0.50, 0.90),
             half_width: (sz[0] * 0.5).clamp(0.65, 1.15),
         };
         for (idx, slot) in self.cars.iter_mut().enumerate() {
@@ -1062,6 +1065,28 @@ impl Renderer {
             self.quad_verts.push(GpuVertex { pos: p3, normal: n, uv: [0.0, 1.0], color: c });
             true
         };
+        let mut skid_quads = 0u32;
+        if !particles.is_empty() && !is_showroom {
+            let max_skid_dist_sq = if is_gles { 90.0 * 90.0 } else { 190.0 * 190.0 };
+            for p in particles {
+                let Some(q) = p.flat_quad else {
+                    continue;
+                };
+                if p.color[3] <= 0.005 {
+                    continue;
+                }
+                let dx = p.pos[0] - eye[0];
+                let dy = p.pos[1] - eye[1];
+                let dz = p.pos[2] - eye[2];
+                if dx * dx + dy * dy + dz * dz > max_skid_dist_sq {
+                    continue;
+                }
+                if !push_quad(q[0], q[1], q[2], q[3], p.color) {
+                    break;
+                }
+                skid_quads += 1;
+            }
+        }
         let mut shadow_quads = 0u32;
         for &(ci, dist_sq) in &visible_idx {
             if !is_showroom && dist_sq > max_shadow_dist_sq {
@@ -1174,6 +1199,9 @@ impl Renderer {
             let right = [view.0[0], view.0[4], view.0[8]];
             let up = [view.0[1], view.0[5], view.0[9]];
             for p in particles {
+                if p.flat_quad.is_some() || p.color[3] <= 0.005 {
+                    continue;
+                }
                 let dx = p.pos[0] - eye[0];
                 let dy = p.pos[1] - eye[1];
                 let dz = p.pos[2] - eye[2];
@@ -1386,6 +1414,7 @@ impl Renderer {
             };
             let draw_quad_batch = |pass: &mut Pass<'_>,
                                    pipe: PipelineId,
+                                   tex: TextureId,
                                    first_quad: u32,
                                    count: u32,
                                    stats: &mut FrameStats| {
@@ -1396,7 +1425,7 @@ impl Renderer {
                 pass.set_bindings(&Bindings {
                     vertex_buffers: &[quad_vbo],
                     index_buffer: Some((quad_ebo, IndexType::U16, 0)),
-                    textures: &[disc_tex],
+                    textures: &[tex],
                     ..Default::default()
                 });
                 pass.set_uniform(1, &quad_draw_u);
@@ -1406,7 +1435,8 @@ impl Renderer {
                 stats.triangles += count * 2;
             };
 
-            draw_quad_batch(&mut pass, pipes.mesh_blend, 0, shadow_quads, &mut stats);
+            draw_quad_batch(&mut pass, pipes.mesh_blend, pipes.white_tex, 0, skid_quads, &mut stats);
+            draw_quad_batch(&mut pass, pipes.mesh_blend, disc_tex, skid_quads, shadow_quads, &mut stats);
 
             for &(ci, gpu, dist_sq) in &visible_cars {
                 let inst = &cars[ci];
@@ -1420,11 +1450,13 @@ impl Renderer {
                 draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, 2, true, &mut stats);
             }
 
-            draw_quad_batch(&mut pass, pipes.mesh_additive, shadow_quads, brake_quads, &mut stats);
+            let brake_first = skid_quads + shadow_quads;
+            draw_quad_batch(&mut pass, pipes.mesh_additive, disc_tex, brake_first, brake_quads, &mut stats);
             draw_quad_batch(
                 &mut pass,
                 pipes.mesh_blend,
-                shadow_quads + brake_quads,
+                disc_tex,
+                brake_first + brake_quads,
                 part_quads,
                 &mut stats,
             );

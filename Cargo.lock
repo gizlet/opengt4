@@ -45,8 +45,8 @@ dependencies = [
 
 [[package]]
 name = "game-kit-gfx"
-version = "0.2.0"
-source = "git+https://github.com/gizlet/game-kit?tag=v0.2.0#3840207e83b7304ce2a5fb80a08f7216d3d446c8"
+version = "0.2.1"
+source = "git+https://github.com/gizlet/game-kit?tag=v0.2.1#340d65545265c9675e29d002861c56e8dbd746ce"
 dependencies = [
  "ash",
  "game-kit-host",
@@ -54,8 +54,8 @@ dependencies = [
 
 [[package]]
 name = "game-kit-host"
-version = "0.2.0"
-source = "git+https://github.com/gizlet/game-kit?tag=v0.2.0#3840207e83b7304ce2a5fb80a08f7216d3d446c8"
+version = "0.2.1"
+source = "git+https://github.com/gizlet/game-kit?tag=v0.2.1#340d65545265c9675e29d002861c56e8dbd746ce"
 dependencies = [
  "libc",
 ]

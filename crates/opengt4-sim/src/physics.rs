@@ -1,19 +1,27 @@
-//! Four-wheel / bicycle sim-cade vehicle physics with Pacejka-inspired lateral
-//! grip, 6-speed gearbox (AT/MT), suspension pitch/roll, `RNW4` ground surface
+//! Four-corner sim-cade vehicle physics with Pacejka-inspired lateral grip,
+//! load transfer with tire load sensitivity, 2..=7-speed gearbox (AT/MT),
+//! toggleable ABS/TCS, suspension pitch/roll, banking gravity, `RNW4` ground
 //! snapping, and guardrail collision resolution.
 
 use opengt4_formats::math::{cross, dot, normalize, Aabb, Mat4, Vec3};
 use opengt4_formats::mdls::WheelPlacement;
 use opengt4_formats::runway::{Runway, SurfaceKind};
+use opengt4_formats::specdb::CarSpecRecord;
 
 const MAX_SUBSTEP: f32 = 1.0 / 120.0;
 const GRAVITY: f32 = 9.81;
+const KGM_TO_NM: f32 = 9.80665;
+const PS_PER_KW: f32 = 1.35962;
+
+pub const MAX_TORQUE_POINTS: usize = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drivetrain {
     Ff,
     Fr,
     Awd,
+    Mr,
+    Rr,
 }
 
 impl Drivetrain {
@@ -22,6 +30,30 @@ impl Drivetrain {
             Self::Ff => "FF",
             Self::Fr => "FR",
             Self::Awd => "AWD",
+            Self::Mr => "MR",
+            Self::Rr => "RR",
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            0 => Self::Fr,
+            1 => Self::Ff,
+            2 => Self::Awd,
+            3 => Self::Mr,
+            4 => Self::Rr,
+            _ => Self::Fr,
+        }
+    }
+
+    /// Static front-axle weight fraction.
+    pub fn static_front_bias(self) -> f32 {
+        match self {
+            Self::Ff => 0.61,
+            Self::Awd => 0.55,
+            Self::Fr => 0.52,
+            Self::Mr => 0.43,
+            Self::Rr => 0.39,
         }
     }
 }
@@ -33,9 +65,11 @@ pub struct CarSpecs {
     pub peak_power_kw: f32,
     pub idle_rpm: f32,
     pub redline_rpm: f32,
+    pub rev_limit_rpm: f32,
     pub cylinders: u8,
     pub drivetrain: Drivetrain,
-    pub gear_ratios: [f32; 6],
+    pub gear_ratios: [f32; 7],
+    pub gear_count: u8,
     pub final_drive: f32,
     pub reverse_ratio: f32,
     pub wheelbase: f32,
@@ -45,6 +79,11 @@ pub struct CarSpecs {
     pub downforce: f32,
     pub max_brake_n: f32,
     pub grip_scale: f32,
+    /// Optional dyno curve `(rpm, torque_nm)` sorted ascending by RPM.
+    pub torque_curve: [(f32, f32); MAX_TORQUE_POINTS],
+    pub torque_curve_len: u8,
+    /// True when populated from decoded `SpecDB` tables rather than geometry fallback.
+    pub from_db: bool,
 }
 
 impl Default for CarSpecs {
@@ -55,9 +94,11 @@ impl Default for CarSpecs {
             peak_power_kw: 220.0,
             idle_rpm: 900.0,
             redline_rpm: 7600.0,
+            rev_limit_rpm: 8000.0,
             cylinders: 6,
             drivetrain: Drivetrain::Fr,
-            gear_ratios: [3.45, 2.24, 1.58, 1.20, 0.96, 0.78],
+            gear_ratios: [3.45, 2.24, 1.58, 1.20, 0.96, 0.78, 0.66],
+            gear_count: 6,
             final_drive: 3.95,
             reverse_ratio: 3.25,
             wheelbase: 2.55,
@@ -67,13 +108,16 @@ impl Default for CarSpecs {
             downforce: 0.55,
             max_brake_n: 19_500.0,
             grip_scale: 1.18,
+            torque_curve: [(0.0, 0.0); MAX_TORQUE_POINTS],
+            torque_curve_len: 0,
+            from_db: false,
         }
     }
 }
 
 impl CarSpecs {
-    /// Derive balanced performance specs from real vehicle geometry plus a
-    /// deterministic hash of `car_id` (until full `GTDB` Huffman decoding lands).
+    /// Derive balanced fallback specs from real vehicle geometry plus a
+    /// deterministic hash of `car_id` when `SpecDB` is unavailable.
     pub fn derive(car_id: &str, bounds: Aabb, wheels: WheelPlacement) -> Self {
         let sz = bounds.size();
         let len = sz[2].clamp(3.0, 5.4);
@@ -106,39 +150,195 @@ impl CarSpecs {
             peak_power_kw: power_kw,
             idle_rpm: 900.0,
             redline_rpm: redline,
+            rev_limit_rpm: redline + 400.0,
             cylinders: cyl,
             drivetrain,
             wheelbase: wb,
-            half_track: wheels.half_track,
+            half_track: wheels.half_track.clamp(0.55, 1.05),
             wheel_radius: wr,
             max_brake_n: mass_kg * 15.2,
             grip_scale: match drivetrain {
                 Drivetrain::Awd => 1.24,
+                Drivetrain::Mr => 1.22,
                 Drivetrain::Fr => 1.18,
+                Drivetrain::Rr => 1.17,
                 Drivetrain::Ff => 1.15,
             },
+            from_db: false,
             ..Default::default()
         }
     }
 
-    pub fn horsepower_ps(&self) -> u32 {
-        (self.peak_power_kw * 1.3596).round() as u32
+    /// Build vehicle specs directly from a decoded `SpecDB` record combined with
+    /// mesh geometry, with safe guards for missing/vintage database fields.
+    pub fn from_specdb(rec: &CarSpecRecord, bounds: Aabb, wheels: WheelPlacement) -> Self {
+        let mut s = Self::derive(&rec.model_code, bounds, wheels);
+        s.from_db = true;
+        s.drivetrain = Drivetrain::from_code(rec.drivetrain_code);
+        if rec.mass_kg > 0 {
+            s.mass_kg = (rec.mass_kg as f32).clamp(380.0, 2900.0);
+        }
+        if rec.wheelbase_mm > 0 {
+            s.wheelbase = (rec.wheelbase_mm as f32 * 0.001).clamp(1.6, 3.8);
+        }
+        s.cylinders = infer_cylinders(&rec.layout);
+
+        // Copy dyno curve (sorted & deduplicated by RPM).
+        let mut pts: Vec<(f32, f32)> = rec
+            .torque_curve
+            .iter()
+            .filter(|&&(rpm, tq)| rpm > 0 && tq > 0)
+            .map(|&(rpm, tq)| (rpm as f32, tq as f32 * 0.01 * KGM_TO_NM))
+            .collect();
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1.0);
+        let n_pts = pts.len().min(MAX_TORQUE_POINTS);
+        s.torque_curve = [(0.0, 0.0); MAX_TORQUE_POINTS];
+        for (i, &(rpm, nm)) in pts.iter().take(n_pts).enumerate() {
+            s.torque_curve[i] = (rpm, nm);
+        }
+        s.torque_curve_len = n_pts as u8;
+
+        let curve_max_rpm = if n_pts > 0 { s.torque_curve[n_pts - 1].0 } else { 0.0 };
+        let curve_max_nm = s.torque_curve[..n_pts]
+            .iter()
+            .map(|p| p.1)
+            .fold(0.0f32, f32::max);
+        let curve_max_kw = s.torque_curve[..n_pts]
+            .iter()
+            .map(|&(rpm, nm)| nm * (rpm * std::f32::consts::TAU / 60.0) / 1000.0)
+            .fold(0.0f32, f32::max);
+
+        s.redline_rpm = if rec.redline_rpm >= 1500 {
+            (rec.redline_rpm as f32).clamp(2000.0, 20_000.0)
+        } else if curve_max_rpm >= 2000.0 {
+            (curve_max_rpm * 0.92).clamp(2000.0, 20_000.0)
+        } else {
+            7000.0
+        };
+        s.rev_limit_rpm = if rec.rev_limit_rpm > rec.redline_rpm && rec.rev_limit_rpm >= 2000 {
+            (rec.rev_limit_rpm as f32).clamp(s.redline_rpm + 200.0, 21_000.0)
+        } else {
+            (s.redline_rpm + 450.0).max(curve_max_rpm)
+        };
+        s.idle_rpm = (s.redline_rpm * 0.12).clamp(500.0, 2500.0);
+
+        s.peak_power_kw = if rec.peak_ps > 0 {
+            (rec.peak_ps as f32 / PS_PER_KW).clamp(8.0, 1200.0)
+        } else if curve_max_kw > 5.0 {
+            curve_max_kw.clamp(8.0, 1200.0)
+        } else {
+            s.peak_power_kw
+        };
+
+        s.peak_torque_nm = if rec.peak_torque_kgm_x100 > 0 {
+            (rec.peak_torque_kgm_x100 as f32 * 0.01 * KGM_TO_NM).clamp(15.0, 2200.0)
+        } else if curve_max_nm > 10.0 {
+            curve_max_nm.clamp(15.0, 2200.0)
+        } else {
+            // Fallback from peak power at ~72% redline for sparse vintage records.
+            let omega = (s.redline_rpm * 0.72 * std::f32::consts::TAU / 60.0).max(60.0);
+            ((s.peak_power_kw * 1000.0) / omega * 1.08).clamp(20.0, 2200.0)
+        };
+
+        // Gearbox ratios (2..=7 forward speeds).
+        let raw_gc = rec.gear_count.clamp(0, 7) as usize;
+        if raw_gc >= 2 && rec.gear_ratios_x1000[0] >= 300 && rec.gear_ratios_x1000[raw_gc - 1] >= 200 {
+            s.gear_count = raw_gc as u8;
+            for k in 0..7 {
+                s.gear_ratios[k] = if k < raw_gc {
+                    (rec.gear_ratios_x1000[k] as f32 / 1000.0).clamp(0.35, 8.0)
+                } else {
+                    s.gear_ratios[raw_gc - 1]
+                };
+            }
+        }
+        if rec.final_drive_x1000 >= 500 {
+            s.final_drive = (rec.final_drive_x1000 as f32 / 1000.0).clamp(1.2, 8.5);
+        }
+        if rec.reverse_ratio_x1000 >= 500 {
+            s.reverse_ratio = (rec.reverse_ratio_x1000 as f32 / 1000.0).clamp(1.0, 8.0);
+        }
+
+        // Scale tire grip, aero downforce, and drag modestly by power-to-weight tier.
+        let pwr_ton = s.peak_power_kw / (s.mass_kg / 1000.0).max(0.4);
+        let tier_t = ((pwr_ton - 80.0) / 380.0).clamp(0.0, 1.0);
+        let base_grip = match s.drivetrain {
+            Drivetrain::Awd => 1.18,
+            Drivetrain::Mr => 1.17,
+            Drivetrain::Fr => 1.14,
+            Drivetrain::Rr => 1.13,
+            Drivetrain::Ff => 1.11,
+        };
+        s.grip_scale = base_grip + tier_t * 0.28;
+        s.downforce = 0.22 + tier_t * 1.65;
+        let sz = bounds.size();
+        let frontal = (sz[0].clamp(1.3, 2.2) * sz[1].clamp(0.95, 2.0) * 0.78).clamp(1.4, 3.4);
+        let cd = (0.36 - tier_t * 0.06).clamp(0.28, 0.48);
+        s.drag_area = (frontal * cd).clamp(0.48, 1.15);
+        s.max_brake_n = s.mass_kg * (13.8 + tier_t * 5.2);
+        s
     }
 
-    /// Torque curve (Nm) across the rev range.
+    pub fn max_gear(&self) -> i8 {
+        self.gear_count.clamp(2, 7) as i8
+    }
+
+    pub fn horsepower_ps(&self) -> u32 {
+        (self.peak_power_kw * PS_PER_KW).round() as u32
+    }
+
+    pub fn power_to_weight_ps_per_ton(&self) -> f32 {
+        (self.peak_power_kw * PS_PER_KW) / (self.mass_kg / 1000.0).max(0.4)
+    }
+
+    /// Torque curve (Nm) across the rev range (piecewise-linear dyno curve when available).
     pub fn torque_at_rpm(&self, rpm: f32) -> f32 {
-        let t = ((rpm - self.idle_rpm) / (self.redline_rpm - self.idle_rpm)).clamp(0.0, 1.05);
+        if rpm > self.rev_limit_rpm {
+            return self.peak_torque_nm * 0.08;
+        }
+        let n = self.torque_curve_len as usize;
+        if n >= 2 {
+            let pts = &self.torque_curve[..n];
+            if rpm <= pts[0].0 {
+                let t = (rpm / pts[0].0.max(100.0)).clamp(0.35, 1.0);
+                return pts[0].1 * (0.70 + 0.30 * t);
+            }
+            for w in pts.windows(2) {
+                if rpm <= w[1].0 {
+                    let span = (w[1].0 - w[0].0).max(1.0);
+                    let f = ((rpm - w[0].0) / span).clamp(0.0, 1.0);
+                    return w[0].1 + (w[1].1 - w[0].1) * f;
+                }
+            }
+            let last = pts[n - 1];
+            let tail_span = (self.rev_limit_rpm - last.0).max(250.0);
+            let f = ((rpm - last.0) / tail_span).clamp(0.0, 1.0);
+            return last.1 * (1.0 - 0.38 * f);
+        }
+
+        let t = ((rpm - self.idle_rpm) / (self.redline_rpm - self.idle_rpm).max(500.0)).clamp(0.0, 1.05);
         if t > 1.0 {
             return self.peak_torque_nm * 0.12;
         }
-        // Broad, muscular midrange curve peaking around 65% of redline.
         let low = 0.62 + 0.38 * (t / 0.55).min(1.0);
         let high = 1.0 - 0.18 * ((t - 0.68).max(0.0) / 0.32).powi(2);
         let raw = self.peak_torque_nm * low * high;
-        // Cap by peak power.
         let omega = (rpm * std::f32::consts::TAU / 60.0).max(40.0);
         let p_cap = (self.peak_power_kw * 1000.0) / omega;
         raw.min(p_cap * 1.12)
+    }
+}
+
+fn infer_cylinders(layout: &str) -> u8 {
+    let trimmed = layout.trim();
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    let n = digits.parse::<u8>().unwrap_or(4);
+    if trimmed.to_ascii_lowercase().starts_with("rot") {
+        // Rotary engines have 3 combustion faces per rotor; scale for smooth synth harmonics.
+        (n.saturating_mul(2)).clamp(4, 12)
+    } else {
+        n.clamp(2, 16)
     }
 }
 
@@ -167,10 +367,15 @@ pub struct CarState {
     pub steer_angle: f32,
     pub wheel_spin: f32,
     pub rpm: f32,
-    /// `-1` = Reverse, `1..=6` = forward gears.
+    /// `-1` = Reverse, `1..=7` = forward gears.
     pub gear: i8,
     pub shift_timer: f32,
     pub auto_transmission: bool,
+    pub abs_enabled: bool,
+    pub tcs_enabled: bool,
+    pub abs_active: bool,
+    pub tcs_active: bool,
+    prev_a_lat: f32,
     pub speed_mps: f32,
     pub forward_speed: f32,
     pub tire_slip: f32,
@@ -199,6 +404,11 @@ impl CarState {
             gear: 1,
             shift_timer: 0.0,
             auto_transmission: auto_tx,
+            abs_enabled: true,
+            tcs_enabled: true,
+            abs_active: false,
+            tcs_active: false,
+            prev_a_lat: 0.0,
             speed_mps: 0.0,
             forward_speed: 0.0,
             tire_slip: 0.0,
@@ -234,6 +444,7 @@ impl CarState {
             4 => "4",
             5 => "5",
             6 => "6",
+            7 => "7",
             _ => "N",
         }
     }
@@ -253,7 +464,10 @@ impl CarState {
             self.steer_angle = 0.0;
             self.pitch_visual = 0.0;
             self.roll_visual = 0.0;
+            self.prev_a_lat = 0.0;
             self.tire_slip = 0.0;
+            self.abs_active = false;
+            self.tcs_active = false;
         }
     }
 
@@ -294,21 +508,24 @@ impl CarState {
         let mut throttle = input.throttle.clamp(0.0, 1.0);
         let mut brake = input.brake.clamp(0.0, 1.0);
         let steer_cmd = input.steer.clamp(-1.0, 1.0);
+        self.abs_active = false;
+        self.tcs_active = false;
 
         if locked_on_grid {
-            // Allow revving engine on the starting grid during countdown!
             let target_rpm = specs.idle_rpm + throttle * (specs.redline_rpm * 0.72 - specs.idle_rpm);
             self.rpm += (target_rpm - self.rpm) * (dt * 8.0).min(1.0);
             self.throttle_applied = throttle;
             self.braking = brake > 0.1;
             self.vel = [0.0; 3];
             self.yaw_rate = 0.0;
+            self.prev_a_lat = 0.0;
             self.speed_mps = 0.0;
             self.forward_speed = 0.0;
             self.tire_slip = 0.0;
             return;
         }
 
+        let max_g = specs.max_gear();
         let fwd = self.forward();
         let right = self.right();
         let v_fwd = dot(self.vel, fwd);
@@ -326,41 +543,39 @@ impl CarState {
                 self.gear = 1;
             }
             if self.gear == -1 {
-                // While reversing, brake pedal accelerates backward and throttle brakes.
                 std::mem::swap(&mut throttle, &mut brake);
             }
-        } else {
-            if input.shift_up && self.gear < 6 && self.shift_timer <= 0.0 {
-                self.gear = if self.gear == -1 { 1 } else { self.gear + 1 };
-                self.shift_timer = 0.14;
-                self.shifted_this_step = true;
-            } else if input.shift_down && self.gear > -1 && self.shift_timer <= 0.0 {
-                if self.gear == 1 && v_fwd < 4.0 {
-                    self.gear = -1;
-                } else if self.gear > 1 {
-                    self.gear -= 1;
-                }
-                self.shift_timer = 0.14;
-                self.shifted_this_step = true;
+        } else if input.shift_up && self.gear < max_g && self.shift_timer <= 0.0 {
+            self.gear = if self.gear == -1 { 1 } else { self.gear + 1 };
+            self.shift_timer = 0.14;
+            self.shifted_this_step = true;
+        } else if input.shift_down && self.gear > -1 && self.shift_timer <= 0.0 {
+            if self.gear == 1 && v_fwd < 4.0 {
+                self.gear = -1;
+            } else if self.gear > 1 {
+                self.gear -= 1;
             }
+            self.shift_timer = 0.14;
+            self.shifted_this_step = true;
         }
 
         // Compute engine RPM from wheel speed.
         let ratio = if self.gear == -1 {
             specs.reverse_ratio
         } else {
-            specs.gear_ratios[(self.gear.clamp(1, 6) - 1) as usize]
+            specs.gear_ratios[(self.gear.clamp(1, max_g) - 1) as usize]
         };
         let total_ratio = ratio * specs.final_drive;
         let wheel_rpm = (v_fwd.abs() / specs.wheel_radius) * (60.0 / std::f32::consts::TAU);
         let clutch_rpm = wheel_rpm * total_ratio;
+        let rev_cap = specs.rev_limit_rpm.max(specs.redline_rpm + 200.0);
         let target_rpm = clutch_rpm
-            .max(specs.idle_rpm + throttle * 1650.0)
-            .clamp(specs.idle_rpm, specs.redline_rpm * 1.02);
+            .max(specs.idle_rpm + throttle * (specs.redline_rpm * 0.22).clamp(600.0, 1800.0))
+            .clamp(specs.idle_rpm, rev_cap * 1.01);
         self.rpm += (target_rpm - self.rpm) * (dt * 18.0).min(1.0);
 
         if self.auto_transmission && self.gear >= 1 && self.shift_timer <= 0.0 {
-            if self.gear < 6 && self.rpm > specs.redline_rpm * 0.94 && throttle > 0.2 {
+            if self.gear < max_g && self.rpm > specs.redline_rpm * 0.96 && throttle > 0.2 {
                 self.gear += 1;
                 self.shift_timer = 0.18;
                 self.shifted_this_step = true;
@@ -371,8 +586,8 @@ impl CarState {
             }
         }
 
-        // Speed-sensitive steering (crisp at low speed, stable at 220+ km/h).
-        let max_steer = (0.52 / (1.0 + speed * 0.042)).clamp(0.11, 0.52);
+        // Speed-sensitive steering (crisp at low speed, stable at high speed).
+        let max_steer = (0.52 / (1.0 + speed * 0.042)).clamp(0.10, 0.52);
         let desired_steer = steer_cmd * max_steer;
         let steer_rate = if steer_cmd.abs() > 0.05 { 7.5 } else { 10.0 };
         self.steer_angle += (desired_steer - self.steer_angle) * (dt * steer_rate).min(1.0);
@@ -387,27 +602,58 @@ impl CarState {
         let normal_load = specs.mass_kg * GRAVITY + aero_down;
         let mu = specs.grip_scale * surf_grip;
 
-        // Longitudinal force.
+        // Longitudinal force with toggleable TCS.
         let drive_cut = if self.shift_timer > 0.05 { 0.25 } else { 1.0 };
         let engine_torque = specs.torque_at_rpm(self.rpm) * throttle * drive_cut;
         let drive_dir = if self.gear == -1 { -1.0 } else { 1.0 };
-        let max_drive_n = normal_load * mu * match specs.drivetrain {
+        let drive_frac = match specs.drivetrain {
             Drivetrain::Awd => 0.96,
-            Drivetrain::Fr => 0.68,
-            Drivetrain::Ff => 0.60,
+            Drivetrain::Rr => 0.76,
+            Drivetrain::Mr => 0.72,
+            Drivetrain::Fr => 0.66,
+            Drivetrain::Ff => 0.58,
         };
-        let mut f_long = drive_dir * (engine_torque * total_ratio * 0.88 / specs.wheel_radius).min(max_drive_n);
+        let max_drive_n = normal_load * mu * drive_frac;
+        let raw_drive_n = (engine_torque * total_ratio * 0.88 / specs.wheel_radius).max(0.0);
+        let mut extra_slip = 0.0f32;
+        let applied_drive = if raw_drive_n > max_drive_n * 0.98 && throttle > 0.25 {
+            if self.tcs_enabled {
+                self.tcs_active = true;
+                max_drive_n * 0.96
+            } else {
+                let over = ((raw_drive_n / max_drive_n.max(1.0)) - 0.98).clamp(0.0, 1.0);
+                extra_slip = extra_slip.max(0.35 + over * 0.55);
+                max_drive_n * (0.90 - over * 0.14)
+            }
+        } else {
+            raw_drive_n
+        };
+        let mut f_long = drive_dir * applied_drive;
         if self.gear == -1 && v_fwd < -18.0 {
-            f_long = 0.0; // Cap reverse speed ~65 km/h.
+            f_long = 0.0;
         }
 
         // Engine braking when off throttle.
         if throttle < 0.05 && v_fwd.abs() > 0.5 {
-            f_long -= v_fwd.signum() * (280.0 + self.rpm * 0.14);
+            f_long -= v_fwd.signum() * (240.0 + self.rpm * 0.13);
         }
 
-        // Brakes & handbrake (ABS-limited so steering stays responsive).
-        let brake_force = (brake * specs.max_brake_n).min(normal_load * mu * 1.08);
+        // Brakes with toggleable ABS + handbrake.
+        let mut brake_lock_front = false;
+        let max_brake_grip = normal_load * mu * 1.06;
+        let raw_brake = brake * specs.max_brake_n;
+        let brake_force = if raw_brake > max_brake_grip && speed > 2.5 && brake > 0.15 {
+            if self.abs_enabled {
+                self.abs_active = true;
+                max_brake_grip
+            } else {
+                brake_lock_front = true;
+                extra_slip = extra_slip.max(0.75);
+                max_brake_grip * 0.84
+            }
+        } else {
+            raw_brake.min(max_brake_grip)
+        };
         if brake > 0.02 {
             if v_fwd.abs() > 0.2 {
                 f_long -= v_fwd.signum() * brake_force;
@@ -421,73 +667,104 @@ impl CarState {
             f_long -= v_fwd.signum() * specs.max_brake_n * 0.35;
         }
 
-        // Aerodynamic drag & rolling resistance + mild slope gravity.
+        // Aerodynamic drag & rolling resistance + longitudinal slope gravity.
         let f_aero = 0.5 * 1.225 * specs.drag_area * speed * speed;
-        let f_roll = specs.mass_kg * 0.16 * surf_drag;
+        let f_roll = specs.mass_kg * 0.15 * surf_drag;
         if speed > 0.05 {
             f_long -= (v_fwd / speed) * (f_aero + f_roll);
         }
-        let slope_g = -dot(self.ground_normal, fwd) * specs.mass_kg * GRAVITY * 0.65;
+        let slope_g = -dot(self.ground_normal, fwd) * specs.mass_kg * GRAVITY * 0.75;
         f_long += slope_g;
 
-        // Bicycle-model lateral tire forces (with dynamic weight transfer & mild drift stability).
-        let lf = specs.wheelbase * 0.48;
-        let lr = specs.wheelbase * 0.52;
-        let load_f = normal_load * (0.52 + if brake > 0.2 { 0.08 } else { 0.0 } - throttle * 0.06);
-        let load_r = (normal_load - load_f).max(normal_load * 0.3);
-
+        // 4-corner dynamic load transfer with tire load sensitivity.
         let a_long = f_long / specs.mass_kg;
+        let static_f = specs.drivetrain.static_front_bias();
+        let cg_h = 0.48f32;
+        let long_shift = (-a_long * specs.mass_kg * cg_h / specs.wheelbase.max(1.2))
+            .clamp(-normal_load * 0.20, normal_load * 0.22);
+        let load_f = (normal_load * static_f + long_shift).clamp(normal_load * 0.26, normal_load * 0.76);
+        let load_r = (normal_load - load_f).max(normal_load * 0.24);
+
+        let track = (specs.half_track * 2.0).max(1.0);
+        let lat_shift_total = (self.prev_a_lat * specs.mass_kg * cg_h / track)
+            .clamp(-normal_load * 0.34, normal_load * 0.34);
+        let lat_f = lat_shift_total * 0.54;
+        let lat_r = lat_shift_total * 0.46;
+        let ref_fz = (specs.mass_kg * GRAVITY * 0.25).max(800.0);
+        let eff_fz = |fz: f32| -> f32 {
+            let c = fz.max(60.0);
+            c * (c / ref_fz).powf(-0.10)
+        };
+        let eff_front = eff_fz(load_f * 0.5 - lat_f) + eff_fz(load_f * 0.5 + lat_f);
+        let eff_rear = eff_fz(load_r * 0.5 - lat_r) + eff_fz(load_r * 0.5 + lat_r);
+
+        let lf = specs.wheelbase * (1.0 - static_f);
+        let lr = specs.wheelbase * static_f;
+
         let mut f_lat_total = 0.0f32;
         let mut torque_z = 0.0f32;
         let mut slip_amt = 0.0f32;
 
         if speed > 0.35 {
             let vx = v_fwd.abs().max(1.5) * if v_fwd >= 0.0 { 1.0 } else { -1.0 };
-            // Positive yaw_rate turns LEFT (reducing right-axis lateral velocity at front).
             let vf_lat = v_lat - self.yaw_rate * lf;
             let vr_lat = v_lat + self.yaw_rate * lr;
 
             let alpha_f = (vf_lat / vx.abs()).atan() - self.steer_angle * vx.signum();
             let alpha_r = (vr_lat / vx.abs()).atan();
 
-            let stiff_f = 9.5;
+            let lock_mul = if brake_lock_front { 0.55 } else { 1.0 };
+            let stiff_f = 9.6 * lock_mul;
             let stiff_r = if input.handbrake { 3.2 } else { 10.8 };
-            let rear_mu = if input.handbrake { mu * 0.48 } else { mu * 1.04 };
+            let rear_spin_mul = if !self.tcs_enabled
+                && extra_slip > 0.3
+                && matches!(specs.drivetrain, Drivetrain::Fr | Drivetrain::Mr | Drivetrain::Rr)
+            {
+                0.76
+            } else {
+                1.0
+            };
+            let front_mu = mu * lock_mul;
+            let rear_mu = if input.handbrake {
+                mu * 0.48
+            } else {
+                mu * 1.05 * rear_spin_mul
+            };
 
-            let fy_f = -(alpha_f * stiff_f).tanh() * load_f * mu;
-            let fy_r = -(alpha_r * stiff_r).tanh() * load_r * rear_mu;
+            let fy_f = -(alpha_f * stiff_f).tanh() * eff_front * front_mu;
+            let fy_r = -(alpha_r * stiff_r).tanh() * eff_rear * rear_mu;
 
             f_lat_total = fy_f + fy_r;
-            // Torque around +Y (positive yaw_rate = CCW = turn LEFT):
-            // front pushing RIGHT (+fy_f) turns car RIGHT (negative yaw_rate).
             torque_z = -fy_f * lf + fy_r * lr;
-
-            // Gentle yaw damping for clean keyboard/stick feel.
-            torque_z -= self.yaw_rate * specs.mass_kg * specs.wheelbase * 0.55;
+            torque_z -= self.yaw_rate * specs.mass_kg * specs.wheelbase * 0.58;
 
             slip_amt = ((alpha_f.abs().max(alpha_r.abs()) - 0.14) / 0.45).clamp(0.0, 1.0);
         } else {
             self.yaw_rate *= 0.8;
         }
 
+        // Lateral banking gravity (helps hold line on banked corners).
+        let bank_g = -dot(self.ground_normal, right) * specs.mass_kg * GRAVITY * 0.85;
+        let a_lat = (f_lat_total + bank_g) / specs.mass_kg;
+        self.prev_a_lat += (a_lat - self.prev_a_lat) * (dt * 14.0).min(1.0);
+
         // Integrate world velocity & yaw.
         let iz = specs.mass_kg * specs.wheelbase * specs.wheelbase * 0.30;
-        let a_lat = f_lat_total / specs.mass_kg;
         self.vel[0] += (fwd[0] * a_long + right[0] * a_lat) * dt;
         self.vel[2] += (fwd[2] * a_long + right[2] * a_lat) * dt;
         self.yaw_rate = (self.yaw_rate + (torque_z / iz) * dt).clamp(-3.2, 3.2);
         self.yaw = (self.yaw + self.yaw_rate * dt).rem_euclid(std::f32::consts::TAU);
 
-        // Gently bleed tiny creep when stationary.
         if throttle < 0.02 && speed < 0.3 && (brake > 0.1 || input.handbrake) {
             self.vel = [0.0; 3];
             self.yaw_rate = 0.0;
         }
 
-        // Cap top speed realistically (~310 km/h) so physics never diverges.
+        // Power-scaled sanity top-speed cap (drag & gearing govern normal top speed).
+        let v_cap = (56.0 + specs.peak_power_kw.sqrt() * 2.6).clamp(62.0, 122.0);
         let cur_spd = (self.vel[0] * self.vel[0] + self.vel[2] * self.vel[2]).sqrt();
-        if cur_spd > 88.0 {
-            let s = 88.0 / cur_spd;
+        if cur_spd > v_cap {
+            let s = v_cap / cur_spd;
             self.vel[0] *= s;
             self.vel[2] *= s;
         }
@@ -495,7 +772,7 @@ impl CarState {
         self.pos[0] += self.vel[0] * dt;
         self.pos[2] += self.vel[2] * dt;
 
-        // Guardrail / wall collision resolution.
+        // Guardrail / wall collision resolution with angle-weighted tangential scrape friction.
         if let Some((push, wn)) = runway.resolve_walls(self.pos[0], self.pos[2], self.pos[1], 1.08) {
             self.pos[0] += push[0];
             self.pos[2] += push[1];
@@ -503,12 +780,13 @@ impl CarState {
             if vn < 0.0 {
                 let impact = (-vn / 18.0).clamp(0.0, 1.5);
                 self.last_impact = self.last_impact.max(impact);
-                self.vel[0] -= 1.32 * vn * wn[0];
-                self.vel[2] -= 1.32 * vn * wn[1];
-                // Scrub tangential scrape slightly.
-                self.vel[0] *= 0.92;
-                self.vel[2] *= 0.92;
-                self.yaw_rate *= 0.45;
+                let vt_x = self.vel[0] - vn * wn[0];
+                let vt_z = self.vel[2] - vn * wn[1];
+                let scrape = 1.0 - 0.18 * (-vn / 12.0).clamp(0.15, 1.0);
+                let bounce_n = -0.22 * vn;
+                self.vel[0] = vt_x * scrape + wn[0] * bounce_n;
+                self.vel[2] = vt_z * scrape + wn[1] * bounce_n;
+                self.yaw_rate *= 0.42;
             }
         }
 
@@ -557,14 +835,22 @@ impl CarState {
         self.wheel_spin = (self.wheel_spin - (v_fwd / specs.wheel_radius) * dt)
             .rem_euclid(std::f32::consts::TAU);
 
-        let wheelspin = if throttle > 0.7 && self.gear == 1 && speed < 14.0 && specs.drivetrain != Drivetrain::Awd {
+        let wheelspin = if throttle > 0.7
+            && self.gear == 1
+            && speed < 14.0
+            && specs.drivetrain != Drivetrain::Awd
+            && !self.tcs_enabled
+        {
             0.35
         } else {
             0.0
         };
         self.speed_mps = (self.vel[0] * self.vel[0] + self.vel[2] * self.vel[2]).sqrt();
         self.forward_speed = dot(self.vel, self.forward());
-        self.tire_slip = slip_amt.max(wheelspin).max(if input.handbrake && speed > 4.0 { 0.8 } else { 0.0 });
+        self.tire_slip = slip_amt
+            .max(extra_slip)
+            .max(wheelspin)
+            .max(if input.handbrake && speed > 4.0 { 0.8 } else { 0.0 });
         self.braking = brake > 0.12 || input.handbrake;
         self.throttle_applied = throttle;
         if self.surface == SurfaceKind::OffTrack {
@@ -575,8 +861,7 @@ impl CarState {
     }
 
     pub fn shadow_matrix(&self) -> Mat4 {
-        let basis = aligned_basis(self.pos, self.yaw, self.ground_normal);
-        basis
+        aligned_basis(self.pos, self.yaw, self.ground_normal)
     }
 
     pub fn body_matrix(&self) -> Mat4 {
@@ -607,12 +892,16 @@ fn aligned_basis(pos: Vec3, yaw: f32, up_normal: Vec3) -> Mat4 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn car_accelerates_forward_and_stays_grounded() {
-        let rw = Runway::fallback_from_bounds(Aabb {
+    fn test_runway() -> Runway {
+        Runway::fallback_from_bounds(Aabb {
             min: [-800.0, 0.0, -800.0],
             max: [800.0, 10.0, 800.0],
-        });
+        })
+    }
+
+    #[test]
+    fn car_accelerates_forward_and_stays_grounded() {
+        let rw = test_runway();
         let slot = rw.grid[0];
         let mut car = CarState::spawn(slot.pos, slot.yaw, true);
         let specs = CarSpecs::default();
@@ -631,5 +920,84 @@ mod tests {
         assert!(car.speed_kmh() > 95.0, "expected >95 km/h after 4.5s, got {}", car.speed_kmh());
         assert!(car.pos[0].is_finite() && car.pos[1].is_finite() && car.pos[2].is_finite());
         assert!(car.gear >= 2);
+    }
+
+    #[test]
+    fn from_specdb_handles_zero_torque_and_two_speed() {
+        let rec = CarSpecRecord {
+            model_code: "vintage01".to_string(),
+            label: "vintage_tourer".to_string(),
+            name_en: "Vintage Tourer".to_string(),
+            short_en: String::new(),
+            name_zh: String::new(),
+            short_zh: String::new(),
+            paints_en: Vec::new(),
+            paints_zh: Vec::new(),
+            displacement: "2896cc".to_string(),
+            layout: "L4".to_string(),
+            valvetrain: String::new(),
+            aspiration: "NA".to_string(),
+            peak_ps_rpm: String::new(),
+            peak_tq_rpm: String::new(),
+            peak_ps: 20,
+            peak_torque_kgm_x100: 0,
+            redline_rpm: 3200,
+            rev_limit_rpm: 3500,
+            torque_curve: vec![(1000, 271), (2500, 419), (3000, 476)],
+            length_mm: 3400,
+            height_mm: 1800,
+            wheelbase_mm: 2540,
+            mass_kg: 544,
+            drivetrain_code: 3, // MR
+            gear_ratios_x1000: [2750, 1000, 0, 0, 0, 0, 0],
+            gear_count: 2,
+            reverse_ratio_x1000: 4000,
+            final_drive_x1000: 3630,
+        };
+        let bounds = Aabb {
+            min: [-0.8, 0.0, -1.7],
+            max: [0.8, 1.8, 1.7],
+        };
+        let wheels = WheelPlacement {
+            front_z: -1.2,
+            rear_z: 1.2,
+            half_track: 0.7,
+            radius_front: 0.35,
+            radius_rear: 0.35,
+            width_front: 0.14,
+            width_rear: 0.14,
+        };
+        let s = CarSpecs::from_specdb(&rec, bounds, wheels);
+        assert!(s.from_db);
+        assert_eq!(s.drivetrain, Drivetrain::Mr);
+        assert_eq!(s.gear_count, 2);
+        assert_eq!(s.max_gear(), 2);
+        assert!(s.peak_torque_nm > 40.0 && s.peak_torque_nm.is_finite());
+        assert!(s.torque_at_rpm(2500.0) > 35.0);
+        assert_eq!(infer_cylinders("Rotar2"), 4);
+    }
+
+    #[test]
+    fn abs_and_tcs_toggle_flags() {
+        let rw = test_runway();
+        let slot = rw.grid[0];
+        let mut specs = CarSpecs::default();
+        specs.peak_torque_nm = 900.0;
+        specs.peak_power_kw = 600.0;
+        specs.max_brake_n = 45_000.0;
+
+        let mut car = CarState::spawn(slot.pos, slot.yaw, true);
+        car.step(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() }, &rw, &specs, false);
+        assert!(car.tcs_active, "expected TCS to trigger under extreme torque");
+
+        car.tcs_enabled = false;
+        car.step(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() }, &rw, &specs, false);
+        assert!(!car.tcs_active, "expected TCS inactive when disabled");
+
+        let fwd = car.forward();
+        car.vel = [fwd[0] * 35.0, 0.0, fwd[2] * 35.0];
+        car.abs_enabled = true;
+        car.step(1.0 / 60.0, DriveInput { brake: 1.0, ..Default::default() }, &rw, &specs, false);
+        assert!(car.abs_active, "expected ABS to trigger under threshold-exceeding brake");
     }
 }

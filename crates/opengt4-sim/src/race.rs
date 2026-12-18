@@ -1,5 +1,5 @@
 //! Race session state machine, AI drivers, lap/position tracking, smooth chase
-//! cameras, car-to-car collision, and tire smoke/dust particles.
+//! cameras, car-to-car collision, slipstream drafting, and tire smoke/dust particles.
 
 use opengt4_formats::math::{add, dot, length, scale_v3, sub, Mat4, Vec3, Vec4};
 use opengt4_formats::runway::{Runway, SurfaceKind};
@@ -33,6 +33,45 @@ impl RaceMode {
             Self::ArcadeRace => "ARCADE RACE (6 CARS)",
             Self::TimeTrial => "TIME TRIAL",
             Self::FreeRun => "FREE RUN",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiDifficulty {
+    Easy,
+    #[default]
+    Normal,
+    Hard,
+}
+
+impl AiDifficulty {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Easy => Self::Normal,
+            Self::Normal => Self::Hard,
+            Self::Hard => Self::Easy,
+        }
+    }
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Easy => Self::Hard,
+            Self::Normal => Self::Easy,
+            Self::Hard => Self::Normal,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Easy => "EASY",
+            Self::Normal => "NORMAL",
+            Self::Hard => "HARD",
+        }
+    }
+    pub fn skill_range(self) -> (f32, f32) {
+        match self {
+            Self::Easy => (0.74, 0.85),
+            Self::Normal => (0.84, 0.94),
+            Self::Hard => (0.93, 1.02),
         }
     }
 }
@@ -73,6 +112,16 @@ impl RaceCameraMode {
 }
 
 #[derive(Debug, Clone)]
+pub struct RaceEntry {
+    pub car_id: String,
+    pub display_name: String,
+    pub paint_index: usize,
+    pub gpu_slot: usize,
+    pub specs: CarSpecs,
+    pub is_player: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct SimParticle {
     pub pos: Vec3,
     pub vel: Vec3,
@@ -95,6 +144,7 @@ pub struct RaceEvents {
 #[derive(Debug, Clone)]
 pub struct Racer {
     pub car_id: String,
+    pub display_name: String,
     pub is_player: bool,
     pub paint_index: usize,
     pub gpu_slot: usize,
@@ -111,6 +161,7 @@ pub struct Racer {
     pub wrong_way: bool,
     pub rank: usize,
     pub ai_lane: f32,
+    pub ai_lane_offset: f32,
     pub ai_skill: f32,
     pub ai_stuck_timer: f32,
 }
@@ -233,7 +284,9 @@ impl RaceCamera {
 
 pub struct RaceSession {
     pub course_id: String,
+    pub course_name: String,
     pub mode: RaceMode,
+    pub difficulty: AiDifficulty,
     pub total_laps: u32,
     pub phase: RacePhase,
     pub countdown: f32,
@@ -250,39 +303,54 @@ pub struct RaceSession {
 }
 
 impl RaceSession {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         course_id: String,
+        course_name: String,
         runway: Runway,
         mode: RaceMode,
+        difficulty: AiDifficulty,
         total_laps: u32,
-        entries: Vec<(String, usize, usize, CarSpecs, bool)>, // (car_id, paint, gpu_slot, specs, is_player)
+        entries: Vec<RaceEntry>,
         auto_tx: bool,
+        abs_enabled: bool,
+        tcs_enabled: bool,
         skip_countdown: bool,
     ) -> Self {
+        let total_n = entries.len().max(1);
         let mut racers = Vec::with_capacity(entries.len());
         let mut player_idx = 0usize;
         let grid_len = runway.grid.len().max(1);
         let track_len = runway.track_length.max(100.0);
+        let (sk_min, sk_max) = difficulty.skill_range();
 
-        for (i, (car_id, paint, gpu_slot, specs, is_player)) in entries.into_iter().enumerate() {
+        for (i, entry) in entries.into_iter().enumerate() {
             let slot = runway.grid[i % grid_len];
-            let state = CarState::spawn(slot.pos, slot.yaw, auto_tx || !is_player);
+            let mut state = CarState::spawn(slot.pos, slot.yaw, auto_tx || !entry.is_player);
+            if entry.is_player {
+                state.abs_enabled = abs_enabled;
+                state.tcs_enabled = tcs_enabled;
+                player_idx = i;
+            }
             let v_coord = runway
                 .project_onto_ribbon(slot.pos[0], slot.pos[2])
                 .map_or(0.0, |p| p.1);
-            // Cars spawn behind the start line; seed slightly negative progress in grid order.
             let initial_progress = -((i as f32) * 7.5 + 4.0);
-            if is_player {
-                player_idx = i;
-            }
-            let lane_pattern = [-3.2f32, 3.0, -1.5, 1.8, -0.4, 0.9];
-            let skill = 0.80 + (i as f32) * 0.032;
+            let lane_pattern = [-2.6f32, 2.4, -1.2, 1.5, -0.3, 0.8];
+            let frac = if total_n > 1 {
+                i as f32 / (total_n - 1) as f32
+            } else {
+                0.5
+            };
+            // Pole-sitters slightly faster than backmarkers.
+            let skill = sk_max - (sk_max - sk_min) * frac * 0.85;
             racers.push(Racer {
-                car_id,
-                is_player,
-                paint_index: paint,
-                gpu_slot,
-                specs,
+                car_id: entry.car_id,
+                display_name: entry.display_name,
+                is_player: entry.is_player,
+                paint_index: entry.paint_index,
+                gpu_slot: entry.gpu_slot,
+                specs: entry.specs,
                 state,
                 lap: 1,
                 v_coord,
@@ -295,7 +363,8 @@ impl RaceSession {
                 wrong_way: false,
                 rank: i + 1,
                 ai_lane: lane_pattern[i % lane_pattern.len()],
-                ai_skill: skill.min(0.97),
+                ai_lane_offset: 0.0,
+                ai_skill: skill,
                 ai_stuck_timer: 0.0,
             });
         }
@@ -313,7 +382,9 @@ impl RaceSession {
 
         Self {
             course_id,
+            course_name,
             mode,
+            difficulty,
             total_laps: total_laps.clamp(1, 20),
             phase,
             countdown,
@@ -344,8 +415,14 @@ impl RaceSession {
     pub fn restart(&mut self, auto_tx: bool) {
         let grid_len = self.runway.grid.len().max(1);
         for (i, r) in self.racers.iter_mut().enumerate() {
+            let abs = r.state.abs_enabled;
+            let tcs = r.state.tcs_enabled;
             let slot = self.runway.grid[i % grid_len];
             r.state = CarState::spawn(slot.pos, slot.yaw, auto_tx || !r.is_player);
+            if r.is_player {
+                r.state.abs_enabled = abs;
+                r.state.tcs_enabled = tcs;
+            }
             r.v_coord = self
                 .runway
                 .project_onto_ribbon(slot.pos[0], slot.pos[2])
@@ -359,6 +436,7 @@ impl RaceSession {
             r.finish_time = 0.0;
             r.wrong_way = false;
             r.rank = i + 1;
+            r.ai_lane_offset = 0.0;
             r.ai_stuck_timer = 0.0;
         }
         self.particles.clear();
@@ -416,8 +494,12 @@ impl RaceSession {
             self.race_clock += dt;
         }
 
-        // Snapshot positions for AI avoidance.
-        let snapshot: Vec<(Vec3, f32)> = self.racers.iter().map(|r| (r.state.pos, r.v_coord)).collect();
+        // Snapshot positions & speeds for AI avoidance and slipstream drafting.
+        let snapshot: Vec<(Vec3, f32)> = self
+            .racers
+            .iter()
+            .map(|r| (r.state.pos, r.state.speed_mps))
+            .collect();
         let track_len = self.runway.track_length.max(100.0);
 
         for i in 0..self.racers.len() {
@@ -434,13 +516,44 @@ impl RaceSession {
             } else if is_player && !self.racers[i].finished {
                 player_input
             } else {
-                compute_ai_input(&self.racers[i], i, &snapshot, &self.runway)
+                let (inp, next_offset) =
+                    compute_ai_input(&self.racers[i], i, dt, &snapshot, &self.runway);
+                self.racers[i].ai_lane_offset = next_offset;
+                inp
             };
 
             let specs = self.racers[i].specs;
             self.racers[i]
                 .state
                 .step(dt, input, &self.runway, &specs, locked);
+
+            // Mild slipstream draft bonus when closely trailing a car at highway+ speed.
+            if !locked && input.throttle > 0.65 && self.racers[i].state.forward_speed > 26.0 {
+                let pos = self.racers[i].state.pos;
+                let fwd = self.racers[i].state.forward();
+                let right = self.racers[i].state.right();
+                let mut best_draft = 0.0f32;
+                for (j, &(opos, _)) in snapshot.iter().enumerate() {
+                    if j == i {
+                        continue;
+                    }
+                    let rel = sub(opos, pos);
+                    let d_fwd = dot(rel, fwd);
+                    if d_fwd > 4.0 && d_fwd < 26.0 {
+                        let d_lat = dot(rel, right).abs();
+                        if d_lat < 2.2 {
+                            let prox = 1.0 - (d_fwd - 4.0) / 22.0;
+                            let align = 1.0 - d_lat / 2.2;
+                            best_draft = best_draft.max(prox * align);
+                        }
+                    }
+                }
+                if best_draft > 0.0 {
+                    let boost = best_draft * 0.85 * dt;
+                    self.racers[i].state.vel[0] += fwd[0] * boost;
+                    self.racers[i].state.vel[2] += fwd[2] * boost;
+                }
+            }
 
             if is_player {
                 events.player_impact = self.racers[i].state.last_impact;
@@ -452,6 +565,7 @@ impl RaceSession {
                         let v = (self.racers[i].v_coord + 5.0).rem_euclid(track_len);
                         self.racers[i].state.reset_to_ribbon(&self.runway, v);
                         self.racers[i].ai_stuck_timer = 0.0;
+                        self.racers[i].ai_lane_offset = 0.0;
                     }
                 } else {
                     self.racers[i].ai_stuck_timer = 0.0;
@@ -459,9 +573,9 @@ impl RaceSession {
             }
 
             // Progress & lap tracking via signed wrapped delta.
-            if let Some((ri, new_v, _, _)) =
-                self.runway
-                    .project_onto_ribbon(self.racers[i].state.pos[0], self.racers[i].state.pos[2])
+            if let Some((ri, new_v, _, _)) = self
+                .runway
+                .project_onto_ribbon(self.racers[i].state.pos[0], self.racers[i].state.pos[2])
             {
                 let mut dv = new_v - self.racers[i].v_coord;
                 if self.runway.is_circuit {
@@ -484,10 +598,12 @@ impl RaceSession {
             if !locked && !self.racers[i].finished {
                 self.racers[i].lap_time += dt;
                 self.racers[i].total_time += dt;
-                let new_lap = 1 + (self.racers[i].total_progress / track_len).floor().max(0.0) as u32;
+                let new_lap =
+                    1 + (self.racers[i].total_progress / track_len).floor().max(0.0) as u32;
                 if new_lap > self.racers[i].lap && self.racers[i].lap_time > 5.0 {
                     let lt = self.racers[i].lap_time;
-                    self.racers[i].best_lap = Some(self.racers[i].best_lap.map_or(lt, |b| b.min(lt)));
+                    self.racers[i].best_lap =
+                        Some(self.racers[i].best_lap.map_or(lt, |b| b.min(lt)));
                     self.racers[i].lap_time = 0.0;
                     self.racers[i].lap = new_lap;
                     if is_player {
@@ -514,7 +630,7 @@ impl RaceSession {
             }
         }
 
-        // Car-to-car horizontal collision separation.
+        // Mass-weighted car-to-car horizontal collision separation & impulse.
         let n = self.racers.len();
         let min_dist = 2.15f32;
         for a in 0..n {
@@ -530,23 +646,31 @@ impl RaceSession {
                     let d = d2.sqrt();
                     let nx = dx / d;
                     let nz = dz / d;
-                    let pen = (min_dist - d) * 0.52;
-                    self.racers[a].state.pos[0] -= nx * pen;
-                    self.racers[a].state.pos[2] -= nz * pen;
-                    self.racers[b].state.pos[0] += nx * pen;
-                    self.racers[b].state.pos[2] += nz * pen;
+                    let inv_a = 1.0 / self.racers[a].specs.mass_kg.max(400.0);
+                    let inv_b = 1.0 / self.racers[b].specs.mass_kg.max(400.0);
+                    let inv_sum = inv_a + inv_b;
+                    let wa = inv_a / inv_sum;
+                    let wb = inv_b / inv_sum;
+
+                    let pen = (min_dist - d) * 1.04;
+                    self.racers[a].state.pos[0] -= nx * pen * wa;
+                    self.racers[a].state.pos[2] -= nz * pen * wa;
+                    self.racers[b].state.pos[0] += nx * pen * wb;
+                    self.racers[b].state.pos[2] += nz * pen * wb;
 
                     let rvx = self.racers[b].state.vel[0] - self.racers[a].state.vel[0];
                     let rvz = self.racers[b].state.vel[2] - self.racers[a].state.vel[2];
                     let vn = rvx * nx + rvz * nz;
                     if vn < 0.0 {
-                        let imp = -0.65 * vn;
-                        self.racers[a].state.vel[0] -= nx * imp;
-                        self.racers[a].state.vel[2] -= nz * imp;
-                        self.racers[b].state.vel[0] += nx * imp;
-                        self.racers[b].state.vel[2] += nz * imp;
+                        let restitution = 0.28;
+                        let j = -(1.0 + restitution) * vn / inv_sum;
+                        self.racers[a].state.vel[0] -= nx * j * inv_a;
+                        self.racers[a].state.vel[2] -= nz * j * inv_a;
+                        self.racers[b].state.vel[0] += nx * j * inv_b;
+                        self.racers[b].state.vel[2] += nz * j * inv_b;
                         if self.racers[a].is_player || self.racers[b].is_player {
-                            events.player_impact = events.player_impact.max((imp / 14.0).clamp(0.1, 1.0));
+                            events.player_impact =
+                                events.player_impact.max((-vn / 14.0).clamp(0.1, 1.0));
                         }
                     }
                 }
@@ -569,10 +693,8 @@ impl RaceSession {
             self.racers[idx].rank = rank_0 + 1;
         }
 
-        // Spawn & update tire smoke / dust particles.
         self.update_particles(dt);
 
-        // Update player camera.
         let p_state = self.racers[self.player_idx].state;
         self.camera.update(dt, &p_state);
 
@@ -639,35 +761,72 @@ impl RaceSession {
     }
 }
 
-fn compute_ai_input(r: &Racer, my_idx: usize, snapshot: &[(Vec3, f32)], runway: &Runway) -> DriveInput {
+fn compute_ai_input(
+    r: &Racer,
+    my_idx: usize,
+    dt: f32,
+    snapshot: &[(Vec3, f32)],
+    runway: &Runway,
+) -> (DriveInput, f32) {
     if runway.ribbon.len() < 2 {
-        return DriveInput::default();
+        return (DriveInput::default(), 0.0);
     }
     let st = r.state;
     let speed = st.speed_mps;
-    let lookahead = (11.0 + speed * 0.52).clamp(11.0, 52.0);
+    let lookahead = (11.0 + speed * 0.52).clamp(11.0, 56.0);
     let Some(tgt_rp) = runway.sample_ribbon_at(r.v_coord + lookahead) else {
-        return DriveInput::default();
+        return (DriveInput::default(), r.ai_lane_offset);
     };
 
-    // Dynamic lane shift if another car sits closely ahead.
-    let mut lane = r.ai_lane.clamp(-tgt_rp.half_width * 0.48, tgt_rp.half_width * 0.48);
+    let lane_lim = (tgt_rp.half_width * 0.58).max(1.8);
+    let base_lane = r.ai_lane.clamp(-lane_lim * 0.78, lane_lim * 0.78);
     let fwd = st.forward();
     let right = st.right();
+
+    // Smooth overtaking: look for the closest slower/blocking car ahead and pick the clearer/wider side.
+    let mut target_offset = 0.0f32;
+    let mut closest_fwd = 26.0f32;
+    let mut blocking_lat: Option<f32> = None;
+    let mut left_blocked = false;
+    let mut right_blocked = false;
     for (j, &(opos, _)) in snapshot.iter().enumerate() {
         if j == my_idx {
             continue;
         }
         let rel = sub(opos, st.pos);
         let d_fwd = dot(rel, fwd);
-        if d_fwd > 2.0 && d_fwd < 18.0 {
-            let d_lat = dot(rel, right);
-            if d_lat.abs() < 2.8 {
-                let push = if d_lat >= 0.0 { -2.8 } else { 2.8 };
-                lane = (lane + push).clamp(-tgt_rp.half_width * 0.55, tgt_rp.half_width * 0.55);
+        let d_lat = dot(rel, right);
+        if d_fwd > -1.5 && d_fwd < 20.0 {
+            if d_lat < -1.4 && d_lat > -5.0 {
+                left_blocked = true;
+            } else if d_lat > 1.4 && d_lat < 5.0 {
+                right_blocked = true;
             }
         }
+        if d_fwd > 2.0 && d_fwd < closest_fwd && d_lat.abs() < 3.0 {
+            closest_fwd = d_fwd;
+            blocking_lat = Some(d_lat);
+        }
     }
+    if let Some(d_lat) = blocking_lat {
+        let cur_lane = base_lane + r.ai_lane_offset;
+        let room_left = lane_lim + cur_lane;
+        let room_right = lane_lim - cur_lane;
+        let go_left = if left_blocked && !right_blocked {
+            false
+        } else if right_blocked && !left_blocked {
+            true
+        } else if d_lat.abs() > 0.6 {
+            d_lat > 0.0
+        } else {
+            room_left >= room_right
+        };
+        target_offset = if go_left { -3.2 } else { 3.2 };
+    }
+
+    let rate = if target_offset != 0.0 { 2.4 } else { 0.9 };
+    let next_offset = r.ai_lane_offset + (target_offset - r.ai_lane_offset) * (dt * rate).min(1.0);
+    let lane = (base_lane + next_offset).clamp(-lane_lim, lane_lim);
 
     let rp_right = [-tgt_rp.tangent[2], 0.0, tgt_rp.tangent[0]];
     let aim = add(tgt_rp.center, scale_v3(rp_right, lane));
@@ -679,32 +838,39 @@ fn compute_ai_input(r: &Racer, my_idx: usize, snapshot: &[(Vec3, f32)], runway: 
     let steer_err = sin_err.atan2(cos_err);
     let steer = (steer_err * 2.1).clamp(-1.0, 1.0);
 
-    // Scan upcoming curvature for realistic braking.
-    let mut max_curv = 0.001f32;
-    let scan_steps = [12.0f32, 26.0, 42.0, 62.0, 86.0];
+    // Kinematic hairpin braking across 12..165 m ahead: v_allow = sqrt(v_corner^2 + 2*a_brake*ds).
+    let a_lat_max = 9.6 * r.specs.grip_scale.clamp(1.0, 1.45) * r.ai_skill;
+    let a_brake = (9.8 * r.specs.grip_scale.clamp(1.0, 1.4) * (0.78 + 0.16 * r.ai_skill)).clamp(7.5, 14.5);
+    let mut v_target = 110.0 * r.ai_skill;
+    let scan_steps = [12.0f32, 22.0, 34.0, 48.0, 65.0, 85.0, 110.0, 138.0, 165.0];
     for &ds in &scan_steps {
         if let Some(rp) = runway.sample_ribbon_at(r.v_coord + ds) {
-            max_curv = max_curv.max(rp.curvature);
+            let curv = rp.curvature.abs().max(0.0005);
+            let v_corner = (a_lat_max / curv).sqrt() * r.ai_skill;
+            let brake_dist = (ds - 6.0).max(0.0);
+            let v_allow = (v_corner * v_corner + 2.0 * a_brake * brake_dist).sqrt();
+            v_target = v_target.min(v_allow);
         }
     }
-    let a_lat_max = 9.8 * r.ai_skill;
-    let v_corner = (a_lat_max / max_curv.max(0.0008)).sqrt();
-    let v_target = (v_corner * r.ai_skill).clamp(14.0, 68.0 * r.ai_skill);
+    v_target = v_target.max(12.5);
 
-    let (throttle, brake) = if speed > v_target + 3.5 {
-        (0.0, ((speed - v_target) / 14.0).clamp(0.25, 0.95))
+    let (throttle, brake) = if speed > v_target + 3.0 {
+        (0.0, ((speed - v_target) / 13.0).clamp(0.25, 0.98))
     } else if speed > v_target {
-        (0.25, 0.0)
+        (0.22, 0.0)
     } else {
         (1.0, 0.0)
     };
 
-    DriveInput {
-        throttle,
-        brake,
-        steer,
-        ..Default::default()
-    }
+    (
+        DriveInput {
+            throttle,
+            brake,
+            steer,
+            ..Default::default()
+        },
+        next_offset,
+    )
 }
 
 pub fn format_lap_time(sec: f32) -> String {

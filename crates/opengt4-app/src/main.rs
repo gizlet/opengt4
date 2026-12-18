@@ -14,6 +14,7 @@ use opengt4_formats::ads;
 use opengt4_formats::math::{dot, length, sub, Aabb, Mat4};
 use opengt4_formats::mdls::{self, CarAsset, CourseAsset, SceneMesh, WheelPlacement};
 use opengt4_formats::runway::{Runway, SurfaceKind};
+use opengt4_formats::specdb::{title_case_code, SpecDatabase};
 use opengt4_formats::AssetSource;
 use opengt4_gfx::font::FontConfig;
 use opengt4_gfx::gfx::{BackendPreference, GfxDevice};
@@ -26,12 +27,12 @@ use opengt4_gfx::{
 use opengt4_pack::v2::{BakedCarAsset, PackV2Reader};
 use opengt4_pack::{self, PackFormat, PackMode, PackOptions};
 use opengt4_sim::physics::{CarSpecs, DriveInput};
-use opengt4_sim::race::{RaceCameraMode, RaceMode, RacePhase, RaceSession};
+use opengt4_sim::race::{AiDifficulty, RaceCameraMode, RaceEntry, RaceMode, RacePhase, RaceSession};
 use opengt4_sim::{CameraMode, SimCatalog, ViewerCamera};
 
 use crate::ui::{
-    draw_perf_overlay, draw_race_hud, draw_showroom_ui, PerfOverlay, ShowroomUiState, PAUSE_ITEMS,
-    SHOWROOM_ROWS,
+    draw_perf_overlay, draw_race_hud, draw_showroom_ui, PerfOverlay, ShowroomUiState, UiLang,
+    PAUSE_ITEM_COUNT, SHOWROOM_ROWS,
 };
 
 fn main() {
@@ -75,6 +76,10 @@ GAME & VIEWER OPTIONS:
   --paint <N>               Initial factory paint variation index (default: 0)
   --laps <N>                Number of laps in arcade race (default: 3)
   --mt                      Use manual transmission (default: automatic)
+  --lang <auto|en|zh>       UI language (default: auto via GIZLET_LANG/LANG)
+  --difficulty <MODE>       AI level: easy | normal | hard (default: normal)
+  --no-abs                  Disable ABS braking assist initially
+  --no-tcs                  Disable TCS traction control initially
   --skip-countdown          Skip 3-2-1 countdown when launching with --race
   --no-audio                Disable SDL2 audio output
   --no-bgm                  Disable disc .ads BGM playback (keep engine SFX)
@@ -271,6 +276,10 @@ struct AppArgs {
     paint: usize,
     laps: u32,
     auto_tx: bool,
+    lang: UiLang,
+    difficulty: AiDifficulty,
+    abs_enabled: bool,
+    tcs_enabled: bool,
     skip_countdown: bool,
     no_audio: bool,
     no_bgm: bool,
@@ -309,6 +318,10 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
         paint: 0,
         laps: 3,
         auto_tx: true,
+        lang: UiLang::Auto,
+        difficulty: AiDifficulty::Normal,
+        abs_enabled: true,
+        tcs_enabled: true,
         skip_countdown: false,
         no_audio: false,
         no_bgm: false,
@@ -380,6 +393,36 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
                     .clamp(1, 20);
             }
             "--mt" => cfg.auto_tx = false,
+            "--lang" => {
+                i += 1;
+                cfg.lang = match args
+                    .get(i)
+                    .ok_or("--lang requires auto|en|zh")?
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "auto" => UiLang::Auto,
+                    "en" => UiLang::En,
+                    "zh" | "zh-cn" | "zh-tw" | "cn" => UiLang::Zh,
+                    other => return Err(format!("unknown --lang: {other}")),
+                };
+            }
+            "--difficulty" => {
+                i += 1;
+                cfg.difficulty = match args
+                    .get(i)
+                    .ok_or("--difficulty requires easy|normal|hard")?
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "easy" => AiDifficulty::Easy,
+                    "normal" => AiDifficulty::Normal,
+                    "hard" => AiDifficulty::Hard,
+                    other => return Err(format!("unknown --difficulty: {other}")),
+                };
+            }
+            "--no-abs" => cfg.abs_enabled = false,
+            "--no-tcs" => cfg.tcs_enabled = false,
             "--skip-countdown" => cfg.skip_countdown = true,
             "--no-audio" => cfg.no_audio = true,
             "--no-bgm" => cfg.no_bgm = true,
@@ -553,8 +596,16 @@ fn run_app(args: &[String]) -> Result<(), String> {
         catalog.courses = courses.into_iter().collect();
     }
 
+    let specdb = match SpecDatabase::load(&source) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("warning: failed to decode SpecDB ({e}); using fallback specs");
+            None
+        }
+    };
+
     if cfg.info {
-        print_info(&source, &catalog);
+        print_info(&source, &catalog, specdb.as_ref());
         return Ok(());
     }
     if cfg.list_cars {
@@ -576,12 +627,12 @@ fn run_app(args: &[String]) -> Result<(), String> {
         return run_viewer(&source, &catalog, &cfg);
     }
     if let Some(frames) = cfg.bench_frames {
-        return run_bench(&source, pack_v2.as_ref(), &catalog, &cfg, frames);
+        return run_bench(&source, pack_v2.as_ref(), &catalog, specdb.as_ref(), &cfg, frames);
     }
     if let Some(out_dir) = &cfg.test_drive {
-        return run_test_drive(&source, pack_v2.as_ref(), &catalog, &cfg, out_dir);
+        return run_test_drive(&source, pack_v2.as_ref(), &catalog, specdb.as_ref(), &cfg, out_dir);
     }
-    run_game(&source, pack_v2.as_ref(), &catalog, &cfg)
+    run_game(&source, pack_v2.as_ref(), &catalog, specdb.as_ref(), &cfg)
 }
 
 fn find_default_course_idx(source: &AssetSource, catalog: &SimCatalog) -> usize {
@@ -742,18 +793,114 @@ fn load_and_upload_course(
     Ok((course.runway, draws, vram, has_env, vls_n, "raw"))
 }
 
+fn resolve_car_specs(
+    specdb: Option<&SpecDatabase>,
+    car_id: &str,
+    bounds: Aabb,
+    wheels: WheelPlacement,
+) -> CarSpecs {
+    if let Some(rec) = specdb.and_then(|db| db.car(car_id)) {
+        CarSpecs::from_specdb(rec, bounds, wheels)
+    } else {
+        CarSpecs::derive(car_id, bounds, wheels)
+    }
+}
+
+fn car_display_name<'a>(
+    specdb: Option<&'a SpecDatabase>,
+    car_id: &'a str,
+    zh: bool,
+    short: bool,
+) -> &'a str {
+    specdb.map_or(car_id, |db| db.car_name(car_id, zh, short))
+}
+
+fn course_display_name(specdb: Option<&SpecDatabase>, course_id: &str, zh: bool) -> String {
+    specdb.map_or_else(|| title_case_code(course_id), |db| db.course_name(course_id, zh))
+}
+
+fn pick_ai_opponents(
+    catalog: &SimCatalog,
+    specdb: Option<&SpecDatabase>,
+    player_car_idx: usize,
+    needed: usize,
+) -> Vec<usize> {
+    if needed == 0 || catalog.cars.is_empty() {
+        return Vec::new();
+    }
+    let player_id = &catalog.cars[player_car_idx];
+    let pw_of = |id: &str| -> Option<f32> {
+        let rec = specdb?.car(id)?;
+        if rec.peak_ps == 0 || rec.mass_kg == 0 {
+            return None;
+        }
+        Some(rec.peak_ps as f32 / (rec.mass_kg as f32 / 1000.0).max(0.4))
+    };
+    if let Some(player_pw) = pw_of(player_id) {
+        let mut cands: Vec<(usize, f32)> = catalog
+            .cars
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != player_car_idx)
+            .filter_map(|(i, id)| pw_of(id).map(|pw| (i, (pw - player_pw).abs())))
+            .collect();
+        cands.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        if !cands.is_empty() {
+            let pool = cands.len().min(needed * 3);
+            let mut picked = Vec::with_capacity(needed);
+            let mut step = 0usize;
+            while picked.len() < needed {
+                let idx = if step < cands.len() {
+                    if step < needed && pool > needed {
+                        cands[(step * pool) / needed].0
+                    } else {
+                        cands[step].0
+                    }
+                } else {
+                    cands[step % cands.len()].0
+                };
+                if !picked.contains(&idx) || cands.len() < needed {
+                    picked.push(idx);
+                }
+                step += 1;
+            }
+            return picked;
+        }
+    }
+    let stride = (catalog.cars.len() / 11).max(1);
+    (0..needed)
+        .map(|s| (player_car_idx + (s + 1) * stride) % catalog.cars.len())
+        .collect()
+}
+
+fn cycle_assists(tcs: &mut bool, abs: &mut bool, delta: isize) {
+    let states = [(true, true), (true, false), (false, true), (false, false)];
+    let cur = states
+        .iter()
+        .position(|&st| st == (*tcs, *abs))
+        .unwrap_or(0) as isize;
+    let next = (cur + delta.signum()).rem_euclid(states.len() as isize) as usize;
+    *tcs = states[next].0;
+    *abs = states[next].1;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_race_session(
     source: &AssetSource,
     pack_v2: Option<&PackV2Reader>,
     catalog: &SimCatalog,
+    specdb: Option<&SpecDatabase>,
     renderer: &mut Renderer,
     player_car_idx: usize,
     player_paint: usize,
     course_id: &str,
     mode: RaceMode,
+    difficulty: AiDifficulty,
     laps: u32,
     auto_tx: bool,
+    abs_enabled: bool,
+    tcs_enabled: bool,
+    zh: bool,
     skip_countdown: bool,
     prefer_lod: bool,
 ) -> Result<(RaceSession, Vec<CarGpuHandle>), String> {
@@ -781,18 +928,20 @@ fn build_race_session(
         1
     };
     let player_slot = if total_cars >= 4 { 3 } else { total_cars - 1 };
+    let ai_picks = pick_ai_opponents(catalog, specdb, player_car_idx, total_cars.saturating_sub(1));
+    let mut ai_cursor = 0usize;
 
     let mut handles = Vec::new();
     let mut entries = Vec::new();
     let mut uploaded: HashMap<(String, usize), (usize, CarSpecs)> = HashMap::new();
-    let stride = (catalog.cars.len() / 11).max(1);
 
     for slot in 0..total_cars {
         let is_player = slot == player_slot;
         let (cidx, paint) = if is_player {
             (player_car_idx, player_paint)
         } else {
-            let ci = (player_car_idx + (slot + 1) * stride) % catalog.cars.len();
+            let ci = ai_picks[ai_cursor % ai_picks.len().max(1)];
+            ai_cursor += 1;
             (ci, (slot + 1) % 6)
         };
         let cid = &catalog.cars[cidx];
@@ -811,29 +960,36 @@ fn build_race_session(
         let (gpu_slot, specs) = if let Some(&cached) = uploaded.get(&key) {
             cached
         } else {
-            let specs = CarSpecs::derive(loaded.name(), loaded.bounds(), loaded.wheels());
+            let specs = resolve_car_specs(specdb, loaded.name(), loaded.bounds(), loaded.wheels());
             let handle = loaded.upload(renderer, pack_v2);
             let slot_idx = handles.len();
             handles.push(handle);
             uploaded.insert(key, (slot_idx, specs));
             (slot_idx, specs)
         };
-        entries.push((
-            loaded.name().to_string(),
-            loaded.paint_index(),
+        let display_name = car_display_name(specdb, loaded.name(), zh, true).to_string();
+        entries.push(RaceEntry {
+            car_id: loaded.name().to_string(),
+            display_name,
+            paint_index: loaded.paint_index(),
             gpu_slot,
             specs,
             is_player,
-        ));
+        });
     }
 
+    let course_name = course_display_name(specdb, course_id, zh);
     let session = RaceSession::new(
         course_id.to_string(),
+        course_name,
         runway,
         mode,
+        difficulty,
         laps,
         entries,
         auto_tx,
+        abs_enabled,
+        tcs_enabled,
         skip_countdown,
     );
     Ok((session, handles))
@@ -869,10 +1025,21 @@ fn run_game(
     source: &AssetSource,
     pack_v2: Option<&PackV2Reader>,
     catalog: &SimCatalog,
+    specdb: Option<&SpecDatabase>,
     cfg: &AppArgs,
 ) -> Result<(), String> {
     if catalog.cars.is_empty() || catalog.courses.is_empty() {
         return Err("dataset must contain at least one car and one course".to_string());
+    }
+    let zh = cfg.lang.resolve_zh();
+    if let Some(db) = specdb {
+        eprintln!(
+            "SpecDB decoded from {}: {} cars, {} courses (lang={})",
+            db.db_dir,
+            db.cars.len(),
+            db.courses.len(),
+            if zh { "zh" } else { "en" }
+        );
     }
 
     let mut car_idx = if let Some(id) = &cfg.car {
@@ -900,6 +1067,9 @@ fn run_game(
     };
     let mut laps = cfg.laps;
     let mut auto_tx = cfg.auto_tx;
+    let mut difficulty = cfg.difficulty;
+    let mut abs_enabled = cfg.abs_enabled;
+    let mut tcs_enabled = cfg.tcs_enabled;
     let mut showroom_row = SHOWROOM_ROWS - 1; // Focus "START RACE" initially.
     let mut pause_sel = 0usize;
 
@@ -919,7 +1089,7 @@ fn run_game(
     let mut last_frame_stats = FrameStats::default();
     let mut last_rumble_t = 0.0f64;
     let audio_dev = if !cfg.no_audio && !hidden {
-        win.open_audio_device(SAMPLE_RATE as i32, 2, 1024)
+        win.open_audio_device(SAMPLE_RATE as i32, 2, 2048)
     } else {
         None
     };
@@ -958,7 +1128,7 @@ fn run_game(
     // Showroom live car state.
     let mut sr_car = load_car_any(source, pack_v2, catalog, &catalog.cars[car_idx], paint_idx, cfg.prefer_lod)?;
     paint_idx = sr_car.paint_index();
-    let mut sr_specs = CarSpecs::derive(sr_car.name(), sr_car.bounds(), sr_car.wheels());
+    let mut sr_specs = resolve_car_specs(specdb, sr_car.name(), sr_car.bounds(), sr_car.wheels());
     let mut sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
     let mut sr_angle = std::f32::consts::PI - 0.65;
 
@@ -971,13 +1141,18 @@ fn run_game(
                 source,
                 pack_v2,
                 catalog,
+                specdb,
                 &mut renderer,
                 car_idx,
                 paint_idx,
                 &catalog.courses[course_idx],
                 rm,
+                difficulty,
                 laps,
                 auto_tx,
+                abs_enabled,
+                tcs_enabled,
+                zh,
                 cfg.skip_countdown,
                 cfg.prefer_lod,
             )?;
@@ -991,24 +1166,32 @@ fn run_game(
         match &screen {
             Screen::Showroom => {
                 let (view, proj, eye, cars) = showroom_frame_params(sr_handle.unwrap(), sr_car.bounds(), sr_angle, aspect);
-                let sr_wheels = sr_car.wheels();
+                let cid = &catalog.cars[car_idx];
+                let course_label = course_display_name(specdb, &catalog.courses[course_idx], zh);
+                let eng_sum = specdb.and_then(|db| db.format_engine_summary(cid));
                 let ui_st = ShowroomUiState {
+                    zh,
                     selected_row: showroom_row,
                     mode,
-                    car_id: &catalog.cars[car_idx],
+                    car_id: cid,
+                    car_name: car_display_name(specdb, cid, zh, false),
+                    car_short_name: car_display_name(specdb, cid, zh, true),
                     car_index: car_idx,
                     car_count: catalog.cars.len(),
                     paint_index: paint_idx,
                     paint_count: sr_car.paint_count(),
+                    paint_name: specdb.and_then(|db| db.paint_name(cid, paint_idx, zh)),
                     paint_rgb: sr_car.paint_preview_rgb(),
-                    course_id: &catalog.courses[course_idx],
+                    course_name: &course_label,
                     course_index: course_idx,
                     course_count: catalog.courses.len(),
                     laps,
                     auto_tx,
+                    difficulty,
+                    abs_enabled,
+                    tcs_enabled,
                     specs: sr_specs,
-                    wheelbase_m: (sr_wheels.rear_z - sr_wheels.front_z).abs(),
-                    track_m: sr_wheels.half_track * 2.0,
+                    engine_summary: eng_sum.as_deref(),
                     disc_serial: &disc_serial,
                     status_msg: None,
                     muted: mixer.muted,
@@ -1038,7 +1221,7 @@ fn run_game(
                     &parts,
                     false,
                     out,
-                    |hud| draw_race_hud(hud, cfg.width, cfg.height, sess, pause_sel, mixer.muted, bgm_label.as_deref()),
+                    |hud| draw_race_hud(hud, cfg.width, cfg.height, sess, pause_sel, mixer.muted, bgm_label.as_deref(), zh),
                 )?;
             }
         }
@@ -1190,6 +1373,8 @@ fn run_game(
                             laps = (laps as isize + delta.signum()).clamp(1, 20) as u32;
                         }
                         5 => auto_tx = !auto_tx,
+                        6 => difficulty = if delta > 0 { difficulty.next() } else { difficulty.prev() },
+                        7 => cycle_assists(&mut tcs_enabled, &mut abs_enabled, delta),
                         _ => {}
                     }
                     mixer.trigger(SfxEvent::UiMove);
@@ -1211,11 +1396,11 @@ fn run_game(
                 match sess.phase {
                     RacePhase::Paused => {
                         if nav_up {
-                            pause_sel = (pause_sel + PAUSE_ITEMS.len() - 1) % PAUSE_ITEMS.len();
+                            pause_sel = (pause_sel + PAUSE_ITEM_COUNT - 1) % PAUSE_ITEM_COUNT;
                             mixer.trigger(SfxEvent::UiMove);
                         }
                         if nav_down {
-                            pause_sel = (pause_sel + 1) % PAUSE_ITEMS.len();
+                            pause_sel = (pause_sel + 1) % PAUSE_ITEM_COUNT;
                             mixer.trigger(SfxEvent::UiMove);
                         }
                         if back_pause {
@@ -1232,14 +1417,24 @@ fn run_game(
                                     let pi = sess.player_idx;
                                     sess.racers[pi].state.auto_transmission = auto_tx;
                                 }
-                                3 => mixer.muted = !mixer.muted,
+                                3 => {
+                                    tcs_enabled = !tcs_enabled;
+                                    let pi = sess.player_idx;
+                                    sess.racers[pi].state.tcs_enabled = tcs_enabled;
+                                }
                                 4 => {
+                                    abs_enabled = !abs_enabled;
+                                    let pi = sess.player_idx;
+                                    sess.racers[pi].state.abs_enabled = abs_enabled;
+                                }
+                                5 => mixer.muted = !mixer.muted,
+                                6 => {
                                     if audio_ok && !catalog.bgm_tracks.is_empty() {
                                         bgm_idx = (bgm_idx + 1) % catalog.bgm_tracks.len();
                                         bgm_label = load_bgm_track(source, catalog, bgm_idx, &mut mixer);
                                     }
                                 }
-                                5 => transition_to_showroom = true,
+                                7 => transition_to_showroom = true,
                                 _ => running = false,
                             }
                         }
@@ -1359,7 +1554,7 @@ fn run_game(
                         renderer.remove_car(h);
                     }
                     paint_idx = next.paint_index();
-                    sr_specs = CarSpecs::derive(next.name(), next.bounds(), next.wheels());
+                    sr_specs = resolve_car_specs(specdb, next.name(), next.bounds(), next.wheels());
                     sr_handle = Some(next.upload(&mut renderer, pack_v2));
                     sr_car = next;
                 }
@@ -1378,18 +1573,24 @@ fn run_game(
                 source,
                 pack_v2,
                 catalog,
+                specdb,
                 &mut renderer,
                 car_idx,
                 paint_idx,
                 &cid,
                 mode,
+                difficulty,
                 laps,
                 auto_tx,
+                abs_enabled,
+                tcs_enabled,
+                zh,
                 false,
                 cfg.prefer_lod,
             ) {
                 Ok((sess, handles)) => {
-                    win.set_title(&format!("opengt4 — {} @ {}", catalog.cars[car_idx], cid));
+                    let car_lbl = car_display_name(specdb, &catalog.cars[car_idx], zh, true);
+                    win.set_title(&format!("opengt4 — {} @ {}", car_lbl, sess.course_name));
                     screen = Screen::Race(Box::new(sess), handles);
                 }
                 Err(e) => {
@@ -1405,9 +1606,9 @@ fn run_game(
             screen = Screen::Showroom;
         }
 
-        // Pump SDL2 software audio queue (keep ~60 ms buffered).
+        // Pump SDL2 software audio queue (keep ~90 ms buffered to avoid handheld underruns).
         if let Some(dev) = audio_dev {
-            let target_bytes = (SAMPLE_RATE * 4) * 60 / 1000;
+            let target_bytes = (SAMPLE_RATE * 4) * 90 / 1000;
             let queued = win.queued_audio_bytes(dev);
             if queued < target_bytes {
                 let need_frames = ((target_bytes - queued) / 4) as usize;
@@ -1445,24 +1646,32 @@ fn run_game(
             Screen::Showroom => {
                 if let Some(h) = sr_handle {
                     let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
-                    let sr_wheels = sr_car.wheels();
+                    let cid = &catalog.cars[car_idx];
+                    let course_label = course_display_name(specdb, &catalog.courses[course_idx], zh);
+                    let eng_sum = specdb.and_then(|db| db.format_engine_summary(cid));
                     let ui_st = ShowroomUiState {
+                        zh,
                         selected_row: showroom_row,
                         mode,
-                        car_id: &catalog.cars[car_idx],
+                        car_id: cid,
+                        car_name: car_display_name(specdb, cid, zh, false),
+                        car_short_name: car_display_name(specdb, cid, zh, true),
                         car_index: car_idx,
                         car_count: catalog.cars.len(),
                         paint_index: paint_idx,
                         paint_count: sr_car.paint_count(),
+                        paint_name: specdb.and_then(|db| db.paint_name(cid, paint_idx, zh)),
                         paint_rgb: sr_car.paint_preview_rgb(),
-                        course_id: &catalog.courses[course_idx],
+                        course_name: &course_label,
                         course_index: course_idx,
                         course_count: catalog.courses.len(),
                         laps,
                         auto_tx,
+                        difficulty,
+                        abs_enabled,
+                        tcs_enabled,
                         specs: sr_specs,
-                        wheelbase_m: (sr_wheels.rear_z - sr_wheels.front_z).abs(),
-                        track_m: sr_wheels.half_track * 2.0,
+                        engine_summary: eng_sum.as_deref(),
                         disc_serial: &disc_serial,
                         status_msg: status_msg.as_deref(),
                         muted: mixer.muted,
@@ -1487,7 +1696,7 @@ fn run_game(
                     &parts,
                     false,
                     |hud| {
-                        draw_race_hud(hud, dw, dh, sess, pause_sel, mixer.muted, bgm_label.as_deref());
+                        draw_race_hud(hud, dw, dh, sess, pause_sel, mixer.muted, bgm_label.as_deref(), zh);
                         if let Some(p) = &perf_opt {
                             draw_perf_overlay(hud, dw, dh, p);
                         }
@@ -1595,10 +1804,20 @@ fn run_test_drive(
     source: &AssetSource,
     pack_v2: Option<&PackV2Reader>,
     catalog: &SimCatalog,
+    specdb: Option<&SpecDatabase>,
     cfg: &AppArgs,
     out_dir: &Path,
 ) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let zh = cfg.lang.resolve_zh();
+    if let Some(db) = specdb {
+        println!(
+            "SpecDB decoded: {} cars, {} courses (lang={})",
+            db.cars.len(),
+            db.courses.len(),
+            if zh { "zh" } else { "en" }
+        );
+    }
     let car_idx = cfg
         .car
         .as_ref()
@@ -1650,26 +1869,45 @@ fn run_test_drive(
         car0.paint_preview_rgb()
     );
     let paint_count = car0.paint_count();
-    let specs0 = CarSpecs::derive(car0.name(), car0.bounds(), w0);
+    let specs0 = resolve_car_specs(specdb, car0.name(), car0.bounds(), w0);
+    let cid0 = &catalog.cars[car_idx];
+    let course_label0 = course_display_name(specdb, &catalog.courses[course_idx], zh);
+    let eng_sum0 = specdb.and_then(|db| db.format_engine_summary(cid0));
+    println!(
+        "  Spec: name=\"{}\" db={} {}PS {:.0}Nm {:.0}kg {} {}-spd",
+        car_display_name(specdb, cid0, zh, false),
+        specs0.from_db,
+        specs0.horsepower_ps(),
+        specs0.peak_torque_nm,
+        specs0.mass_kg,
+        specs0.drivetrain.label(),
+        specs0.max_gear()
+    );
     let h0 = car0.upload(&mut renderer, pack_v2);
     let (view, proj, eye, cars) = showroom_frame_params(h0, car0.bounds(), std::f32::consts::PI - 0.62, aspect);
     let ui0 = ShowroomUiState {
+        zh,
         selected_row: SHOWROOM_ROWS - 1,
         mode: RaceMode::ArcadeRace,
-        car_id: &catalog.cars[car_idx],
+        car_id: cid0,
+        car_name: car_display_name(specdb, cid0, zh, false),
+        car_short_name: car_display_name(specdb, cid0, zh, true),
         car_index: car_idx,
         car_count: catalog.cars.len(),
         paint_index: 0,
         paint_count,
+        paint_name: specdb.and_then(|db| db.paint_name(cid0, 0, zh)),
         paint_rgb: car0.paint_preview_rgb(),
-        course_id: &catalog.courses[course_idx],
+        course_name: &course_label0,
         course_index: course_idx,
         course_count: catalog.courses.len(),
         laps: 3,
         auto_tx: true,
+        difficulty: cfg.difficulty,
+        abs_enabled: cfg.abs_enabled,
+        tcs_enabled: cfg.tcs_enabled,
         specs: specs0,
-        wheelbase_m: (w0.rear_z - w0.front_z).abs(),
-        track_m: w0.half_track * 2.0,
+        engine_summary: eng_sum0.as_deref(),
         disc_serial: source.disc_info().and_then(|d| d.boot_serial.as_deref()).unwrap_or("LOCAL"),
         status_msg: None,
         muted: false,
@@ -1682,11 +1920,18 @@ fn run_test_drive(
     // 2. Alternate factory paint color (Pat0).
     let alt_paint = if paint_count > 1 { 2 % paint_count } else { 0 };
     let car1 = load_car_any(source, pack_v2, catalog, &catalog.cars[car_idx], alt_paint, false)?;
-    println!("Car {} paint {}: swatch={:?}", car1.name(), alt_paint, car1.paint_preview_rgb());
+    println!(
+        "Car {} paint {}: name={:?} swatch={:?}",
+        car1.name(),
+        alt_paint,
+        specdb.and_then(|db| db.paint_name(cid0, alt_paint, zh)),
+        car1.paint_preview_rgb()
+    );
     let h1 = car1.upload(&mut renderer, pack_v2);
     let (view1, proj1, eye1, cars1) = showroom_frame_params(h1, car1.bounds(), std::f32::consts::PI + 0.55, aspect);
     let mut ui1 = ui0;
     ui1.paint_index = alt_paint;
+    ui1.paint_name = specdb.and_then(|db| db.paint_name(cid0, alt_paint, zh));
     ui1.paint_rgb = car1.paint_preview_rgb();
     ui1.selected_row = 2;
     renderer.render_race_to_ppm(w, h, view1, proj1, eye1, &cars1, &[], true, &out_dir.join("02_paint.ppm"), |hud| {
@@ -1700,13 +1945,18 @@ fn run_test_drive(
         source,
         pack_v2,
         catalog,
+        specdb,
         &mut renderer,
         car_idx,
         cfg.paint,
         course_id,
         RaceMode::ArcadeRace,
+        cfg.difficulty,
         3,
         true,
+        cfg.abs_enabled,
+        cfg.tcs_enabled,
+        zh,
         false,
         false,
     )?;
@@ -1728,7 +1978,7 @@ fn run_test_drive(
         &rp,
         false,
         &out_dir.join("03_grid.ppm"),
-        |hud| draw_race_hud(hud, w, h, &sess, 0, false, None),
+        |hud| draw_race_hud(hud, w, h, &sess, 0, false, None, zh),
     )?;
 
     // 4. Advance past countdown and accelerate for 5 seconds along the centerline.
@@ -1797,7 +2047,7 @@ fn run_test_drive(
         &rp,
         false,
         &out_dir.join("04_chase_driving.ppm"),
-        |hud| draw_race_hud(hud, w, h, &sess, 0, false, None),
+        |hud| draw_race_hud(hud, w, h, &sess, 0, false, None, zh),
     )?;
 
     // 5. Hood camera capture.
@@ -1815,7 +2065,7 @@ fn run_test_drive(
         &rp,
         false,
         &out_dir.join("05_hood_driving.ppm"),
-        |hud| draw_race_hud(hud, w, h, &sess, 0, false, None),
+        |hud| draw_race_hud(hud, w, h, &sess, 0, false, None, zh),
     )?;
 
     // 6. Drive another 5s with Chase cam (braking/cornering into turn 1) + Pause overlay.
@@ -1858,7 +2108,7 @@ fn run_test_drive(
         &rp,
         false,
         &out_dir.join("06_cornering.ppm"),
-        |hud| draw_race_hud(hud, w, h, &sess, 0, false, None),
+        |hud| draw_race_hud(hud, w, h, &sess, 0, false, None, zh),
     )?;
 
     sess.phase = RacePhase::Paused;
@@ -1873,7 +2123,7 @@ fn run_test_drive(
         &rp,
         false,
         &out_dir.join("07_pause.ppm"),
-        |hud| draw_race_hud(hud, w, h, &sess, 1, false, None),
+        |hud| draw_race_hud(hud, w, h, &sess, 1, false, None, zh),
     )?;
 
     // Also verify decoding a real `.ads` BGM file if available.
@@ -1898,9 +2148,11 @@ fn run_bench(
     source: &AssetSource,
     pack_v2: Option<&PackV2Reader>,
     catalog: &SimCatalog,
+    specdb: Option<&SpecDatabase>,
     cfg: &AppArgs,
     frames: usize,
 ) -> Result<(), String> {
+    let zh = cfg.lang.resolve_zh();
     if catalog.cars.is_empty() || catalog.courses.is_empty() {
         return Err("dataset must contain at least one car and one course".to_string());
     }
@@ -1945,13 +2197,18 @@ fn run_bench(
         source,
         pack_v2,
         catalog,
+        specdb,
         &mut renderer,
         car_idx,
         cfg.paint,
         course_id,
         RaceMode::ArcadeRace,
+        cfg.difficulty,
         3,
         true,
+        cfg.abs_enabled,
+        cfg.tcs_enabled,
+        zh,
         true,
         cfg.prefer_lod,
     )?;
@@ -2002,7 +2259,7 @@ fn run_bench(
             &rc,
             &rp,
             false,
-            |hud| draw_race_hud(hud, dw, dh, &sess, 0, true, None),
+            |hud| draw_race_hud(hud, dw, dh, &sess, 0, true, None, zh),
         );
         win.swap();
     }
@@ -2039,7 +2296,7 @@ fn run_bench(
             &rc,
             &rp,
             false,
-            |hud| draw_race_hud(hud, dw, dh, &sess, 0, true, None),
+            |hud| draw_race_hud(hud, dw, dh, &sess, 0, true, None, zh),
         );
         let cpu_t = ft.elapsed().as_secs_f64() * 1000.0;
         win.swap();
@@ -2348,7 +2605,7 @@ fn print_scene_stats(scene: &SceneMesh) {
     );
 }
 
-fn print_info(source: &AssetSource, catalog: &SimCatalog) {
+fn print_info(source: &AssetSource, catalog: &SimCatalog, specdb: Option<&SpecDatabase>) {
     if let Some(d) = source.disc_info() {
         println!(
             "ISO: {} ({:.3} GiB, {} sectors)",
@@ -2389,6 +2646,13 @@ fn print_info(source: &AssetSource, catalog: &SimCatalog) {
         println!(
             "SpecDB: {} | GENERIC_CAR={} COURSE={} rtext={:?}",
             dir, catalog.specdb_cars.len(), catalog.specdb_courses.len(), catalog.rtext_files
+        );
+    }
+    if let Some(db) = specdb {
+        println!(
+            "SpecDB decoded: {} cars, {} localized courses",
+            db.cars.len(),
+            db.courses.len()
         );
     }
     let mut by_top: BTreeMap<&str, (usize, u64, u64)> = BTreeMap::new();

@@ -1,45 +1,118 @@
-//! Racing HUD (tachometer, speedometer, minimap, lap timer, countdown, pause,
-//! standings) and interactive Showroom frontend rendered via `Hud2D`.
+//! Racing HUD (tachometer, speedometer, minimap, lap timer, assist pills,
+//! countdown, pause, standings) and interactive Showroom frontend rendered via `Hud2D`.
+
+use std::env;
 
 use opengt4_formats::runway::SurfaceKind;
 use opengt4_gfx::Hud2D;
 use opengt4_sim::physics::CarSpecs;
-use opengt4_sim::race::{format_lap_time, ordinal, RaceMode, RacePhase, RaceSession};
+use opengt4_sim::race::{
+    format_lap_time, ordinal, AiDifficulty, RaceMode, RacePhase, RaceSession,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiLang {
+    #[default]
+    Auto,
+    En,
+    Zh,
+}
+
+impl UiLang {
+    pub fn resolve_zh(self) -> bool {
+        match self {
+            Self::En => false,
+            Self::Zh => true,
+            Self::Auto => ["GIZLET_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+                .iter()
+                .filter_map(|k| env::var(k).ok())
+                .any(|v| v.to_ascii_lowercase().starts_with("zh")),
+        }
+    }
+}
 
 pub struct ShowroomUiState<'a> {
+    pub zh: bool,
     pub selected_row: usize,
     pub mode: RaceMode,
     pub car_id: &'a str,
+    pub car_name: &'a str,
+    pub car_short_name: &'a str,
     pub car_index: usize,
     pub car_count: usize,
     pub paint_index: usize,
     pub paint_count: usize,
+    pub paint_name: Option<&'a str>,
     pub paint_rgb: [f32; 3],
-    pub course_id: &'a str,
+    pub course_name: &'a str,
     pub course_index: usize,
     pub course_count: usize,
     pub laps: u32,
     pub auto_tx: bool,
+    pub difficulty: AiDifficulty,
+    pub abs_enabled: bool,
+    pub tcs_enabled: bool,
     pub specs: CarSpecs,
-    pub wheelbase_m: f32,
-    pub track_m: f32,
+    pub engine_summary: Option<&'a str>,
     pub disc_serial: &'a str,
     pub status_msg: Option<&'a str>,
     pub muted: bool,
 }
 
-pub const SHOWROOM_ROWS: usize = 7;
-pub const PAUSE_ITEMS: &[&str] = &[
-    "RESUME",
-    "RESTART RACE",
-    "TOGGLE GEARBOX (AT/MT)",
-    "TOGGLE AUDIO",
-    "NEXT BGM TRACK",
-    "BACK TO SHOWROOM",
-    "QUIT",
-];
+pub const SHOWROOM_ROWS: usize = 9;
+pub const PAUSE_ITEM_COUNT: usize = 9;
+
+#[inline]
+fn tr<'a>(zh: bool, en: &'a str, cn: &'a str) -> &'a str {
+    if zh { cn } else { en }
+}
+
+fn mode_label(mode: RaceMode, zh: bool) -> &'static str {
+    match (mode, zh) {
+        (RaceMode::ArcadeRace, false) => "ARCADE RACE (6 CARS)",
+        (RaceMode::ArcadeRace, true) => "街机竞速 (6 车)",
+        (RaceMode::TimeTrial, false) => "TIME TRIAL",
+        (RaceMode::TimeTrial, true) => "计时挑战",
+        (RaceMode::FreeRun, false) => "FREE RUN",
+        (RaceMode::FreeRun, true) => "自由驾驶",
+    }
+}
+
+fn difficulty_label(d: AiDifficulty, zh: bool) -> &'static str {
+    match (d, zh) {
+        (AiDifficulty::Easy, false) => "EASY",
+        (AiDifficulty::Easy, true) => "简单",
+        (AiDifficulty::Normal, false) => "NORMAL",
+        (AiDifficulty::Normal, true) => "普通",
+        (AiDifficulty::Hard, false) => "HARD",
+        (AiDifficulty::Hard, true) => "困难",
+    }
+}
+
+fn assists_label(tcs: bool, abs: bool, zh: bool) -> &'static str {
+    match (tcs, abs, zh) {
+        (true, true, _) => "TCS + ABS",
+        (true, false, _) => "TCS",
+        (false, true, _) => "ABS",
+        (false, false, false) => "OFF (PRO)",
+        (false, false, true) => "关闭 (拟真)",
+    }
+}
+
+fn cam_label(race: &RaceSession, zh: bool) -> &'static str {
+    if !zh {
+        return race.camera.mode.label();
+    }
+    match race.camera.mode {
+        opengt4_sim::race::RaceCameraMode::Chase => "追尾",
+        opengt4_sim::race::RaceCameraMode::ChaseFar => "远景",
+        opengt4_sim::race::RaceCameraMode::Hood => "机盖",
+        opengt4_sim::race::RaceCameraMode::Bumper => "车头",
+    }
+}
 
 pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_>) {
+    let zh = st.zh;
     let fw = w as f32;
     let fh = h as f32;
     let s = (fh / 720.0).clamp(0.62, 1.5);
@@ -49,67 +122,92 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
         0.0,
         0.0,
         fw,
-        78.0 * s,
+        74.0 * s,
         [0.03, 0.05, 0.10, 0.88],
         [0.03, 0.05, 0.10, 0.0],
     );
-    hud.rect(28.0 * s, 22.0 * s, 6.0 * s, 32.0 * s, [0.16, 0.56, 0.98, 1.0]);
-    hud.text_shadow("OPENGT4", 44.0 * s, 20.0 * s, 4.0 * s, [0.96, 0.98, 1.0, 1.0]);
-    hud.text_shadow(
-        "CLEAN-ROOM RACING ENGINE",
-        228.0 * s,
-        30.0 * s,
-        1.8 * s,
-        [0.64, 0.78, 0.96, 0.95],
-    );
-    let badge = format!(
-        "{}  |  {} CARS  |  {} COURSES",
-        st.disc_serial, st.car_count, st.course_count
-    );
-    hud.text_right(&badge, fw - 28.0 * s, 28.0 * s, 1.7 * s, [0.76, 0.82, 0.90, 0.9]);
+    hud.rect(28.0 * s, 20.0 * s, 6.0 * s, 32.0 * s, [0.16, 0.56, 0.98, 1.0]);
+    hud.text_shadow("OPENGT4", 44.0 * s, 18.0 * s, 3.8 * s, [0.96, 0.98, 1.0, 1.0]);
+    if fw >= 700.0 {
+        hud.text_shadow(
+            tr(zh, "CLEAN-ROOM RACING ENGINE", "纯净开源竞速引擎"),
+            224.0 * s,
+            28.0 * s,
+            1.75 * s,
+            [0.64, 0.78, 0.96, 0.95],
+        );
+    }
+    let badge = if zh {
+        format!("{}  |  {} 车  |  {} 赛道", st.disc_serial, st.car_count, st.course_count)
+    } else {
+        format!("{}  |  {} CARS  |  {} COURSES", st.disc_serial, st.car_count, st.course_count)
+    };
+    hud.text_right(&badge, fw - 28.0 * s, 26.0 * s, 1.65 * s, [0.76, 0.82, 0.90, 0.9]);
 
-    // Left selector card.
-    let px = 28.0 * s;
-    let py = 112.0 * s;
-    let pw = 405.0 * s;
-    let row_h = 52.0 * s;
-    let ph = row_h * SHOWROOM_ROWS as f32 + 32.0 * s;
+    // Left selector card (9 rows, sized cleanly for 640x480 and 1280x720).
+    let px = 26.0 * s;
+    let py = 92.0 * s;
+    let pw = 404.0 * s;
+    let row_h = 49.0 * s;
+    let ph = row_h * SHOWROOM_ROWS as f32 + 24.0 * s;
     hud.rect(px, py, pw, ph, [0.05, 0.08, 0.14, 0.82]);
     hud.rect_outline(px, py, pw, ph, 1.5, [0.24, 0.44, 0.72, 0.65]);
     hud.rect(px, py, pw, 4.0 * s, [0.16, 0.56, 0.98, 1.0]);
 
-    let mode_val = st.mode.label().to_string();
-    let car_val = format!("{} ({}/{})", st.car_id, st.car_index + 1, st.car_count);
-    let paint_val = format!("COLOR {} / {}", st.paint_index + 1, st.paint_count.max(1));
+    let mode_val = mode_label(st.mode, zh).to_string();
+    let car_val = if st.car_short_name != st.car_id {
+        format!("{} ({}/{})", st.car_short_name, st.car_index + 1, st.car_count)
+    } else {
+        format!("{} ({}/{})", st.car_id, st.car_index + 1, st.car_count)
+    };
+    let paint_val = match st.paint_name {
+        Some(name) if !name.is_empty() => {
+            format!("{name} ({}/{})", st.paint_index + 1, st.paint_count.max(1))
+        }
+        _ => format!(
+            "{} {} / {}",
+            tr(zh, "COLOR", "漆色"),
+            st.paint_index + 1,
+            st.paint_count.max(1)
+        ),
+    };
     let course_val = format!(
         "{} ({}/{})",
-        st.course_id,
+        st.course_name,
         st.course_index + 1,
         st.course_count.max(1)
     );
     let laps_val = if st.mode == RaceMode::ArcadeRace {
-        format!("{} LAPS", st.laps)
+        if zh {
+            format!("{} 圈", st.laps)
+        } else {
+            format!("{} LAPS", st.laps)
+        }
     } else {
-        "OPEN".to_string()
+        tr(zh, "OPEN", "不限").to_string()
     };
     let tx_val = if st.auto_tx {
-        "AUTO (AT)".to_string()
+        tr(zh, "AUTO (AT)", "自动 (AT)").to_string()
     } else {
-        "MANUAL (MT)".to_string()
+        tr(zh, "MANUAL (MT)", "手动 (MT)").to_string()
     };
+    let diff_val = difficulty_label(st.difficulty, zh).to_string();
+    let assists_val = assists_label(st.tcs_enabled, st.abs_enabled, zh).to_string();
 
     let rows: [(&str, String, bool); SHOWROOM_ROWS] = [
-        ("MODE", mode_val, false),
-        ("CAR", car_val, false),
-        ("PAINT", paint_val, true),
-        ("COURSE", course_val, false),
-        ("LAPS", laps_val, false),
-        ("GEARBOX", tx_val, false),
-        ("START RACE", String::new(), false),
+        (tr(zh, "MODE", "模式"), mode_val, false),
+        (tr(zh, "CAR", "车辆"), car_val, false),
+        (tr(zh, "PAINT", "车漆"), paint_val, true),
+        (tr(zh, "COURSE", "赛道"), course_val, false),
+        (tr(zh, "LAPS", "圈数"), laps_val, false),
+        (tr(zh, "GEARBOX", "变速箱"), tx_val, false),
+        (tr(zh, "AI LEVEL", "难度"), diff_val, false),
+        (tr(zh, "ASSISTS", "辅助"), assists_val, false),
+        (tr(zh, "START RACE", "开始比赛"), String::new(), false),
     ];
 
     for (i, (label, val, is_paint)) in rows.iter().enumerate() {
-        let ry = py + 16.0 * s + i as f32 * row_h;
+        let ry = py + 12.0 * s + i as f32 * row_h;
         let sel = i == st.selected_row;
         let is_start = i == SHOWROOM_ROWS - 1;
         if is_start {
@@ -118,72 +216,87 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
             } else {
                 [0.10, 0.30, 0.56, 0.85]
             };
-            hud.rect(px + 14.0 * s, ry + 6.0 * s, pw - 28.0 * s, row_h - 10.0 * s, bg);
+            hud.rect(px + 14.0 * s, ry + 5.0 * s, pw - 28.0 * s, row_h - 8.0 * s, bg);
             if sel {
                 hud.rect_outline(
                     px + 14.0 * s,
-                    ry + 6.0 * s,
+                    ry + 5.0 * s,
                     pw - 28.0 * s,
-                    row_h - 10.0 * s,
+                    row_h - 8.0 * s,
                     2.0,
                     [0.95, 0.98, 1.0, 1.0],
                 );
             }
             hud.text_center(
-                ">> START RACE <<",
+                tr(zh, ">> START RACE <<", ">> 开始比赛 <<"),
                 px + pw * 0.5,
-                ry + 18.0 * s,
-                2.5 * s,
+                ry + 15.0 * s,
+                2.3 * s,
                 [1.0, 1.0, 1.0, 1.0],
             );
             continue;
         }
 
         if sel {
-            hud.rect(px + 8.0 * s, ry + 2.0 * s, pw - 16.0 * s, row_h - 4.0 * s, [0.14, 0.32, 0.56, 0.72]);
-            hud.rect(px + 8.0 * s, ry + 2.0 * s, 4.0 * s, row_h - 4.0 * s, [0.28, 0.72, 1.0, 1.0]);
+            hud.rect(
+                px + 8.0 * s,
+                ry + 2.0 * s,
+                pw - 16.0 * s,
+                row_h - 4.0 * s,
+                [0.14, 0.32, 0.56, 0.72],
+            );
+            hud.rect(
+                px + 8.0 * s,
+                ry + 2.0 * s,
+                4.0 * s,
+                row_h - 4.0 * s,
+                [0.28, 0.72, 1.0, 1.0],
+            );
         }
         hud.text_shadow(
             label,
-            px + 22.0 * s,
-            ry + 11.0 * s,
-            1.4 * s,
+            px + 20.0 * s,
+            ry + 6.0 * s,
+            1.22 * s,
             if sel {
                 [0.62, 0.84, 1.0, 1.0]
             } else {
                 [0.56, 0.64, 0.74, 0.9]
             },
         );
-        let disp = if sel {
-            format!("< {val} >")
-        } else {
-            val.clone()
-        };
         let tx = if *is_paint {
             hud.rect(
-                px + 22.0 * s,
-                ry + 28.0 * s,
-                22.0 * s,
-                14.0 * s,
+                px + 20.0 * s,
+                ry + 25.0 * s,
+                20.0 * s,
+                13.0 * s,
                 [st.paint_rgb[0], st.paint_rgb[1], st.paint_rgb[2], 1.0],
             );
             hud.rect_outline(
-                px + 22.0 * s,
-                ry + 28.0 * s,
-                22.0 * s,
-                14.0 * s,
+                px + 20.0 * s,
+                ry + 25.0 * s,
+                20.0 * s,
+                13.0 * s,
                 1.0,
                 [1.0, 1.0, 1.0, 0.85],
             );
-            px + 52.0 * s
+            px + 48.0 * s
         } else {
-            px + 22.0 * s
+            px + 20.0 * s
+        };
+        let val_scale = 1.60 * s;
+        let max_val_w = (px + pw - tx - 18.0 * s).max(60.0);
+        let disp = if sel {
+            let inner = hud.truncate_text(val, val_scale, (max_val_w - 28.0 * s).max(40.0));
+            format!("< {inner} >")
+        } else {
+            hud.truncate_text(val, val_scale, max_val_w)
         };
         hud.text_shadow(
             &disp,
             tx,
-            ry + 28.0 * s,
-            1.85 * s,
+            ry + 25.0 * s,
+            val_scale,
             if sel {
                 [1.0, 1.0, 1.0, 1.0]
             } else {
@@ -193,50 +306,97 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
     }
 
     // Right compact vehicle spec card.
-    let sw = 248.0 * s;
-    let sh = 202.0 * s;
-    let sx = fw - sw - 28.0 * s;
-    let sy = 112.0 * s;
-    hud.rect(sx, sy, sw, sh, [0.05, 0.08, 0.14, 0.76]);
-    hud.rect_outline(sx, sy, sw, sh, 1.5, [0.24, 0.44, 0.72, 0.5]);
-    hud.text_shadow("EST. SPECS", sx + 14.0 * s, sy + 12.0 * s, 1.8 * s, [0.62, 0.84, 1.0, 1.0]);
+    let sw = 272.0 * s;
+    let sh = 206.0 * s;
+    let sx = fw - sw - 26.0 * s;
+    let sy = 92.0 * s;
+    hud.rect(sx, sy, sw, sh, [0.05, 0.08, 0.14, 0.78]);
+    hud.rect_outline(sx, sy, sw, sh, 1.5, [0.24, 0.44, 0.72, 0.55]);
+    let spec_hdr = if st.specs.from_db {
+        tr(zh, "SPECS (DB)", "原厂参数")
+    } else {
+        tr(zh, "EST. SPECS", "估算参数")
+    };
+    hud.text_shadow(
+        spec_hdr,
+        sx + 14.0 * s,
+        sy + 11.0 * s,
+        1.7 * s,
+        if st.specs.from_db {
+            [0.42, 0.92, 0.62, 1.0]
+        } else {
+            [0.62, 0.84, 1.0, 1.0]
+        },
+    );
     hud.rect(sx + 14.0 * s, sy + 30.0 * s, sw - 28.0 * s, 1.5, [0.24, 0.44, 0.72, 0.55]);
 
+    let eng_val = match st.engine_summary {
+        Some(sum) if !sum.is_empty() => sum.to_string(),
+        _ => format!("{} CYL", st.specs.cylinders),
+    };
+    let gear_val = if zh {
+        format!("{} 挡", st.specs.max_gear())
+    } else {
+        format!("{}-SPD", st.specs.max_gear())
+    };
     let spec_rows = [
-        ("POWER", format!("{} PS", st.specs.horsepower_ps())),
-        ("TORQUE", format!("{} NM", st.specs.peak_torque_nm.round() as u32)),
-        ("WEIGHT", format!("{} KG", st.specs.mass_kg.round() as u32)),
-        ("DRIVE", st.specs.drivetrain.label().to_string()),
-        ("ENGINE", format!("{} CYL / {} RPM", st.specs.cylinders, st.specs.redline_rpm as u32)),
-        ("WHEELBASE", format!("{:.2} M", st.wheelbase_m)),
-        ("TRACK", format!("{:.2} M", st.track_m)),
+        (tr(zh, "POWER", "马力"), format!("{} PS", st.specs.horsepower_ps())),
+        (tr(zh, "TORQUE", "扭矩"), format!("{} NM", st.specs.peak_torque_nm.round() as u32)),
+        (tr(zh, "WEIGHT", "车重"), format!("{} KG", st.specs.mass_kg.round() as u32)),
+        (tr(zh, "DRIVE", "驱动"), st.specs.drivetrain.label().to_string()),
+        (tr(zh, "ENGINE", "引擎"), eng_val),
+        (tr(zh, "GEARS", "挡位"), gear_val),
+        (tr(zh, "REDLINE", "红线"), format!("{} RPM", st.specs.redline_rpm.round() as u32)),
     ];
     for (i, (k, v)) in spec_rows.iter().enumerate() {
         let ry = sy + 42.0 * s + i as f32 * 22.0 * s;
-        hud.text_shadow(k, sx + 14.0 * s, ry, 1.45 * s, [0.60, 0.68, 0.78, 0.92]);
-        hud.text_right(v, sx + sw - 14.0 * s, ry, 1.5 * s, [0.95, 0.97, 1.0, 1.0]);
+        hud.text_shadow(k, sx + 14.0 * s, ry, 1.4 * s, [0.60, 0.68, 0.78, 0.92]);
+        let fit = hud.truncate_text(v, 1.45 * s, sw - 102.0 * s);
+        hud.text_right(&fit, sx + sw - 14.0 * s, ry, 1.45 * s, [0.95, 0.97, 1.0, 1.0]);
     }
 
+    // Bottom-right full vehicle name header (when no error toast is active).
     if let Some(msg) = st.status_msg {
+        let mw = (440.0 * s).min(fw - 40.0 * s);
         hud.rect(
-            fw * 0.5 - 220.0 * s,
-            fh - 92.0 * s,
-            440.0 * s,
+            (fw - mw) * 0.5,
+            fh - 90.0 * s,
+            mw,
             34.0 * s,
-            [0.08, 0.22, 0.42, 0.92],
+            [0.42, 0.12, 0.12, 0.92],
         );
-        hud.text_center(msg, fw * 0.5, fh - 81.0 * s, 1.8 * s, [1.0, 1.0, 1.0, 1.0]);
+        let fit = hud.truncate_text(msg, 1.7 * s, mw - 20.0 * s);
+        hud.text_center(&fit, fw * 0.5, fh - 79.0 * s, 1.7 * s, [1.0, 1.0, 1.0, 1.0]);
+    } else if !st.car_name.is_empty() {
+        let max_title_w = (fw - (px + pw) - 52.0 * s).max(160.0);
+        let title_fit = hud.truncate_text(st.car_name, 2.0 * s, max_title_w);
+        hud.text_right(
+            &title_fit,
+            fw - 28.0 * s,
+            fh - 78.0 * s,
+            2.0 * s,
+            [0.98, 0.99, 1.0, 0.96],
+        );
     }
 
     // Bottom hint bar.
-    hud.rect(0.0, fh - 38.0 * s, fw, 38.0 * s, [0.02, 0.04, 0.08, 0.82]);
-    let audio_lbl = if st.muted { "M: UNMUTE" } else { "M: MUTE" };
-    let hint = format!(
-        "UP/DOWN: SELECT   LEFT/RIGHT: CHANGE (SHIFT: x10)   ENTER/A: START   {audio_lbl}   ESC: QUIT"
-    );
-    hud.text_center(&hint, fw * 0.5, fh - 25.0 * s, 1.45 * s, [0.74, 0.80, 0.88, 0.92]);
+    hud.rect(0.0, fh - 36.0 * s, fw, 36.0 * s, [0.02, 0.04, 0.08, 0.84]);
+    let hint_raw = if zh {
+        format!(
+            "方向: 选择/切换   确认/A: 开始   M: {}   ESC: 退出",
+            if st.muted { "取消静音" } else { "静音" }
+        )
+    } else {
+        format!(
+            "UP/DN: SELECT  L/R: CHANGE  ENTER/A: START  M: {}  ESC: QUIT",
+            if st.muted { "UNMUTE" } else { "MUTE" }
+        )
+    };
+    let hint = hud.truncate_text(&hint_raw, 1.4 * s, fw - 24.0 * s);
+    hud.text_center(&hint, fw * 0.5, fh - 24.0 * s, 1.4 * s, [0.74, 0.80, 0.88, 0.92]);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_race_hud(
     hud: &mut Hud2D,
     w: i32,
@@ -245,6 +405,7 @@ pub fn draw_race_hud(
     pause_sel: usize,
     muted: bool,
     bgm_label: Option<&str>,
+    zh: bool,
 ) {
     let fw = w as f32;
     let fh = h as f32;
@@ -255,24 +416,34 @@ pub fn draw_race_hud(
     // Top-left: Position + Lap + Course.
     let tl_x = 22.0 * s;
     let tl_y = 18.0 * s;
-    hud.rect(tl_x, tl_y, 248.0 * s, 84.0 * s, [0.04, 0.06, 0.11, 0.72]);
+    let tl_w = 264.0 * s;
+    hud.rect(tl_x, tl_y, tl_w, 84.0 * s, [0.04, 0.06, 0.11, 0.72]);
     hud.rect(tl_x, tl_y, 5.0 * s, 84.0 * s, [0.18, 0.62, 0.98, 1.0]);
     if race.mode == RaceMode::ArcadeRace {
-        hud.text_shadow("POS", tl_x + 14.0 * s, tl_y + 10.0 * s, 1.5 * s, [0.64, 0.74, 0.86, 0.95]);
-        let pos_s = format!("{}/{}", ordinal(p.rank), race.racers.len());
-        hud.text_shadow(&pos_s, tl_x + 14.0 * s, tl_y + 28.0 * s, 3.3 * s, [1.0, 0.88, 0.30, 1.0]);
+        hud.text_shadow(tr(zh, "POS", "名次"), tl_x + 14.0 * s, tl_y + 10.0 * s, 1.45 * s, [0.64, 0.74, 0.86, 0.95]);
+        let pos_s = if zh {
+            format!("{}/{}", p.rank, race.racers.len())
+        } else {
+            format!("{}/{}", ordinal(p.rank), race.racers.len())
+        };
+        hud.text_shadow(&pos_s, tl_x + 14.0 * s, tl_y + 28.0 * s, 3.2 * s, [1.0, 0.88, 0.30, 1.0]);
 
-        hud.text_shadow("LAP", tl_x + 146.0 * s, tl_y + 10.0 * s, 1.5 * s, [0.64, 0.74, 0.86, 0.95]);
+        hud.text_shadow(tr(zh, "LAP", "圈数"), tl_x + 150.0 * s, tl_y + 10.0 * s, 1.45 * s, [0.64, 0.74, 0.86, 0.95]);
         let lap_disp = p.lap.min(race.total_laps);
         let lap_s = format!("{}/{}", lap_disp, race.total_laps);
-        hud.text_shadow(&lap_s, tl_x + 146.0 * s, tl_y + 28.0 * s, 3.3 * s, [0.98, 0.99, 1.0, 1.0]);
+        hud.text_shadow(&lap_s, tl_x + 150.0 * s, tl_y + 28.0 * s, 3.2 * s, [0.98, 0.99, 1.0, 1.0]);
     } else {
-        hud.text_shadow(race.mode.label(), tl_x + 14.0 * s, tl_y + 12.0 * s, 1.5 * s, [0.64, 0.78, 0.96, 1.0]);
-        let lap_s = format!("LAP {}", p.lap);
-        hud.text_shadow(&lap_s, tl_x + 14.0 * s, tl_y + 32.0 * s, 3.0 * s, [0.98, 0.99, 1.0, 1.0]);
+        hud.text_shadow(mode_label(race.mode, zh), tl_x + 14.0 * s, tl_y + 12.0 * s, 1.45 * s, [0.64, 0.78, 0.96, 1.0]);
+        let lap_s = if zh {
+            format!("第 {} 圈", p.lap)
+        } else {
+            format!("LAP {}", p.lap)
+        };
+        hud.text_shadow(&lap_s, tl_x + 14.0 * s, tl_y + 32.0 * s, 2.9 * s, [0.98, 0.99, 1.0, 1.0]);
     }
-    let crs_line = format!("{}  ({:.2} KM)", race.course_id, race.runway.track_length / 1000.0);
-    hud.text_shadow(&crs_line, tl_x + 14.0 * s, tl_y + 62.0 * s, 1.35 * s, [0.72, 0.80, 0.90, 0.9]);
+    let crs_raw = format!("{} ({:.2} KM)", race.course_name, race.runway.track_length / 1000.0);
+    let crs_line = hud.truncate_text(&crs_raw, 1.3 * s, tl_w - 24.0 * s);
+    hud.text_shadow(&crs_line, tl_x + 14.0 * s, tl_y + 62.0 * s, 1.3 * s, [0.72, 0.80, 0.90, 0.9]);
 
     // Top-right: Timers + camera/gearbox badge.
     let tr_w = 248.0 * s;
@@ -280,7 +451,7 @@ pub fn draw_race_hud(
     let tr_y = 18.0 * s;
     hud.rect(tr_x, tr_y, tr_w, 84.0 * s, [0.04, 0.06, 0.11, 0.72]);
     hud.rect(tr_x + tr_w - 5.0 * s, tr_y, 5.0 * s, 84.0 * s, [0.18, 0.62, 0.98, 1.0]);
-    hud.text_shadow("TIME", tr_x + 14.0 * s, tr_y + 12.0 * s, 1.45 * s, [0.64, 0.74, 0.86, 0.95]);
+    hud.text_shadow(tr(zh, "TIME", "本圈"), tr_x + 14.0 * s, tr_y + 12.0 * s, 1.4 * s, [0.64, 0.74, 0.86, 0.95]);
     hud.text_right(
         &format_lap_time(p.lap_time),
         tr_x + tr_w - 14.0 * s,
@@ -288,7 +459,7 @@ pub fn draw_race_hud(
         2.3 * s,
         [1.0, 1.0, 1.0, 1.0],
     );
-    hud.text_shadow("BEST", tr_x + 14.0 * s, tr_y + 38.0 * s, 1.45 * s, [0.64, 0.74, 0.86, 0.95]);
+    hud.text_shadow(tr(zh, "BEST", "最快"), tr_x + 14.0 * s, tr_y + 38.0 * s, 1.4 * s, [0.64, 0.74, 0.86, 0.95]);
     let best_s = p
         .best_lap
         .map(format_lap_time)
@@ -301,12 +472,12 @@ pub fn draw_race_hud(
         [0.42, 0.92, 0.56, 1.0],
     );
     let meta = format!(
-        "{}  |  {}  |  {}",
-        race.camera.mode.label(),
+        "{} | {} | {}",
+        cam_label(race, zh),
         if st.auto_transmission { "AT" } else { "MT" },
-        if muted { "MUTE" } else { "SFX" }
+        if muted { tr(zh, "MUTE", "静音") } else { "SFX" }
     );
-    hud.text_right(&meta, tr_x + tr_w - 14.0 * s, tr_y + 62.0 * s, 1.3 * s, [0.72, 0.80, 0.90, 0.9]);
+    hud.text_right(&meta, tr_x + tr_w - 14.0 * s, tr_y + 62.0 * s, 1.28 * s, [0.72, 0.80, 0.90, 0.9]);
 
     if let Some(track) = bgm_label {
         if !muted {
@@ -315,43 +486,52 @@ pub fn draw_race_hud(
     }
 
     // Mid-left: 2D track minimap from RNW4 ribbon.
-    draw_minimap(hud, 22.0 * s, 120.0 * s, 168.0 * s, race);
+    draw_minimap(hud, 22.0 * s, 118.0 * s, 162.0 * s, race);
 
-    // Bottom-left: Surface pill + controls.
-    let (surf_txt, surf_col) = match st.surface {
-        SurfaceKind::Asphalt => ("ASPHALT", [0.35, 0.82, 0.52, 0.95]),
-        SurfaceKind::Curb => ("CURB", [0.98, 0.74, 0.22, 0.95]),
-        SurfaceKind::OffTrack => ("OFF-TRACK", [0.96, 0.38, 0.26, 0.95]),
-    };
-    hud.rect(22.0 * s, fh - 56.0 * s, 118.0 * s, 26.0 * s, [0.04, 0.06, 0.11, 0.72]);
-    hud.rect(22.0 * s, fh - 56.0 * s, 4.0 * s, 26.0 * s, surf_col);
-    hud.text_shadow(surf_txt, 34.0 * s, fh - 48.0 * s, 1.45 * s, surf_col);
-    hud.text_shadow(
-        "WASD: DRIVE  SPACE: DRIFT  C: CAM  R: RESET  M: MUTE  ESC: PAUSE",
-        22.0 * s,
-        fh - 22.0 * s,
-        1.25 * s,
-        [0.86, 0.90, 0.96, 0.80],
-    );
-
-    // Bottom-right: GT-style circular tachometer + gear + digital km/h + throttle/brake bars.
+    // Bottom-right geometry computed first so bottom-left hint never overlaps.
     let dial_r = 76.0 * s;
     let cx = fw - dial_r - 30.0 * s;
     let cy = fh - dial_r - 28.0 * s;
+    let thr_x = cx - dial_r - 24.0 * s;
+    let brk_x = thr_x - 18.0 * s;
+
+    // Bottom-left: Surface pill + TCS/ABS indicator pills + controls.
+    let (surf_txt, surf_col) = match st.surface {
+        SurfaceKind::Asphalt => (tr(zh, "ASPHALT", "柏油"), [0.35, 0.82, 0.52, 0.95]),
+        SurfaceKind::Curb => (tr(zh, "CURB", "路肩"), [0.98, 0.74, 0.22, 0.95]),
+        SurfaceKind::OffTrack => (tr(zh, "OFF-TRACK", "草地"), [0.96, 0.38, 0.26, 0.95]),
+    };
+    let pill_y = fh - 56.0 * s;
+    let pill_h = 26.0 * s;
+    hud.rect(22.0 * s, pill_y, 114.0 * s, pill_h, [0.04, 0.06, 0.11, 0.72]);
+    hud.rect(22.0 * s, pill_y, 4.0 * s, pill_h, surf_col);
+    hud.text_shadow(surf_txt, 34.0 * s, pill_y + 8.0 * s, 1.4 * s, surf_col);
+
+    draw_assist_pill(hud, 144.0 * s, pill_y, 50.0 * s, pill_h, s, "TCS", st.tcs_enabled, st.tcs_active);
+    draw_assist_pill(hud, 200.0 * s, pill_y, 50.0 * s, pill_h, s, "ABS", st.abs_enabled, st.abs_active);
+
+    let hint_raw = tr(
+        zh,
+        "WASD: DRIVE  SPACE: DRIFT  C: CAM  R: RESET  ESC: PAUSE",
+        "A/R2: 油门  X/L2: 刹车  B: 手刹  Y: 视角  START: 暂停",
+    );
+    let hint_fit = hud.truncate_text(hint_raw, 1.2 * s, (brk_x - 36.0 * s).max(120.0));
+    hud.text_shadow(&hint_fit, 22.0 * s, fh - 22.0 * s, 1.2 * s, [0.86, 0.90, 0.96, 0.80]);
+
+    // Bottom-right: circular tachometer + gear + digital km/h + throttle/brake bars.
     hud.circle(cx, cy, dial_r + 6.0 * s, 40, [0.03, 0.05, 0.09, 0.82]);
+    let a0 = std::f32::consts::PI * 0.75;
+    let span = std::f32::consts::PI * 1.50;
     hud.arc_ring(
         cx,
         cy,
         dial_r - 12.0 * s,
         dial_r + 2.0 * s,
-        std::f32::consts::PI * 0.75,
-        std::f32::consts::PI * 2.25,
+        a0,
+        a0 + span,
         36,
         [0.16, 0.20, 0.28, 0.95],
     );
-    // Redline arc (86%..100%).
-    let a0 = std::f32::consts::PI * 0.75;
-    let span = std::f32::consts::PI * 1.50;
     hud.arc_ring(
         cx,
         cy,
@@ -362,10 +542,10 @@ pub fn draw_race_hud(
         12,
         [0.72, 0.14, 0.16, 0.85],
     );
-    let rpm_t = (st.rpm / p.specs.redline_rpm.max(5000.0)).clamp(0.0, 1.0);
-    let rpm_col = if rpm_t > 0.88 {
+    let rpm_t = (st.rpm / p.specs.rev_limit_rpm.max(p.specs.redline_rpm).max(3000.0)).clamp(0.0, 1.0);
+    let rpm_col = if st.rpm >= p.specs.redline_rpm * 0.96 {
         [1.0, 0.22, 0.18, 1.0]
-    } else if rpm_t > 0.70 {
+    } else if rpm_t > 0.72 {
         [1.0, 0.78, 0.18, 1.0]
     } else {
         [0.24, 0.78, 1.0, 1.0]
@@ -380,7 +560,6 @@ pub fn draw_race_hud(
         30,
         rpm_col,
     );
-    // Sweeping needle.
     let na = a0 + span * rpm_t;
     hud.line(
         cx,
@@ -392,22 +571,17 @@ pub fn draw_race_hud(
     );
     hud.circle(cx, cy, 34.0 * s, 28, [0.05, 0.08, 0.13, 0.96]);
 
-    // Gear digit.
     hud.text_center(st.gear_label(), cx, cy - 22.0 * s, 5.2 * s, [1.0, 0.90, 0.30, 1.0]);
-    hud.text_center("GEAR", cx, cy + 16.0 * s, 1.2 * s, [0.62, 0.70, 0.80, 0.9]);
+    hud.text_center(tr(zh, "GEAR", "挡"), cx, cy + 16.0 * s, 1.2 * s, [0.62, 0.70, 0.80, 0.9]);
 
-    // Digital speed readout below needle arc.
     let kmh = st.speed_kmh().round() as i32;
     let kmh_s = format!("{kmh:3}");
     hud.text_center(&kmh_s, cx, cy + 38.0 * s, 3.4 * s, [1.0, 1.0, 1.0, 1.0]);
     hud.text_center("KM/H", cx, cy + 64.0 * s, 1.25 * s, [0.66, 0.76, 0.88, 0.95]);
 
-    // Throttle (green) and Brake (red) bars to the left of the tachometer.
     let bar_h = 112.0 * s;
     let bar_w = 12.0 * s;
     let bar_y = cy + dial_r - bar_h - 4.0 * s;
-    let thr_x = cx - dial_r - 24.0 * s;
-    let brk_x = thr_x - 18.0 * s;
     hud.rect(thr_x, bar_y, bar_w, bar_h, [0.04, 0.06, 0.11, 0.78]);
     let th = bar_h * st.throttle_applied.clamp(0.0, 1.0);
     hud.rect(thr_x + 1.5, bar_y + bar_h - th, bar_w - 3.0, th, [0.24, 0.92, 0.44, 0.96]);
@@ -423,47 +597,74 @@ pub fn draw_race_hud(
         hud.rect(lx - 96.0 * s, ly - 32.0 * s, 192.0 * s, 64.0 * s, [0.04, 0.05, 0.08, 0.90]);
         hud.rect_outline(lx - 96.0 * s, ly - 32.0 * s, 192.0 * s, 64.0 * s, 2.0 * s, [0.22, 0.56, 0.96, 0.75]);
         for i in 0..3 {
-            let cx = lx + (i as f32 - 1.0) * 56.0 * s;
+            let lcx = lx + (i as f32 - 1.0) * 56.0 * s;
             let lit = (3 - i) >= ci;
             if lit {
-                hud.circle(cx, ly, 26.0 * s, 24, [1.0, 0.14, 0.10, 0.30]);
-                hud.circle(cx, ly, 18.0 * s, 24, [1.0, 0.20, 0.16, 1.0]);
-                hud.circle(cx - 4.0 * s, ly - 5.0 * s, 5.5 * s, 12, [1.0, 0.76, 0.68, 0.72]);
+                hud.circle(lcx, ly, 26.0 * s, 24, [1.0, 0.14, 0.10, 0.30]);
+                hud.circle(lcx, ly, 18.0 * s, 24, [1.0, 0.20, 0.16, 1.0]);
+                hud.circle(lcx - 4.0 * s, ly - 5.0 * s, 5.5 * s, 12, [1.0, 0.76, 0.68, 0.72]);
             } else {
-                hud.circle(cx, ly, 18.0 * s, 24, [0.16, 0.10, 0.10, 0.92]);
+                hud.circle(lcx, ly, 18.0 * s, 24, [0.16, 0.10, 0.10, 0.92]);
             }
         }
         if (1..=3).contains(&ci) {
             hud.text_center(&ci.to_string(), lx, ly + 46.0 * s, 7.5 * s, [1.0, 0.96, 0.86, 1.0]);
         }
-    } else if race.banner_timer > 0.0 && !race.banner_text.is_empty() && race.phase == RacePhase::Racing
-    {
-        let col = if race.banner_text == "GO!" {
-            [0.30, 0.98, 0.48, 1.0]
-        } else {
-            [1.0, 0.90, 0.28, 1.0]
+    } else if race.banner_timer > 0.0 && !race.banner_text.is_empty() && race.phase == RacePhase::Racing {
+        let (banner, col) = match race.banner_text.as_str() {
+            "GO!" => (tr(zh, "GO!", "出发!").to_string(), [0.30, 0.98, 0.48, 1.0]),
+            "FINAL LAP!" => (tr(zh, "FINAL LAP!", "最后一圈!").to_string(), [1.0, 0.88, 0.28, 1.0]),
+            "FINISH!" => (tr(zh, "FINISH!", "完赛!").to_string(), [1.0, 0.88, 0.28, 1.0]),
+            other => {
+                if zh {
+                    if let Some(n) = other.strip_prefix("LAP ") {
+                        (format!("第 {n} 圈"), [1.0, 0.90, 0.28, 1.0])
+                    } else {
+                        (other.to_string(), [1.0, 0.90, 0.28, 1.0])
+                    }
+                } else {
+                    (other.to_string(), [1.0, 0.90, 0.28, 1.0])
+                }
+            }
         };
-        hud.text_center(&race.banner_text, fw * 0.5, fh * 0.28, 6.2 * s, col);
+        hud.text_center(&banner, fw * 0.5, fh * 0.28, 6.0 * s, col);
     }
 
     if p.wrong_way && race.phase == RacePhase::Racing {
         hud.rect(fw * 0.5 - 150.0 * s, fh * 0.16, 300.0 * s, 44.0 * s, [0.76, 0.10, 0.10, 0.88]);
-        hud.text_center("WRONG WAY!", fw * 0.5, fh * 0.16 + 11.0 * s, 3.0 * s, [1.0, 1.0, 1.0, 1.0]);
+        hud.text_center(tr(zh, "WRONG WAY!", "逆行!"), fw * 0.5, fh * 0.16 + 11.0 * s, 3.0 * s, [1.0, 1.0, 1.0, 1.0]);
     }
 
     // Pause menu overlay.
     if race.phase == RacePhase::Paused {
+        let on = tr(zh, "ON", "开");
+        let off = tr(zh, "OFF", "关");
+        let items: [String; PAUSE_ITEM_COUNT] = [
+            tr(zh, "RESUME", "继续比赛").to_string(),
+            tr(zh, "RESTART RACE", "重新开始").to_string(),
+            format!(
+                "{}: {}",
+                tr(zh, "GEARBOX", "变速箱"),
+                if st.auto_transmission { tr(zh, "AUTO (AT)", "自动") } else { tr(zh, "MANUAL (MT)", "手动") }
+            ),
+            format!("{}: {}", tr(zh, "TCS", "牵引力 TCS"), if st.tcs_enabled { on } else { off }),
+            format!("{}: {}", tr(zh, "ABS", "防抱死 ABS"), if st.abs_enabled { on } else { off }),
+            format!("{}: {}", tr(zh, "AUDIO", "音频"), if muted { tr(zh, "MUTE", "静音") } else { on }),
+            tr(zh, "NEXT BGM TRACK", "下一首配乐").to_string(),
+            tr(zh, "BACK TO SHOWROOM", "返回展厅").to_string(),
+            tr(zh, "QUIT", "退出").to_string(),
+        ];
         hud.rect(0.0, 0.0, fw, fh, [0.02, 0.03, 0.06, 0.62]);
-        let mw = 360.0 * s;
-        let row_h = 44.0 * s;
-        let mh = 76.0 * s + PAUSE_ITEMS.len() as f32 * row_h;
+        let mw = 368.0 * s;
+        let row_h = 40.0 * s;
+        let mh = 72.0 * s + PAUSE_ITEM_COUNT as f32 * row_h;
         let mx = (fw - mw) * 0.5;
         let my = (fh - mh) * 0.5;
         hud.rect(mx, my, mw, mh, [0.05, 0.08, 0.14, 0.94]);
         hud.rect_outline(mx, my, mw, mh, 2.0, [0.22, 0.60, 0.98, 0.9]);
-        hud.text_center("PAUSED", fw * 0.5, my + 20.0 * s, 3.4 * s, [1.0, 1.0, 1.0, 1.0]);
-        for (i, item) in PAUSE_ITEMS.iter().enumerate() {
-            let ry = my + 62.0 * s + i as f32 * row_h;
+        hud.text_center(tr(zh, "PAUSED", "已暂停"), fw * 0.5, my + 18.0 * s, 3.2 * s, [1.0, 1.0, 1.0, 1.0]);
+        for (i, item) in items.iter().enumerate() {
+            let ry = my + 58.0 * s + i as f32 * row_h;
             let sel = i == pause_sel;
             if sel {
                 hud.rect(mx + 14.0 * s, ry, mw - 28.0 * s, row_h - 6.0 * s, [0.16, 0.52, 0.92, 0.92]);
@@ -471,8 +672,8 @@ pub fn draw_race_hud(
             hud.text_center(
                 item,
                 fw * 0.5,
-                ry + 12.0 * s,
-                1.85 * s,
+                ry + 10.0 * s,
+                1.75 * s,
                 if sel { [1.0, 1.0, 1.0, 1.0] } else { [0.80, 0.86, 0.94, 0.92] },
             );
         }
@@ -481,14 +682,18 @@ pub fn draw_race_hud(
     // Finish standings overlay.
     if race.phase == RacePhase::Finished {
         hud.rect(0.0, 0.0, fw, fh, [0.02, 0.03, 0.06, 0.58]);
-        let mw = 460.0 * s;
+        let mw = (560.0 * s).min(fw - 36.0 * s);
         let mh = 150.0 * s + race.racers.len() as f32 * 34.0 * s;
         let mx = (fw - mw) * 0.5;
         let my = (fh - mh) * 0.5;
         hud.rect(mx, my, mw, mh, [0.05, 0.08, 0.14, 0.94]);
         hud.rect_outline(mx, my, mw, mh, 2.0, [1.0, 0.84, 0.22, 0.95]);
-        let headline = format!("FINISH - {}", ordinal(p.rank));
-        hud.text_center(&headline, fw * 0.5, my + 22.0 * s, 3.8 * s, [1.0, 0.90, 0.28, 1.0]);
+        let headline = if zh {
+            format!("完赛 - 第 {} 名", p.rank)
+        } else {
+            format!("FINISH - {}", ordinal(p.rank))
+        };
+        hud.text_center(&headline, fw * 0.5, my + 22.0 * s, 3.6 * s, [1.0, 0.90, 0.28, 1.0]);
         let mut sorted: Vec<usize> = (0..race.racers.len()).collect();
         sorted.sort_by_key(|&i| race.racers[i].rank);
         for (row, idx) in sorted.into_iter().enumerate() {
@@ -498,24 +703,64 @@ pub fn draw_race_hud(
                 hud.rect(mx + 14.0 * s, ry - 4.0 * s, mw - 28.0 * s, 28.0 * s, [0.16, 0.44, 0.78, 0.65]);
             }
             let col = if r.is_player { [1.0, 1.0, 1.0, 1.0] } else { [0.80, 0.86, 0.92, 0.9] };
-            let tag = if r.is_player { "YOU" } else { "AI" };
-            let left = format!("{}  {} ({})", ordinal(r.rank), r.car_id, tag);
+            let tag = if r.is_player { tr(zh, "YOU", "你") } else { "AI" };
+            let rank_s = if zh { format!("{}.", r.rank) } else { ordinal(r.rank) };
+            let left_raw = format!("{rank_s}  {} ({tag})", r.display_name);
+            let left = hud.truncate_text(&left_raw, 1.65 * s, mw - 165.0 * s);
             let right = if r.finished {
                 format_lap_time(r.finish_time)
+            } else if zh {
+                format!("第 {} 圈", r.lap)
             } else {
                 format!("LAP {}", r.lap)
             };
-            hud.text_shadow(&left, mx + 24.0 * s, ry + 2.0 * s, 1.75 * s, col);
-            hud.text_right(&right, mx + mw - 24.0 * s, ry + 2.0 * s, 1.75 * s, col);
+            hud.text_shadow(&left, mx + 24.0 * s, ry + 2.0 * s, 1.65 * s, col);
+            hud.text_right(&right, mx + mw - 24.0 * s, ry + 2.0 * s, 1.65 * s, col);
         }
         hud.text_center(
-            "ENTER/A: RESTART    ESC/B: SHOWROOM",
+            tr(zh, "ENTER/A: RESTART    ESC/B: SHOWROOM", "确认/A: 重赛    返回/B: 展厅"),
             fw * 0.5,
             my + mh - 36.0 * s,
-            1.7 * s,
+            1.65 * s,
             [0.86, 0.92, 1.0, 0.95],
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_assist_pill(
+    hud: &mut Hud2D,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+    label: &str,
+    enabled: bool,
+    active: bool,
+) {
+    let (bg, fg, border) = if active {
+        (
+            [0.34, 0.18, 0.02, 0.92],
+            [1.0, 0.78, 0.16, 1.0],
+            [1.0, 0.68, 0.12, 0.95],
+        )
+    } else if enabled {
+        (
+            [0.04, 0.06, 0.11, 0.70],
+            [0.54, 0.80, 0.94, 0.82],
+            [0.24, 0.44, 0.66, 0.55],
+        )
+    } else {
+        (
+            [0.03, 0.04, 0.07, 0.45],
+            [0.44, 0.48, 0.54, 0.46],
+            [0.20, 0.22, 0.26, 0.35],
+        )
+    };
+    hud.rect(x, y, w, h, bg);
+    hud.rect_outline(x, y, w, h, 1.0, border);
+    hud.text_center(label, x + w * 0.5, y + 8.0 * s, 1.3 * s, fg);
 }
 
 pub struct PerfOverlay<'a> {
@@ -615,11 +860,9 @@ fn draw_minimap(hud: &mut Hud2D, x: f32, y: f32, size: f32, race: &RaceSession) 
         hud.line(a.0, a.1, b.0, b.1, 6.0, [0.0, 0.0, 0.0, 0.55]);
         hud.line(a.0, a.1, b.0, b.1, 3.2, [0.76, 0.80, 0.86, 0.88]);
     }
-    // Start/finish marker.
     let sf = map_pt(ribbon[0].center[0], ribbon[0].center[2]);
     hud.circle(sf.0, sf.1, 3.8, 12, [1.0, 1.0, 1.0, 1.0]);
 
-    // AI dots first, player dot on top.
     for r in &race.racers {
         if r.is_player {
             continue;

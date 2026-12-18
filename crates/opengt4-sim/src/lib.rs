@@ -1,7 +1,11 @@
-//! Data-driven simulation state, asset catalog, and viewer/camera logic.
+//! Data-driven simulation state, asset catalog, 4-wheel physics, AI racing,
+//! and viewer/camera logic.
 //!
 //! Contains zero hardcoded vehicles, courses, or progression rows; everything is
 //! populated from the user-supplied [`AssetSource`].
+
+pub mod physics;
+pub mod race;
 
 use std::collections::BTreeSet;
 
@@ -14,6 +18,7 @@ pub struct SimCatalog {
     pub cars: Vec<String>,
     pub car_lod: Vec<String>,
     pub courses: Vec<String>,
+    pub bgm_tracks: Vec<String>,
     pub specdb_dir: Option<String>,
     pub specdb_cars: Vec<IdIndexEntry>,
     pub specdb_courses: Vec<IdIndexEntry>,
@@ -29,6 +34,7 @@ impl SimCatalog {
         let mut car_set = BTreeSet::new();
         let mut car_lod_set = BTreeSet::new();
         let mut course_set = BTreeSet::new();
+        let mut bgm_tracks = Vec::new();
 
         for path in source.list_paths() {
             if let Some(rest) = path.strip_prefix("car/menu/") {
@@ -42,6 +48,12 @@ impl SimCatalog {
             } else if let Some(rest) = path.strip_prefix("crs/") {
                 if !rest.contains('/') && !rest.contains('.') && !rest.is_empty() {
                     course_set.insert(rest.to_string());
+                }
+            } else if path.starts_with("bgm/") && path.ends_with(".ads") {
+                if let Some((sz, _, _)) = source.file_size(path) {
+                    if sz >= 128 * 1024 {
+                        bgm_tracks.push(path.clone());
+                    }
                 }
             }
         }
@@ -61,6 +73,7 @@ impl SimCatalog {
             cars: car_set.into_iter().collect(),
             car_lod: car_lod_set.into_iter().collect(),
             courses: course_set.into_iter().collect(),
+            bgm_tracks,
             specdb_dir,
             specdb_cars,
             specdb_courses,

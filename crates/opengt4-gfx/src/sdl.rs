@@ -1,4 +1,4 @@
-//! Minimal raw C-ABI SDL2 bindings.
+//! Minimal raw C-ABI SDL2 bindings (video, input, gamecontroller, audio queue).
 //! - macOS: linked against `-lSDL2` via `build.rs`.
 //! - Linux: loaded dynamically from `libSDL2-2.0.so.0` at runtime via `dlopen`
 //!   so ARM64 cross-compilation requires zero Linux SDL2 sysroot files.
@@ -6,8 +6,41 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 
+pub const SDL_INIT_AUDIO: u32 = 0x0000_0010;
 pub const SDL_INIT_VIDEO: u32 = 0x0000_0020;
 pub const SDL_INIT_GAMECONTROLLER: u32 = 0x0000_2000;
+
+pub const AUDIO_S16LSB: u16 = 0x8010;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SdlAudioSpec {
+    pub freq: c_int,
+    pub format: u16,
+    pub channels: u8,
+    pub silence: u8,
+    pub samples: u16,
+    pub padding: u16,
+    pub size: u32,
+    pub callback: *const c_void,
+    pub userdata: *mut c_void,
+}
+
+impl Default for SdlAudioSpec {
+    fn default() -> Self {
+        Self {
+            freq: 44_100,
+            format: AUDIO_S16LSB,
+            channels: 2,
+            silence: 0,
+            samples: 1024,
+            padding: 0,
+            size: 0,
+            callback: std::ptr::null(),
+            userdata: std::ptr::null_mut(),
+        }
+    }
+}
 
 pub const SDL_WINDOWPOS_CENTERED: c_int = 0x2FFF_0000u32 as c_int;
 pub const SDL_WINDOW_OPENGL: u32 = 0x0000_0002;
@@ -38,21 +71,41 @@ pub const SDL_MOUSEMOTION: u32 = 0x0400;
 pub const SDL_MOUSEBUTTONDOWN: u32 = 0x0401;
 pub const SDL_MOUSEBUTTONUP: u32 = 0x0402;
 pub const SDL_MOUSEWHEEL: u32 = 0x0403;
+pub const SDL_CONTROLLERBUTTONDOWN: u32 = 0x0651;
 pub const SDL_CONTROLLERDEVICEADDED: u32 = 0x0653;
 
 pub const SDL_WINDOWEVENT_RESIZED: u8 = 5;
 pub const SDL_WINDOWEVENT_SIZE_CHANGED: u8 = 6;
 
 pub const SCANCODE_A: usize = 4;
+pub const SCANCODE_B: usize = 5;
 pub const SCANCODE_C: usize = 6;
 pub const SCANCODE_D: usize = 7;
 pub const SCANCODE_E: usize = 8;
 pub const SCANCODE_F: usize = 9;
+pub const SCANCODE_G: usize = 10;
+pub const SCANCODE_H: usize = 11;
+pub const SCANCODE_L: usize = 15;
+pub const SCANCODE_M: usize = 16;
+pub const SCANCODE_N: usize = 17;
+pub const SCANCODE_P: usize = 19;
 pub const SCANCODE_Q: usize = 20;
+pub const SCANCODE_R: usize = 21;
 pub const SCANCODE_S: usize = 22;
 pub const SCANCODE_T: usize = 23;
+pub const SCANCODE_V: usize = 25;
 pub const SCANCODE_W: usize = 26;
+pub const SCANCODE_X: usize = 27;
+pub const SCANCODE_Z: usize = 29;
+pub const SCANCODE_1: usize = 30;
+pub const SCANCODE_2: usize = 31;
+pub const SCANCODE_3: usize = 32;
+pub const SCANCODE_4: usize = 33;
+pub const SCANCODE_RETURN: usize = 40;
 pub const SCANCODE_ESCAPE: usize = 41;
+pub const SCANCODE_BACKSPACE: usize = 42;
+pub const SCANCODE_TAB: usize = 43;
+pub const SCANCODE_SPACE: usize = 44;
 pub const SCANCODE_LEFTBRACKET: usize = 47;
 pub const SCANCODE_RIGHTBRACKET: usize = 48;
 pub const SCANCODE_RIGHT: usize = 79;
@@ -65,10 +118,21 @@ pub const SDL_CONTROLLER_AXIS_LEFTX: c_int = 0;
 pub const SDL_CONTROLLER_AXIS_LEFTY: c_int = 1;
 pub const SDL_CONTROLLER_AXIS_RIGHTX: c_int = 2;
 pub const SDL_CONTROLLER_AXIS_RIGHTY: c_int = 3;
+pub const SDL_CONTROLLER_AXIS_TRIGGERLEFT: c_int = 4;
+pub const SDL_CONTROLLER_AXIS_TRIGGERRIGHT: c_int = 5;
+
+pub const SDL_CONTROLLER_BUTTON_A: c_int = 0;
+pub const SDL_CONTROLLER_BUTTON_B: c_int = 1;
+pub const SDL_CONTROLLER_BUTTON_X: c_int = 2;
+pub const SDL_CONTROLLER_BUTTON_Y: c_int = 3;
 pub const SDL_CONTROLLER_BUTTON_BACK: c_int = 4;
 pub const SDL_CONTROLLER_BUTTON_START: c_int = 6;
 pub const SDL_CONTROLLER_BUTTON_LEFTSHOULDER: c_int = 9;
 pub const SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: c_int = 10;
+pub const SDL_CONTROLLER_BUTTON_DPAD_UP: c_int = 11;
+pub const SDL_CONTROLLER_BUTTON_DPAD_DOWN: c_int = 12;
+pub const SDL_CONTROLLER_BUTTON_DPAD_LEFT: c_int = 13;
+pub const SDL_CONTROLLER_BUTTON_DPAD_RIGHT: c_int = 14;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -84,43 +148,38 @@ impl Default for SdlEvent {
 }
 
 impl SdlEvent {
-    pub fn kind(&self) -> u32 {
-        unsafe { self.kind }
-    }
+    pub fn kind(&self) -> u32 { unsafe { self.kind } }
     pub fn scancode(&self) -> usize {
-        unsafe {
-            u32::from_ne_bytes(self.padding[16..20].try_into().unwrap()) as usize
-        }
+        unsafe { u32::from_ne_bytes(self.padding[16..20].try_into().unwrap()) as usize }
     }
-    pub fn window_event(&self) -> u8 {
-        unsafe { self.padding[12] }
-    }
+    pub fn window_event(&self) -> u8 { unsafe { self.padding[12] } }
     pub fn window_data(&self) -> (i32, i32) {
         unsafe {
-            let w = i32::from_ne_bytes(self.padding[16..20].try_into().unwrap());
-            let h = i32::from_ne_bytes(self.padding[20..24].try_into().unwrap());
-            (w, h)
+            (
+                i32::from_ne_bytes(self.padding[16..20].try_into().unwrap()),
+                i32::from_ne_bytes(self.padding[20..24].try_into().unwrap()),
+            )
         }
     }
     pub fn mouse_rel(&self) -> (i32, i32) {
         unsafe {
-            let xrel = i32::from_ne_bytes(self.padding[28..32].try_into().unwrap());
-            let yrel = i32::from_ne_bytes(self.padding[32..36].try_into().unwrap());
-            (xrel, yrel)
+            (
+                i32::from_ne_bytes(self.padding[28..32].try_into().unwrap()),
+                i32::from_ne_bytes(self.padding[32..36].try_into().unwrap()),
+            )
         }
     }
     pub fn mouse_state(&self) -> u32 {
         unsafe { u32::from_ne_bytes(self.padding[16..20].try_into().unwrap()) }
     }
-    pub fn mouse_button(&self) -> u8 {
-        unsafe { self.padding[16] }
-    }
+    pub fn mouse_button(&self) -> u8 { unsafe { self.padding[16] } }
     pub fn wheel_y(&self) -> i32 {
         unsafe { i32::from_ne_bytes(self.padding[20..24].try_into().unwrap()) }
     }
     pub fn controller_which(&self) -> c_int {
         unsafe { i32::from_ne_bytes(self.padding[8..12].try_into().unwrap()) }
     }
+    pub fn controller_button(&self) -> c_int { unsafe { self.padding[12] as c_int } }
 }
 
 #[cfg(target_os = "macos")]
@@ -128,17 +187,11 @@ mod imp {
     use super::*;
     extern "C" {
         pub fn SDL_Init(flags: u32) -> c_int;
+        pub fn SDL_InitSubSystem(flags: u32) -> c_int;
         pub fn SDL_Quit();
         pub fn SDL_GetError() -> *const c_char;
         pub fn SDL_GL_SetAttribute(attr: c_int, value: c_int) -> c_int;
-        pub fn SDL_CreateWindow(
-            title: *const c_char,
-            x: c_int,
-            y: c_int,
-            w: c_int,
-            h: c_int,
-            flags: u32,
-        ) -> *mut c_void;
+        pub fn SDL_CreateWindow(t: *const c_char, x: c_int, y: c_int, w: c_int, h: c_int, f: u32) -> *mut c_void;
         pub fn SDL_DestroyWindow(win: *mut c_void);
         pub fn SDL_SetWindowTitle(win: *mut c_void, title: *const c_char);
         pub fn SDL_GL_CreateContext(win: *mut c_void) -> *mut c_void;
@@ -157,14 +210,24 @@ mod imp {
         pub fn SDL_GameControllerClose(gc: *mut c_void);
         pub fn SDL_GameControllerGetAxis(gc: *mut c_void, axis: c_int) -> i16;
         pub fn SDL_GameControllerGetButton(gc: *mut c_void, button: c_int) -> u8;
+        pub fn SDL_OpenAudioDevice(
+            device: *const c_char,
+            iscapture: c_int,
+            desired: *const SdlAudioSpec,
+            obtained: *mut SdlAudioSpec,
+            allowed_changes: c_int,
+        ) -> u32;
+        pub fn SDL_PauseAudioDevice(dev: u32, pause_on: c_int);
+        pub fn SDL_QueueAudio(dev: u32, data: *const c_void, len: u32) -> c_int;
+        pub fn SDL_GetQueuedAudioSize(dev: u32) -> u32;
+        pub fn SDL_CloseAudioDevice(dev: u32);
     }
 
     pub struct Api;
     impl Api {
-        pub fn load() -> Result<Self, String> {
-            Ok(Self)
-        }
+        pub fn load() -> Result<Self, String> { Ok(Self) }
         pub unsafe fn init(&self, f: u32) -> c_int { SDL_Init(f) }
+        pub unsafe fn init_sub(&self, f: u32) -> c_int { SDL_InitSubSystem(f) }
         pub unsafe fn quit(&self) { SDL_Quit() }
         pub unsafe fn get_error(&self) -> *const c_char { SDL_GetError() }
         pub unsafe fn gl_set_attr(&self, a: c_int, v: c_int) -> c_int { SDL_GL_SetAttribute(a, v) }
@@ -191,6 +254,15 @@ mod imp {
         pub unsafe fn gc_close(&self, g: *mut c_void) { SDL_GameControllerClose(g) }
         pub unsafe fn gc_axis(&self, g: *mut c_void, a: c_int) -> i16 { SDL_GameControllerGetAxis(g, a) }
         pub unsafe fn gc_btn(&self, g: *mut c_void, b: c_int) -> u8 { SDL_GameControllerGetButton(g, b) }
+        pub unsafe fn audio_open(&self, d: *const SdlAudioSpec, o: *mut SdlAudioSpec) -> u32 {
+            SDL_OpenAudioDevice(std::ptr::null(), 0, d, o, 0)
+        }
+        pub unsafe fn audio_pause(&self, dev: u32, p: c_int) { SDL_PauseAudioDevice(dev, p) }
+        pub unsafe fn audio_queue(&self, dev: u32, data: *const c_void, len: u32) -> c_int {
+            SDL_QueueAudio(dev, data, len)
+        }
+        pub unsafe fn audio_queued(&self, dev: u32) -> u32 { SDL_GetQueuedAudioSize(dev) }
+        pub unsafe fn audio_close(&self, dev: u32) { SDL_CloseAudioDevice(dev) }
     }
 }
 
@@ -212,6 +284,7 @@ mod imp {
     pub struct Api {
         _handle: *mut c_void,
         f_init: unsafe extern "C" fn(u32) -> c_int,
+        f_init_sub: unsafe extern "C" fn(u32) -> c_int,
         f_quit: unsafe extern "C" fn(),
         f_get_error: unsafe extern "C" fn() -> *const c_char,
         f_gl_set_attr: unsafe extern "C" fn(c_int, c_int) -> c_int,
@@ -234,14 +307,18 @@ mod imp {
         f_gc_close: unsafe extern "C" fn(*mut c_void),
         f_gc_axis: unsafe extern "C" fn(*mut c_void, c_int) -> i16,
         f_gc_btn: unsafe extern "C" fn(*mut c_void, c_int) -> u8,
+        f_aopen: unsafe extern "C" fn(*const c_char, c_int, *const SdlAudioSpec, *mut SdlAudioSpec, c_int) -> u32,
+        f_apause: unsafe extern "C" fn(u32, c_int),
+        f_aqueue: unsafe extern "C" fn(u32, *const c_void, u32) -> c_int,
+        f_aqueued: unsafe extern "C" fn(u32) -> u32,
+        f_aclose: unsafe extern "C" fn(u32),
     }
 
     impl Api {
         pub fn load() -> Result<Self, String> {
             unsafe {
-                let candidates: [&[u8]; 2] = [b"libSDL2-2.0.so.0\0", b"libSDL2.so\0"];
                 let mut handle = std::ptr::null_mut();
-                for c in candidates {
+                for c in [b"libSDL2-2.0.so.0\0".as_slice(), b"libSDL2.so\0".as_slice()] {
                     handle = libc::dlopen(c.as_ptr() as *const c_char, libc::RTLD_NOW | libc::RTLD_LOCAL);
                     if !handle.is_null() {
                         break;
@@ -253,6 +330,7 @@ mod imp {
                 Ok(Self {
                     _handle: handle,
                     f_init: sym(handle, b"SDL_Init\0")?,
+                    f_init_sub: sym(handle, b"SDL_InitSubSystem\0")?,
                     f_quit: sym(handle, b"SDL_Quit\0")?,
                     f_get_error: sym(handle, b"SDL_GetError\0")?,
                     f_gl_set_attr: sym(handle, b"SDL_GL_SetAttribute\0")?,
@@ -275,10 +353,16 @@ mod imp {
                     f_gc_close: sym(handle, b"SDL_GameControllerClose\0")?,
                     f_gc_axis: sym(handle, b"SDL_GameControllerGetAxis\0")?,
                     f_gc_btn: sym(handle, b"SDL_GameControllerGetButton\0")?,
+                    f_aopen: sym(handle, b"SDL_OpenAudioDevice\0")?,
+                    f_apause: sym(handle, b"SDL_PauseAudioDevice\0")?,
+                    f_aqueue: sym(handle, b"SDL_QueueAudio\0")?,
+                    f_aqueued: sym(handle, b"SDL_GetQueuedAudioSize\0")?,
+                    f_aclose: sym(handle, b"SDL_CloseAudioDevice\0")?,
                 })
             }
         }
         pub unsafe fn init(&self, f: u32) -> c_int { (self.f_init)(f) }
+        pub unsafe fn init_sub(&self, f: u32) -> c_int { (self.f_init_sub)(f) }
         pub unsafe fn quit(&self) { (self.f_quit)() }
         pub unsafe fn get_error(&self) -> *const c_char { (self.f_get_error)() }
         pub unsafe fn gl_set_attr(&self, a: c_int, v: c_int) -> c_int { (self.f_gl_set_attr)(a, v) }
@@ -305,6 +389,15 @@ mod imp {
         pub unsafe fn gc_close(&self, g: *mut c_void) { (self.f_gc_close)(g) }
         pub unsafe fn gc_axis(&self, g: *mut c_void, a: c_int) -> i16 { (self.f_gc_axis)(g, a) }
         pub unsafe fn gc_btn(&self, g: *mut c_void, b: c_int) -> u8 { (self.f_gc_btn)(g, b) }
+        pub unsafe fn audio_open(&self, d: *const SdlAudioSpec, o: *mut SdlAudioSpec) -> u32 {
+            (self.f_aopen)(std::ptr::null(), 0, d, o, 0)
+        }
+        pub unsafe fn audio_pause(&self, dev: u32, p: c_int) { (self.f_apause)(dev, p) }
+        pub unsafe fn audio_queue(&self, dev: u32, data: *const c_void, len: u32) -> c_int {
+            (self.f_aqueue)(dev, data, len)
+        }
+        pub unsafe fn audio_queued(&self, dev: u32) -> u32 { (self.f_aqueued)(dev) }
+        pub unsafe fn audio_close(&self, dev: u32) { (self.f_aclose)(dev) }
     }
 }
 
@@ -313,6 +406,7 @@ pub struct SdlWindow {
     win: *mut c_void,
     ctx: *mut c_void,
     controller: *mut c_void,
+    audio_dev: u32,
     pub is_gles: bool,
 }
 
@@ -370,8 +464,7 @@ impl SdlWindow {
             api.gl_set_swap(if hidden { 0 } else { 1 });
 
             let mut controller = std::ptr::null_mut();
-            let n = api.num_joysticks();
-            for i in 0..n {
+            for i in 0..api.num_joysticks() {
                 if api.is_gc(i) != 0 {
                     controller = api.gc_open(i);
                     if !controller.is_null() {
@@ -385,8 +478,52 @@ impl SdlWindow {
                 win,
                 ctx,
                 controller,
+                audio_dev: 0,
                 is_gles,
             })
+        }
+    }
+
+    pub fn open_audio(&mut self, sample_rate: i32) -> bool {
+        if self.audio_dev != 0 {
+            return true;
+        }
+        unsafe {
+            if self.api.init_sub(SDL_INIT_AUDIO) != 0 {
+                return false;
+            }
+            let desired = SdlAudioSpec {
+                freq: sample_rate,
+                ..Default::default()
+            };
+            let mut obtained = SdlAudioSpec::default();
+            let dev = self.api.audio_open(&desired, &mut obtained);
+            if dev == 0 {
+                return false;
+            }
+            self.api.audio_pause(dev, 0);
+            self.audio_dev = dev;
+            true
+        }
+    }
+
+    pub fn queued_audio_bytes(&self) -> u32 {
+        if self.audio_dev == 0 {
+            return 0;
+        }
+        unsafe { self.api.audio_queued(self.audio_dev) }
+    }
+
+    pub fn queue_audio_i16(&self, samples: &[i16]) {
+        if self.audio_dev == 0 || samples.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = self.api.audio_queue(
+                self.audio_dev,
+                samples.as_ptr() as *const c_void,
+                (samples.len() * 2) as u32,
+            );
         }
     }
 
@@ -402,8 +539,7 @@ impl SdlWindow {
     }
 
     pub fn drawable_size(&self) -> (i32, i32) {
-        let mut w = 0;
-        let mut h = 0;
+        let (mut w, mut h) = (0, 0);
         unsafe { self.api.gl_drawable_size(self.win, &mut w, &mut h) };
         (w.max(1), h.max(1))
     }
@@ -436,7 +572,13 @@ impl SdlWindow {
             return 0.0;
         }
         let v = unsafe { self.api.gc_axis(self.controller, axis) } as f32 / 32768.0;
-        if v.abs() < 0.14 { 0.0 } else { v }
+        if axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT {
+            if v < 0.04 { 0.0 } else { v.clamp(0.0, 1.0) }
+        } else if v.abs() < 0.12 {
+            0.0
+        } else {
+            v.clamp(-1.0, 1.0)
+        }
     }
 
     pub fn button(&self, btn: c_int) -> bool {
@@ -458,6 +600,9 @@ impl SdlWindow {
 impl Drop for SdlWindow {
     fn drop(&mut self) {
         unsafe {
+            if self.audio_dev != 0 {
+                self.api.audio_close(self.audio_dev);
+            }
             if !self.controller.is_null() {
                 self.api.gc_close(self.controller);
             }

@@ -8,7 +8,7 @@ use crate::{AssetSource, Error, Result};
 const GTID_MAGIC: &[u8; 4] = b"GTID";
 const GTDB_MAGIC: &[u8; 4] = b"GTDB";
 const RT03_MAGIC: &[u8; 4] = b"RT03";
-const STRDB_MAGIC: &[u8; 4] = b"STDB";
+const GTST_MAGIC: &[u8; 4] = b"GTST";
 
 #[derive(Debug, Clone)]
 pub struct IdIndexEntry {
@@ -88,9 +88,35 @@ pub fn parse_rt03_category_count(data: &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(data[12..16].try_into().unwrap()))
 }
 
-/// Parse a `STDB` string table if present (UTF-8 / legacy ASCII fallback).
-pub fn is_strdb(data: &[u8]) -> bool {
-    data.len() >= 4 && &data[0..4] == STRDB_MAGIC
+/// Parse a `GTST` string table (`*_StrDB.sdb`) into lossy UTF-8 strings.
+pub fn parse_gtst(data: &[u8]) -> Result<Vec<String>> {
+    if data.len() < 16 || &data[0..4] != GTST_MAGIC {
+        return Err(Error::Format("invalid GTST header".to_string()));
+    }
+    let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let base = 16usize
+        .checked_add(count.checked_mul(4).ok_or_else(|| {
+            Error::Format("GTST count overflow".to_string())
+        })?)
+        .ok_or_else(|| Error::Format("GTST offset overflow".to_string()))?;
+    if base > data.len() {
+        return Err(Error::Format("GTST offset table truncated".to_string()));
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let rel = u32::from_le_bytes(data[16 + i * 4..20 + i * 4].try_into().unwrap()) as usize;
+        let pos = base.saturating_add(rel);
+        if pos + 2 > data.len() {
+            out.push(String::new());
+            continue;
+        }
+        let slen = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
+        let end = (pos + 2 + slen).min(data.len());
+        let raw = &data[pos + 2..end];
+        let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
+        out.push(String::from_utf8_lossy(trimmed).trim().to_string());
+    }
+    Ok(out)
 }
 
 /// Locate the first `specdb/<name>/GENERIC_CAR.idi` and summarize core indexes.

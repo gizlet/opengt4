@@ -36,12 +36,15 @@ in vec4 vColor;
 
 uniform sampler2D uTex;
 uniform int uUseTex;
-uniform int uMode; // 0 = textured+lit, 1 = clay, 2 = normals
+uniform int uAlphaMode; // 0 = opaque (ignore tex.a), 1 = cutout, 2 = blend
+uniform int uMode;      // 0 = textured+lit, 1 = clay, 2 = normals
 uniform int uIsCourse;
+uniform int uUnlit;
 uniform vec3 uEyePos;
 uniform vec3 uSunDir;
 uniform vec4 uDiffuse;
 uniform vec3 uSpecular;
+uniform vec3 uEmissive;
 uniform vec2 uFogRange;
 
 out vec4 FragColor;
@@ -56,46 +59,78 @@ void main() {
         return;
     }
 
-    vec4 base = vec4(0.78, 0.80, 0.84, 1.0);
+    vec4 base = vec4(0.80, 0.82, 0.86, 1.0);
+    float outAlpha = uDiffuse.a;
     if (uMode == 0) {
-        base = vColor * uDiffuse;
+        base = vec4(vColor.rgb * uDiffuse.rgb, 1.0);
+        outAlpha = vColor.a * uDiffuse.a;
         if (uUseTex != 0) {
             vec4 tex = texture(uTex, vUv);
-            base *= tex;
-            if (uIsCourse != 0 && tex.a < 0.20) {
-                discard;
+            base.rgb *= tex.rgb;
+            if (uAlphaMode == 1) {
+                if (tex.a < 0.25) {
+                    discard;
+                }
+                outAlpha = 1.0;
+            } else if (uAlphaMode == 2) {
+                outAlpha *= tex.a;
+            } else {
+                outAlpha = 1.0;
             }
+        } else if (uAlphaMode == 0) {
+            outAlpha = 1.0;
+        }
+    } else {
+        outAlpha = 1.0;
+    }
+
+    vec3 lit;
+    if (uUnlit != 0) {
+        lit = base.rgb + uEmissive;
+    } else {
+        vec3 l = normalize(uSunDir);
+        vec3 v = normalize(uEyePos - vWorldPos);
+        vec3 h = normalize(l + v);
+
+        float ndotl = max(dot(n, l), 0.0);
+        float fill = max(dot(n, normalize(vec3(-l.x, 0.35, -l.z))), 0.0);
+        float hemi = n.y * 0.5 + 0.5;
+        vec3 skyCol = (uIsCourse != 0) ? vec3(0.62, 0.70, 0.82) : vec3(0.56, 0.62, 0.72);
+        vec3 gndCol = (uIsCourse != 0) ? vec3(0.36, 0.34, 0.31) : vec3(0.24, 0.25, 0.29);
+        vec3 ambient = mix(gndCol, skyCol, hemi);
+
+        float specPow = (uIsCourse != 0) ? 18.0 : 64.0;
+        float spec = pow(max(dot(n, h), 0.0), specPow);
+        float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.2);
+
+        if (uIsCourse != 0 && uMode == 0) {
+            // PS2 course meshes bake static lighting/AO into vertex colors (mean ~0.53) and dark
+            // textures; avoid double-darkening and apply a gentle daylight hemisphere + lift.
+            vec3 sunTint = mix(vec3(0.84, 0.89, 0.96), vec3(1.18, 1.15, 1.07), ndotl * 0.55 + hemi * 0.45);
+            lit = base.rgb * sunTint * 1.62 + uEmissive;
+            lit = pow(max(lit, vec3(0.0)), vec3(0.88));
+        } else {
+            lit = base.rgb * (ambient + vec3(1.06, 1.02, 0.95) * ndotl * 0.98 + vec3(0.42, 0.48, 0.58) * fill * 0.30);
+            if (uIsCourse == 0 && uMode == 0) {
+                float specLum = max(uSpecular.r, max(uSpecular.g, uSpecular.b));
+                vec3 envRefl = mix(vec3(0.18, 0.20, 0.25), vec3(0.80, 0.90, 1.0), clamp(reflect(-v, n).y * 0.5 + 0.5, 0.0, 1.0));
+                lit += uSpecular * spec * 0.80 + envRefl * fresnel * (0.42 * specLum);
+            }
+            lit += uEmissive;
+        }
+
+        // Gentle distance fog for large courses.
+        if (uIsCourse != 0 && uFogRange.y > uFogRange.x) {
+            float dist = length(uEyePos - vWorldPos);
+            float fog = clamp((dist - uFogRange.x) / (uFogRange.y - uFogRange.x), 0.0, 0.42);
+            vec3 fogCol = vec3(0.72, 0.82, 0.94);
+            lit = mix(lit, fogCol, fog);
         }
     }
 
-    vec3 l = normalize(uSunDir);
-    vec3 v = normalize(uEyePos - vWorldPos);
-    vec3 h = normalize(l + v);
-
-    float ndotl = max(dot(n, l), 0.0);
-    float hemi = n.y * 0.5 + 0.5;
-    vec3 skyCol = (uIsCourse != 0) ? vec3(0.58, 0.66, 0.78) : vec3(0.50, 0.54, 0.62);
-    vec3 gndCol = (uIsCourse != 0) ? vec3(0.32, 0.31, 0.28) : vec3(0.20, 0.21, 0.25);
-    vec3 ambient = mix(gndCol, skyCol, hemi);
-
-    float specPow = (uIsCourse != 0) ? 16.0 : 56.0;
-    float spec = pow(max(dot(n, h), 0.0), specPow);
-    float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.5);
-
-    vec3 lit = base.rgb * (ambient + vec3(1.0, 0.96, 0.90) * ndotl * 0.92);
-    if (uIsCourse == 0 && uMode == 0) {
-        lit += uSpecular * spec * 0.65 + vec3(0.26, 0.30, 0.38) * fresnel * 0.42;
-    }
-
-    // Gentle distance fog for large courses, scaled by scene radius.
-    if (uIsCourse != 0 && uFogRange.y > uFogRange.x) {
-        float dist = length(uEyePos - vWorldPos);
-        float fog = clamp((dist - uFogRange.x) / (uFogRange.y - uFogRange.x), 0.0, 0.42);
-        vec3 fogCol = vec3(0.70, 0.80, 0.92);
-        lit = mix(lit, fogCol, fog);
-    }
-
-    FragColor = vec4(lit, clamp(base.a, 0.0, 1.0));
+    // Subtle lift so shadowed PS2 textures read crisply on modern displays.
+    lit = clamp(lit, 0.0, 1.0);
+    FragColor = vec4(lit, clamp(outAlpha, 0.0, 1.0));
 }
 "#;
 
@@ -112,10 +147,32 @@ pub const SKY_FRAG_BODY: &str = r#"
 in vec2 vUv;
 uniform vec3 uTop;
 uniform vec3 uBottom;
+uniform float uHorizon;
 out vec4 FragColor;
 void main() {
-    float t = clamp(vUv.y, 0.0, 1.0);
-    FragColor = vec4(mix(uBottom, uTop, pow(t, 0.75)), 1.0);
+    float span = max(1.0 - uHorizon, 0.01);
+    float t = clamp((vUv.y - uHorizon) / span, 0.0, 1.0);
+    FragColor = vec4(mix(uBottom, uTop, pow(t, 0.62)), 1.0);
+}
+"#;
+
+pub const HUD_VERT_BODY: &str = r#"
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec4 aColor;
+uniform vec2 uScreen;
+out vec4 vColor;
+void main() {
+    vec2 ndc = (aPos / uScreen) * 2.0 - 1.0;
+    gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+    vColor = aColor;
+}
+"#;
+
+pub const HUD_FRAG_BODY: &str = r#"
+in vec4 vColor;
+out vec4 FragColor;
+void main() {
+    FragColor = vColor;
 }
 "#;
 

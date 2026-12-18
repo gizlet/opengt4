@@ -14,11 +14,11 @@ Clean-room, pure-Rust reimplementation of the PS2-era `RoFS` / `MDLS` / `Tex1` /
 
 | Crate | Responsibility |
 | --- | --- |
-| `opengt4-formats` | Pure-Rust parsers and math: ISO9660/DVD-9 reader, `RoFS` v3.1 B-tree volume VFS (`PS2ZIP` raw deflate), `SpecDB` (`GTID` / `GTDB`) & `RText` (`RT03`) indexing, PS2 GS virtual-VRAM `Tex1` decoder (`PSMCT32` transfer + `PSMT8` / `PSMT4` CLUT unswizzle), `MDLS` + `VIF` (incl. `STMOD` offset/difference modes & strip unpacking), `CAR4` and course containers |
-| `opengt4-sim` | Data-driven scene assembly, catalog/state, camera & (M2+) vehicle physics, collision, AI, and race progression driven exclusively by loaded game data (zero hardcoded content glue) |
-| `opengt4-pack` | Offline local handheld asset packer (`opengt4 pack`): v1 produces standalone or subset directories with `.opengt4/pack.json` (omitting FMVs and optional bulky BGM/narration) for direct `--data` playback; v2 (M3) adds ETC2/EAC textures (`.og4tex`), pre-decoded meshes (`.og4msh`), and compact indexes (`.og4idx`) |
-| `opengt4-gfx` | Minimal raw C-ABI SDL2 window/input/GL context layer (linked on macOS, `dlopen("libSDL2-2.0.so.0")` on Linux), dynamic GL loader, dual OpenGL 3.3 Core / GLES 3.0 shaders, and offscreen PPM screenshot capture |
-| `opengt4-app` | `opengt4` CLI binary (`--iso`, `--data`, `--car`, `--course`, `--list-cars`, `--list-courses`, `--info`, `--headless-stats`, `--screenshot`), interactive orbit/free-fly viewer, and automated hygiene/architecture tests |
+| `opengt4-formats` | Pure-Rust parsers and math: ISO9660/DVD-9 reader, `RoFS` v3.1 B-tree volume VFS (`PS2ZIP` raw deflate), `SpecDB` (`GTID` / `GTST` / `GTDB` index) & `RText` (`RT03`), PS2 GS virtual-VRAM `Tex1` decoder (`PSMCT32` transfer + `PSMT8` / `PSMT4` CLUT unswizzle + translucent alpha classification), `MDLS` + `VIF` (incl. `STMOD` offset/difference modes & strip unpacking), `CAR4` + `Pat0` factory paint variations & wheel-arch estimation, `RNW4` track collision/ribbon/walls, and PS2 `SShd`/`SSbd` (`.ads`) VAG ADPCM decoder |
+| `opengt4-sim` | Data-driven catalog/state (zero hardcoded content glue), fixed-substep 4-wheel/bicycle vehicle physics (`AT`/`MT` 6-speed gearbox, slip/drift, surface grip, `RNW4` ground & wall collision), 6-car race session state machine (`ArcadeRace` / `TimeTrial` / `FreeRun`), curvature-based AI opponents, spring-damped chase/hood/bumper cameras, and tire smoke/dust particles |
+| `opengt4-pack` | Offline local handheld asset packer (`opengt4 pack`): v1 produces standalone or subset directories with `.opengt4/pack.json` (omitting FMVs and optional bulky BGM/narration) for direct `--data` playback; v2 adds ETC2/EAC textures (`.og4tex`), pre-decoded meshes (`.og4msh`), and compact indexes (`.og4idx`) |
+| `opengt4-gfx` | Minimal raw C-ABI SDL2 window/input/audio/GL context layer (linked on macOS, `dlopen("libSDL2-2.0.so.0")` on Linux), dynamic GL loader, dual OpenGL 3.3 Core / GLES 3.0 batched renderer (horizon sky gradient, glossy car clearcoat/Fresnel, procedural 4-wheel rig, contact shadows, brake-light glow, translucent course decals), single-draw-call batched 2D HUD renderer with embedded 5×7 font, and 44.1 kHz pure-Rust stereo software mixer (RPM engine synth, wind/tire/gravel SFX, looping `.ads` BGM) |
+| `opengt4-app` | `opengt4` CLI binary (`--iso`, `--vol`, `--data`, `--race`, `--time-trial`, `--free-run`, `--viewer`, `--car`, `--course`, `--paint`, `--laps`, `--mt`, `--info`, `--list-cars`, `--list-courses`, `--smoke-catalog`, `--test-drive`, `--screenshot`), interactive Showroom & Arcade Race loop, and automated hygiene/architecture tests |
 
 ## Roadmap
 
@@ -37,10 +37,14 @@ Install SDL2 (`brew install sdl2`), then:
 
 ```bash
 cargo test --workspace
+# Open the interactive 3D Showroom (pick mode, car, Pat0 paint, course, laps, AT/MT)
+cargo run --release -p opengt4-app -- --iso /path/to/disc.iso
+# Jump straight into a 6-car arcade race
+cargo run --release -p opengt4-app -- --iso /path/to/disc.iso --race --car <CAR_ID> --course <COURSE_ID>
+# Inspect disc catalog or single-asset 3D viewer
 cargo run --release -p opengt4-app -- --iso /path/to/disc.iso --info
 cargo run --release -p opengt4-app -- --iso /path/to/disc.iso --list-cars
-cargo run --release -p opengt4-app -- --iso /path/to/disc.iso --car <CAR_ID>
-cargo run --release -p opengt4-app -- --iso /path/to/disc.iso --course <COURSE_ID>
+cargo run --release -p opengt4-app -- --iso /path/to/disc.iso --viewer --car <CAR_ID>
 ```
 
 ### Linux AArch64 (Gizlet OS Runtime 1)
@@ -69,16 +73,30 @@ opengt4 pack --input /path/to/disc.iso --output /path/to/PackedData --car <CAR_I
 opengt4 --data /path/to/PackedData --car <CAR_ID>
 ```
 
-## Controls (M1 Viewer)
+## Controls
 
-| Input | Action |
+### Showroom & Menus
+| Input (Keyboard / Gamepad) | Action |
 | --- | --- |
-| Drag / Arrow keys / Right Stick | Orbit camera |
-| Scroll / `W` `S` / Left Stick Y | Zoom / move forward-back |
-| `A` `D` / Left Stick X | Strafe (free-fly) or orbit |
-| `Q` `E` | Move down / up (free-fly) |
-| `F` | Toggle Orbit / Free-Fly camera |
-| `T` | Cycle shading mode (textured / shaded / wireframe) |
-| `[` `]` | Previous / next car (or course) |
-| `C` | Reset camera framing |
-| `Esc` / `Select + Start` | Quit |
+| `W`/`S`, `Up`/`Down`, D-Pad Up/Down | Select option |
+| `A`/`D`, `Left`/`Right`, D-Pad Left/Right, `L1`/`R1` | Change value (hold `Shift` for ±10) |
+| `Enter` / `Space` / `A` | Start race / confirm |
+| `M` | Mute / unmute audio |
+| `N` | Next BGM track (`.ads` when present) |
+| `Esc` / `Start` | Quit |
+
+### Driving
+| Input (Keyboard / Gamepad) | Action |
+| --- | --- |
+| `W` / `Up` / `R2` / `A` | Throttle |
+| `S` / `Down` / `L2` / `X` | Brake (auto-reverses at standstill in AT) |
+| `A` `D` / `Left` `Right` / Left Stick | Steer |
+| `Space` / `B` | Handbrake / drift |
+| `E` or `X` / `R1` | Shift up (MT) |
+| `Q` or `Z` / `L1` | Shift down (MT) |
+| `C` / `Tab` / `Y` / `Select` | Cycle camera (`CHASE` / `CHASE FAR` / `HOOD` / `BUMPER`) |
+| `R` | Reset car onto track centerline |
+| `T` | Cycle shading mode (`textured` / `clay` / `normals` / `wireframe`) |
+| `M` / `N` | Mute audio / next `.ads` BGM track |
+| `Esc` / `P` / `Start` | Pause menu |
+| `Select + Start` | Instant quit |

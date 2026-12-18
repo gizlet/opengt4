@@ -2,11 +2,14 @@
 //! course (`crs/*`) container loaders.
 
 use crate::math::{cross, normalize, sub, Aabb, Vec2, Vec3, Vec4};
+use crate::runway::Runway;
 use crate::tex1::{self, TextureSet};
 use crate::{Error, Result};
 
 const MDLS_MAGIC: &[u8; 4] = b"MDLS";
 const CAR4_MAGIC: &[u8; 4] = b"CAR4";
+const PAT0_MAGIC: &[u8; 4] = b"Pat0";
+const RNW4_MAGIC: &[u8; 4] = b"RNW4";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Vertex {
@@ -87,6 +90,64 @@ pub struct SceneMesh {
     pub include_aux_passes: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct WheelPlacement {
+    pub front_z: f32,
+    pub rear_z: f32,
+    pub half_track: f32,
+    pub radius_front: f32,
+    pub radius_rear: f32,
+    pub width_front: f32,
+    pub width_rear: f32,
+}
+
+impl Default for WheelPlacement {
+    fn default() -> Self {
+        Self {
+            front_z: -1.18,
+            rear_z: 1.38,
+            half_track: 0.76,
+            radius_front: 0.315,
+            radius_rear: 0.315,
+            width_front: 0.22,
+            width_rear: 0.24,
+        }
+    }
+}
+
+/// Complete decoded vehicle asset from a `CAR4` file (body, optional wheel meshes,
+/// factory paint variation count, and detected wheel hub layout).
+#[derive(Debug, Clone)]
+pub struct CarAsset {
+    pub name: String,
+    pub body: ModelSet,
+    /// Optional brake rotor shape extracted from `body.shapes[0..4]`.
+    pub brake_disc: Option<Shape>,
+    /// Optional front/rear tire/wheel `MDLS` embedded in `CAR4`.
+    pub wheel_front: Option<ModelSet>,
+    pub wheel_rear: Option<ModelSet>,
+    /// Indices inside `body.shapes` to exclude from the static body render
+    /// (origin-centered brake discs, optional aftermarket wing stays).
+    pub skip_body_shapes: Vec<usize>,
+    pub wheels: WheelPlacement,
+    pub bounds: Aabb,
+    pub paint_count: usize,
+    pub paint_index: usize,
+    /// Representative RGBA tint sampled from `Pat0` or defaults.
+    pub paint_preview_rgb: [f32; 3],
+}
+
+/// Complete decoded course asset (primary world `MDLS`, optional extra/horizon
+/// `MDLS` slots, and `RNW4` collision/spline/grid runway).
+#[derive(Debug, Clone)]
+pub struct CourseAsset {
+    pub name: String,
+    pub world_sets: Vec<ModelSet>,
+    pub sky_sets: Vec<ModelSet>,
+    pub runway: Runway,
+    pub bounds: Aabb,
+}
+
 impl SceneMesh {
     pub fn total_triangles(&self) -> usize {
         self.model_sets
@@ -132,12 +193,446 @@ fn r_f32(b: &[u8], o: usize) -> f32 {
     f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
+/// Apply `Pat0` factory paint variation `paint_index` onto a mutable `MDLS` buffer.
+/// Returns `(total_variations, applied_index)`.
+pub fn apply_pat0(mdls_buf: &mut [u8], pat: &[u8], paint_index: usize) -> (usize, usize) {
+    if pat.len() < 0x20 || &pat[0..4] != PAT0_MAGIC {
+        return (1, 0);
+    }
+    let nvar = r_u16(pat, 0x10) as usize;
+    let nent = r_u16(pat, 0x12) as usize;
+    if nvar == 0 || nent == 0 {
+        return (1, 0);
+    }
+    let table_bytes = match nvar.checked_mul(nent).and_then(|n| n.checked_mul(4)) {
+        Some(b) => b,
+        None => return (1, 0),
+    };
+    if 0x20 + table_bytes > pat.len() {
+        return (1, 0);
+    }
+    let idx = paint_index % nvar;
+    let row_start = 0x20 + idx * nent * 4;
+    for k in 0..nent {
+        let eo = r_u32(pat, row_start + k * 4) as usize;
+        if eo == 0 || eo + 8 > pat.len() {
+            continue;
+        }
+        let dst = r_u32(pat, eo) as usize;
+        let len = r_u32(pat, eo + 4) as usize;
+        if len == 0 || eo + 8 + len > pat.len() || dst + len > mdls_buf.len() {
+            continue;
+        }
+        mdls_buf[dst..dst + len].copy_from_slice(&pat[eo + 8..eo + 8 + len]);
+    }
+    (nvar, idx)
+}
+
+/// Read the number of `Pat0` paint variations available in a `CAR4` buffer.
+pub fn car4_paint_count(data: &[u8]) -> usize {
+    if data.len() < 0x40 || &data[0..4] != CAR4_MAGIC {
+        return 1;
+    }
+    let pat_off = r_u32(data, 0x1C) as usize;
+    if pat_off == 0 || pat_off + 0x20 > data.len() || &data[pat_off..pat_off + 4] != PAT0_MAGIC {
+        return 1;
+    }
+    (r_u16(data, pat_off + 0x10) as usize).max(1)
+}
+
+/// Parse a `CAR4` file into a full drivable [`CarAsset`] with factory paint applied,
+/// separated origin-centered brake rotors, embedded front/rear wheels, and wheel arch layout.
+pub fn parse_car_asset(
+    name: &str,
+    data: &[u8],
+    paint_index: usize,
+    use_lod_body: bool,
+) -> Result<CarAsset> {
+    if data.len() < 0x40 || &data[0..4] != CAR4_MAGIC {
+        return Err(Error::Format("invalid CAR4 header".to_string()));
+    }
+    let _ = use_lod_body;
+    // Primary menu and LOD car bodies both live at slot 0x18 (0x20 is empty/aux).
+    let body_off = r_u32(data, 0x18) as usize;
+    if body_off == 0 || body_off + 0x50 > data.len() || &data[body_off..body_off + 4] != MDLS_MAGIC {
+        return Err(Error::Format("CAR4 missing primary MDLS".to_string()));
+    }
+    let body_size = (r_u32(data, body_off + 4) as usize).min(data.len() - body_off);
+    let mut body_bytes = data[body_off..body_off + body_size].to_vec();
+
+    let pat_off = r_u32(data, 0x1C) as usize;
+    let (paint_count, applied_paint) = if pat_off > 0 && pat_off + 0x20 <= data.len() {
+        apply_pat0(&mut body_bytes, &data[pat_off..], paint_index)
+    } else {
+        (1, 0)
+    };
+
+    let body = parse_mdls(&body_bytes, true)?;
+    let mut skip_body_shapes = Vec::new();
+    let mut brake_disc = None;
+
+    // Identify the 4 origin-centered brake rotors (`DISK_FL/FR/RL/RR`) typically at shapes 0..4.
+    for (si, shape) in body.shapes.iter().enumerate().take(4) {
+        if shape.bounds.is_valid() {
+            let sz = shape.bounds.size();
+            let c = shape.bounds.center();
+            let max_dim = sz[0].max(sz[1]).max(sz[2]);
+            let max_c = c[0].abs().max(c[1].abs()).max(c[2].abs());
+            if max_dim < 0.48 && max_c < 0.25 {
+                if brake_disc.is_none() && si == 0 {
+                    brake_disc = Some(shape.clone());
+                }
+                skip_body_shapes.push(si);
+            }
+        }
+    }
+
+    // Skip optional aftermarket rear-wing stay brackets (small symmetric pairs on the rear deck
+    // gated by the aftermarket-wing VM flag in model[0]).
+    for (si, shape) in body.shapes.iter().enumerate().skip(4).take(12) {
+        if shape.format != 0x4001 || !shape.bounds.is_valid() {
+            continue;
+        }
+        let tris: usize = shape.packets.iter().map(|p| p.indices.len() / 3).sum();
+        let b = shape.bounds;
+        if (8..=24).contains(&tris)
+            && b.min[2] > 1.15
+            && b.min[1] > 0.72
+            && (b.max[1] - b.min[1]) < 0.32
+            && b.min[0] < -0.30
+            && b.max[0] > 0.30
+        {
+            skip_body_shapes.push(si);
+        }
+    }
+
+    // Skip paired 0x4001 glass base meshes directly preceding a 0x4000 reflection-mask pass
+    // with identical packet count and near-identical bounds (prevents opaque-alpha stripes
+    // and z-fighting while keeping the sleek tinted 0x4000 glass shell).
+    for si in 0..body.shapes.len().saturating_sub(1) {
+        if skip_body_shapes.contains(&si) {
+            continue;
+        }
+        let s0 = &body.shapes[si];
+        let s1 = &body.shapes[si + 1];
+        if (s0.format & 0x0F) == 1
+            && (s1.format & 0x0F) == 0
+            && s0.packets.len() == s1.packets.len()
+            && !s0.packets.is_empty()
+            && s0.bounds.is_valid()
+            && s1.bounds.is_valid()
+        {
+            let c0 = s0.bounds.center();
+            let c1 = s1.bounds.center();
+            let d0 = (c0[0] - c1[0]).abs() + (c0[1] - c1[1]).abs() + (c0[2] - c1[2]).abs();
+            let sz0 = s0.bounds.size();
+            let sz1 = s1.bounds.size();
+            let ds = (sz0[0] - sz1[0]).abs() + (sz0[1] - sz1[1]).abs() + (sz0[2] - sz1[2]).abs();
+            if d0 < 0.08 && ds < 0.12 {
+                skip_body_shapes.push(si);
+            }
+        }
+    }
+
+    let mut bounds = Aabb::EMPTY;
+    for (si, shape) in body.shapes.iter().enumerate() {
+        let low = shape.format & 0x0F;
+        if skip_body_shapes.contains(&si) || matches!(low, 2 | 5) {
+            continue;
+        }
+        bounds.merge(shape.bounds);
+    }
+    if !bounds.is_valid() {
+        bounds = body.bounds;
+    }
+
+    let wheels = estimate_wheel_placement(data, &body, &skip_body_shapes, bounds);
+
+    let load_slot = |slot: usize| -> Option<ModelSet> {
+        let off = r_u32(data, slot) as usize;
+        if off > 0 && off + 0x50 <= data.len() && &data[off..off + 4] == MDLS_MAGIC {
+            parse_mdls(&data[off..], true).ok()
+        } else {
+            None
+        }
+    };
+    let wheel_front = load_slot(0x2C);
+    let wheel_rear = load_slot(0x30);
+
+    // Sample the UI paint swatch directly from Pat0 CLUT patches when available, falling back
+    // to scanning the primary car texture.
+    let paint_preview_rgb = if pat_off > 0 && pat_off + 0x20 <= data.len() && paint_count > 1 {
+        sample_pat0_swatch(&data[pat_off..], applied_paint)
+            .unwrap_or_else(|| sample_paint_swatch(&body))
+    } else {
+        sample_paint_swatch(&body)
+    };
+
+    Ok(CarAsset {
+        name: name.to_string(),
+        body,
+        brake_disc,
+        wheel_front,
+        wheel_rear,
+        skip_body_shapes,
+        wheels,
+        bounds,
+        paint_count,
+        paint_index: applied_paint,
+        paint_preview_rgb,
+    })
+}
+
+fn estimate_wheel_placement(
+    car_data: &[u8],
+    body: &ModelSet,
+    skip: &[usize],
+    bounds: Aabb,
+) -> WheelPlacement {
+    // Compute robust body width/length excluding side mirrors (y > 0.85) and stray wing verts.
+    let mut xs_body = Vec::new();
+    let mut zs_body = Vec::new();
+    for (si, shape) in body.shapes.iter().enumerate() {
+        if skip.contains(&si) || (shape.format & 0x0F) != 1 {
+            continue;
+        }
+        for pkt in &shape.packets {
+            for v in &pkt.vertices {
+                if v.pos[0].abs() < 1.35 && v.pos[1] >= 0.05 && v.pos[1] <= 1.8 && v.pos[2].abs() < 3.4 {
+                    if v.pos[1] <= 0.80 && v.pos[0].abs() >= 0.25 {
+                        xs_body.push(v.pos[0].abs());
+                    }
+                    if v.pos[1] <= 0.85 {
+                        zs_body.push(v.pos[2]);
+                    }
+                }
+            }
+        }
+    }
+    let half_w = if xs_body.len() >= 16 {
+        xs_body.sort_by(f32::total_cmp);
+        xs_body[(xs_body.len() * 92) / 100].clamp(0.62, 1.08)
+    } else {
+        (0.5 * bounds.size()[0]).clamp(0.62, 1.08)
+    };
+    let (z_min, z_max) = if zs_body.len() >= 16 {
+        zs_body.sort_by(f32::total_cmp);
+        let lo = zs_body[zs_body.len() / 50];
+        let hi = zs_body[(zs_body.len() * 49) / 50];
+        if hi - lo >= 2.4 { (lo, hi) } else { (bounds.min[2], bounds.max[2]) }
+    } else {
+        (bounds.min[2], bounds.max[2])
+    };
+    let len = (z_max - z_min).clamp(2.8, 5.4);
+
+    let mut diam_f = 0.62f32;
+    let mut diam_r = 0.63f32;
+    if car_data.len() >= 0xA0 {
+        let df = r_f32(car_data, 0x98);
+        let dr = r_f32(car_data, 0x9C);
+        if (0.48..=0.72).contains(&df) {
+            diam_f = df;
+        }
+        if (0.48..=0.78).contains(&dr) {
+            diam_r = dr.clamp(diam_f * 0.96, diam_f * 1.12);
+        } else {
+            diam_r = diam_f;
+        }
+    }
+    let rf = (diam_f * 0.5).clamp(0.24, 0.36);
+    let rr = (diam_r * 0.5).clamp(0.24, 0.38);
+
+    // Search for the wheel-arch opening along the lower outer fender: find the Z bin in each
+    // plausible axle window that has the highest minimum vertex Y (the arch cutout apex).
+    let f_lo = z_min + len * 0.16;
+    let f_hi = z_min + len * 0.25;
+    let r_lo = z_max - len * 0.25;
+    let r_hi = z_max - len * 0.15;
+    let x_thresh = half_w * 0.84;
+
+    let find_arch_z = |lo: f32, hi: f32, fallback: f32| -> f32 {
+        let bins = 16usize;
+        let mut min_y = vec![f32::INFINITY; bins];
+        for (si, shape) in body.shapes.iter().enumerate() {
+            if skip.contains(&si) || (shape.format & 0x0F) != 1 {
+                continue;
+            }
+            for pkt in &shape.packets {
+                for v in &pkt.vertices {
+                    if v.pos[0].abs() >= x_thresh && v.pos[1] >= 0.08 && v.pos[1] <= 0.78 {
+                        if v.pos[2] >= lo && v.pos[2] <= hi {
+                            let t = ((v.pos[2] - lo) / (hi - lo).max(1e-3)).clamp(0.0, 0.999);
+                            let b = (t * bins as f32) as usize;
+                            if v.pos[1] < min_y[b] {
+                                min_y[b] = v.pos[1];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut best_y = 0.0f32;
+        let mut best_z = fallback;
+        for b in 1..(bins - 1) {
+            let y = min_y[b];
+            if y.is_finite() && y > best_y && y > 0.38 {
+                best_y = y;
+                best_z = lo + ((b as f32 + 0.5) / bins as f32) * (hi - lo);
+            }
+        }
+        best_z.clamp(lo + 0.04, hi - 0.04)
+    };
+
+    let front_z = find_arch_z(f_lo, f_hi, z_min + len * 0.21);
+    let rear_z = find_arch_z(r_lo, r_hi, z_max - len * 0.20);
+    let width_front = (rf * 0.70).clamp(0.18, 0.28);
+    let width_rear = (rr * 0.76).clamp(0.19, 0.31);
+    let half_track = (half_w - width_rear * 0.44).clamp(0.56, 0.98);
+
+    WheelPlacement {
+        front_z,
+        rear_z,
+        half_track,
+        radius_front: rf,
+        radius_rear: rr,
+        width_front,
+        width_rear,
+    }
+}
+
+fn sample_pat0_swatch(pat: &[u8], variant_idx: usize) -> Option<[f32; 3]> {
+    if pat.len() < 0x20 || &pat[0..4] != PAT0_MAGIC {
+        return None;
+    }
+    let nvar = r_u16(pat, 0x10) as usize;
+    let nent = r_u16(pat, 0x12) as usize;
+    if nvar == 0 || nent == 0 {
+        return None;
+    }
+    let idx = variant_idx % nvar;
+    let ref_idx = if nvar > 1 { if idx == 0 { 1 } else { 0 } } else { idx };
+    let row_start = 0x20 + idx * nent * 4;
+    let ref_start = 0x20 + ref_idx * nent * 4;
+    if row_start + nent * 4 > pat.len() || ref_start + nent * 4 > pat.len() {
+        return None;
+    }
+    // Pat0 entries >= 0x400 with len >= 16 (multiple of 4) are RGBA CLUT patches for the painted
+    // body texture. Only inspect entries whose RGB actually differs from another paint variant so
+    // constant taillight/badge colors do not hijack the swatch.
+    let mut sum = [0.0f64; 3];
+    let mut wsum = 0.0f64;
+    let mut fallback_sum = [0.0f64; 3];
+    let mut fallback_cnt = 0u64;
+    for k in 0..nent {
+        let eo = r_u32(pat, row_start + k * 4) as usize;
+        let ro = r_u32(pat, ref_start + k * 4) as usize;
+        if eo == 0 || eo + 8 > pat.len() {
+            continue;
+        }
+        let dst = r_u32(pat, eo) as usize;
+        let len = r_u32(pat, eo + 4) as usize;
+        if dst < 0x400 || len < 16 || len % 4 != 0 || eo + 8 + len > pat.len() {
+            continue;
+        }
+        let ref_slice = if ro > 0
+            && ro + 8 + len <= pat.len()
+            && r_u32(pat, ro) as usize == dst
+            && r_u32(pat, ro + 4) as usize == len
+        {
+            Some(&pat[ro + 8..ro + 8 + len])
+        } else {
+            None
+        };
+        let cur_slice = &pat[eo + 8..eo + 8 + len];
+        for (pi, px) in cur_slice.chunks_exact(4).enumerate() {
+            if px[3] < 0x40 || px[3] > 0x80 {
+                continue;
+            }
+            let r = px[0] as f64 / 255.0;
+            let g = px[1] as f64 / 255.0;
+            let b = px[2] as f64 / 255.0;
+            let changed = if nvar == 1 {
+                true
+            } else if let Some(rs) = ref_slice {
+                let rp = &rs[pi * 4..pi * 4 + 4];
+                (px[0] as i32 - rp[0] as i32).abs()
+                    + (px[1] as i32 - rp[1] as i32).abs()
+                    + (px[2] as i32 - rp[2] as i32).abs()
+                    >= 8
+            } else {
+                false
+            };
+            fallback_sum[0] += r;
+            fallback_sum[1] += g;
+            fallback_sum[2] += b;
+            fallback_cnt += 1;
+            if changed {
+                let hi = r.max(g).max(b);
+                let lo = r.min(g).min(b);
+                let sat = if hi > 1e-3 { (hi - lo) / hi } else { 0.0 };
+                let w = 0.25 + hi + sat * 1.5;
+                sum[0] += r * w;
+                sum[1] += g * w;
+                sum[2] += b * w;
+                wsum += w;
+            }
+        }
+    }
+    if wsum > 0.0 {
+        let mut rgb = [(sum[0] / wsum) as f32, (sum[1] / wsum) as f32, (sum[2] / wsum) as f32];
+        // Lift dark PS2 CLUT swatches gently while preserving genuine black paints.
+        let hi = rgb[0].max(rgb[1]).max(rgb[2]);
+        if hi > 0.07 {
+            let boost = (0.72 / hi).clamp(1.0, 2.2);
+            rgb = [(rgb[0] * boost).min(1.0), (rgb[1] * boost).min(1.0), (rgb[2] * boost).min(1.0)];
+        }
+        return Some(rgb);
+    }
+    if fallback_cnt > 0 {
+        let c = fallback_cnt as f64;
+        return Some([
+            (fallback_sum[0] / c) as f32,
+            (fallback_sum[1] / c) as f32,
+            (fallback_sum[2] / c) as f32,
+        ]);
+    }
+    None
+}
+
+fn sample_paint_swatch(body: &ModelSet) -> [f32; 3] {
+    if let Some(ts) = body.texture_sets.first() {
+        for dt in &ts.textures {
+            if !dt.is_all_zero && dt.width >= 64 && dt.rgba.len() >= 64 * 4 {
+                let mut r = 0u64;
+                let mut g = 0u64;
+                let mut b = 0u64;
+                let mut n = 0u64;
+                for px in dt.rgba.chunks_exact(4).step_by(17) {
+                    if px[3] > 200 && (px[0] as u16 + px[1] as u16 + px[2] as u16) > 40 {
+                        r += px[0] as u64;
+                        g += px[1] as u64;
+                        b += px[2] as u64;
+                        n += 1;
+                    }
+                }
+                if n > 8 {
+                    return [
+                        (r as f32 / n as f32) / 255.0,
+                        (g as f32 / n as f32) / 255.0,
+                        (b as f32 / n as f32) / 255.0,
+                    ];
+                }
+            }
+        }
+    }
+    [0.75, 0.78, 0.82]
+}
+
 /// Parse a `CAR4` container and extract its primary body (and optional extra) `MDLS`.
 pub fn parse_car4(name: &str, data: &[u8], include_all_parts: bool) -> Result<SceneMesh> {
     if data.len() < 0x40 || &data[0..4] != CAR4_MAGIC {
         return Err(Error::Format("invalid CAR4 header".to_string()));
     }
-    // Header pointers: 0x18 main body MDLS, 0x20 interior/LOD MDLS, 0x2C/0x30 wheel MDLS, 0x34 extra.
     let slots: &[usize] = if include_all_parts {
         &[0x18, 0x20, 0x2C, 0x30, 0x34]
     } else {
@@ -148,10 +643,7 @@ pub fn parse_car4(name: &str, data: &[u8], include_all_parts: bool) -> Result<Sc
     let mut bounds = Aabb::EMPTY;
     for &slot in slots {
         let off = r_u32(data, slot) as usize;
-        if off == 0 || off + 0x50 > data.len() {
-            continue;
-        }
-        if &data[off..off + 4] != MDLS_MAGIC {
+        if off == 0 || off + 0x50 > data.len() || &data[off..off + 4] != MDLS_MAGIC {
             continue;
         }
         let ms = parse_mdls(&data[off..], true)?;
@@ -169,6 +661,74 @@ pub fn parse_car4(name: &str, data: &[u8], include_all_parts: bool) -> Result<Sc
         bounds,
         is_course: false,
         include_aux_passes: include_all_parts,
+    })
+}
+
+/// Parse a course container into primary world + props + sky/horizon `MDLS` plus `RNW4` runway.
+pub fn parse_course_asset(name: &str, data: &[u8]) -> Result<CourseAsset> {
+    if data.len() < 0x100 {
+        return Err(Error::Format("course file too small".to_string()));
+    }
+    let mut world_sets = Vec::new();
+    let sky_sets = Vec::new();
+    let mut bounds = Aabb::EMPTY;
+
+    // Slot 1 is the primary full-detail world MDLS. (Slots 5 & 13 are low-detail
+    // mirror/env-map reflection copies of the same track that would overlap the road.)
+    let off1 = r_u32(data, 4) as usize;
+    if off1 >= 0x100 && off1 + 0x50 <= data.len() && &data[off1..off1 + 4] == MDLS_MAGIC {
+        if let Ok(ms) = parse_mdls(&data[off1..], true) {
+            bounds.merge(ms.bounds);
+            world_sets.push(ms);
+        }
+    }
+    if world_sets.is_empty() {
+        for i in 0..32 {
+            let off = r_u32(data, i * 4) as usize;
+            if off >= 0x100 && off + 0x50 <= data.len() && &data[off..off + 4] == MDLS_MAGIC {
+                if let Ok(ms) = parse_mdls(&data[off..], true) {
+                    bounds.merge(ms.bounds);
+                    world_sets.push(ms);
+                    break;
+                }
+            }
+        }
+    }
+    if world_sets.is_empty() {
+        return Err(Error::Format("course contains no MDLS chunks".to_string()));
+    }
+
+    // Leave sky_sets empty so the renderer's clean sunlit horizon gradient displays without
+    // an opaque untextured dome (PS2 slots 9/22 use runtime Env0 sky-blend shading).
+
+    // Slot 55: RNW4 runway (collision mesh, starting grid, ribbon, walls).
+    let rnw_off = r_u32(data, 55 * 4) as usize;
+    let runway = if rnw_off >= 0x100
+        && rnw_off + 0xA0 <= data.len()
+        && &data[rnw_off..rnw_off + 4] == RNW4_MAGIC
+    {
+        Runway::parse(&data[rnw_off..]).unwrap_or_else(|_| Runway::fallback_from_bounds(bounds))
+    } else {
+        // Fallback scan of header slots 32..64 for RNW4.
+        let mut found = None;
+        for i in 32..64 {
+            let off = r_u32(data, i * 4) as usize;
+            if off >= 0x100 && off + 0xA0 <= data.len() && &data[off..off + 4] == RNW4_MAGIC {
+                if let Ok(rw) = Runway::parse(&data[off..]) {
+                    found = Some(rw);
+                    break;
+                }
+            }
+        }
+        found.unwrap_or_else(|| Runway::fallback_from_bounds(bounds))
+    };
+
+    Ok(CourseAsset {
+        name: name.to_string(),
+        world_sets,
+        sky_sets,
+        runway,
+        bounds,
     })
 }
 

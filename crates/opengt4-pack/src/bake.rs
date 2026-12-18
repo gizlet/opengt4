@@ -478,16 +478,22 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
                 };
                 let entry = usage.entry(tref).or_default();
                 entry.tris += pkt.indices.len() / 3;
-                if opts.is_course {
-                    let pool = if dt.has_translucent {
+                let pool = if opts.is_course {
+                    if dt.has_translucent {
                         2
                     } else if dt.has_alpha {
                         1
                     } else {
                         0
-                    };
-                    entry.alpha_pool = entry.alpha_pool.max(pool);
-                }
+                    }
+                } else if shape.vm_blend && dt.has_alpha {
+                    2
+                } else if dt.has_alpha {
+                    1
+                } else {
+                    0
+                };
+                entry.alpha_pool = entry.alpha_pool.max(pool);
                 for v in &pkt.vertices {
                     if !v.uv[0].is_finite() || !v.uv[1].is_finite() {
                         entry.finite = false;
@@ -910,11 +916,13 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
                     }
                 };
 
-                let alpha_mode: u8 = if is_car_glass || (!opts.is_course && diffuse[3] < 0.90) {
+                let alpha_mode: u8 = if is_car_glass
+                    || (!opts.is_course && (diffuse[3] < 0.90 || (shape.vm_blend && has_alpha)))
+                {
                     2
                 } else if opts.is_course && has_translucent {
                     2
-                } else if opts.is_course && has_alpha {
+                } else if has_alpha {
                     1
                 } else {
                     0

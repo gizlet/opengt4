@@ -2,42 +2,65 @@
 //! Uses an embedded 5×7 bitmap font so zero external font files are needed on
 //! macOS or ARM64 handhelds.
 
-use std::os::raw::c_void;
+use game_kit_gfx::{
+    slice_as_bytes, Bindings, BlendState, BufferDesc, BufferId, BufferKind, BufferUsage, CullMode,
+    DepthState, GfxDevice, Pass, PipelineDesc, PipelineId, Primitive, ShaderId, VertexAttr,
+    VertexBufferLayout, VertexFormat, VertexStep,
+};
 
-use crate::gl::*;
+use crate::shader::{HudUniforms, HUD};
 
 /// Batched 2D vertex stream (`x, y, r, g, b, a` = 6 floats per vertex).
 pub struct Hud2D {
     verts: Vec<f32>,
-    vao: GLuint,
-    vbo: GLuint,
-    prog: GLuint,
-    u_screen: GLint,
+    vbo: BufferId,
+    shader: ShaderId,
+    pipe: PipelineId,
 }
 
 impl Hud2D {
-    pub fn new(gl: &Gl, prog: GLuint) -> Self {
-        let (mut vao, mut vbo) = (0, 0);
-        unsafe {
-            (gl.GenVertexArrays)(1, &mut vao);
-            (gl.BindVertexArray)(vao);
-            (gl.GenBuffers)(1, &mut vbo);
-            (gl.BindBuffer)(GL_ARRAY_BUFFER, vbo);
-            let stride = (6 * std::mem::size_of::<f32>()) as GLsizei;
-            (gl.EnableVertexAttribArray)(0);
-            (gl.VertexAttribPointer)(0, 2, GL_FLOAT, GL_FALSE, stride, std::ptr::null());
-            (gl.EnableVertexAttribArray)(1);
-            (gl.VertexAttribPointer)(1, 4, GL_FLOAT, GL_FALSE, stride, 8 as *const c_void);
-            (gl.BindVertexArray)(0);
-        }
-        let u_screen = gl.uniform_loc(prog, "uScreen");
-        Self {
+    pub fn new(gpu: &mut GfxDevice) -> Result<Self, String> {
+        let shader = gpu.create_shader(&HUD)?;
+        let layout = [VertexBufferLayout {
+            stride: (6 * std::mem::size_of::<f32>()) as u32,
+            step: VertexStep::PerVertex,
+            attrs: &[
+                VertexAttr {
+                    location: 0,
+                    offset: 0,
+                    format: VertexFormat::Float2,
+                },
+                VertexAttr {
+                    location: 1,
+                    offset: 8,
+                    format: VertexFormat::Float4,
+                },
+            ],
+        }];
+        let pipe = gpu.create_pipeline(&PipelineDesc {
+            shader,
+            vertex_buffers: &layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            blend: Some(BlendState::ALPHA),
+            has_depth_attachment: true,
+            label: "hud2d",
+            ..Default::default()
+        })?;
+        let vbo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Vertex,
+            usage: BufferUsage::Stream,
+            size: 65_536 * std::mem::size_of::<f32>(),
+            data: None,
+            label: "hud2d_vbo",
+        })?;
+        Ok(Self {
             verts: Vec::with_capacity(65_536),
-            vao,
             vbo,
-            prog,
-            u_screen,
-        }
+            shader,
+            pipe,
+        })
     }
 
     pub fn clear(&mut self) {
@@ -182,42 +205,42 @@ impl Hud2D {
         self.text_shadow(s, rx - w, y, scale, c);
     }
 
-    pub fn flush(&mut self, gl: &Gl, width: i32, height: i32) {
-        if self.verts.is_empty() {
-            return;
-        }
-        unsafe {
-            (gl.Disable)(GL_DEPTH_TEST);
-            (gl.Disable)(GL_CULL_FACE);
-            (gl.Enable)(GL_BLEND);
-            (gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            (gl.UseProgram)(self.prog);
-            (gl.Uniform2f)(self.u_screen, width.max(1) as f32, height.max(1) as f32);
-            (gl.BindVertexArray)(self.vao);
-            (gl.BindBuffer)(GL_ARRAY_BUFFER, self.vbo);
-            (gl.BufferData)(
-                GL_ARRAY_BUFFER,
-                (self.verts.len() * std::mem::size_of::<f32>()) as GLsizeiptr,
-                self.verts.as_ptr() as *const c_void,
-                GL_DYNAMIC_DRAW,
-            );
-            (gl.DrawArrays)(GL_TRIANGLES, 0, (self.verts.len() / 6) as GLsizei);
-            (gl.BindVertexArray)(0);
-            (gl.Disable)(GL_BLEND);
-            (gl.Enable)(GL_DEPTH_TEST);
+    /// Upload queued HUD vertices before starting a render pass; returns vertex count to draw.
+    pub fn upload(&mut self, gpu: &mut GfxDevice) -> u32 {
+        let count = (self.verts.len() / 6) as u32;
+        if count > 0 {
+            gpu.update_buffer(self.vbo, slice_as_bytes(&self.verts));
         }
         self.verts.clear();
+        count
     }
 
-    pub fn destroy(&mut self, gl: &Gl) {
-        unsafe {
-            (gl.DeleteBuffers)(1, &self.vbo);
-            (gl.DeleteVertexArrays)(1, &self.vao);
-            (gl.DeleteProgram)(self.prog);
+    /// Emit the previously uploaded HUD batch inside an active render pass.
+    pub fn draw(&self, pass: &mut Pass<'_>, vertex_count: u32, width: i32, height: i32) {
+        if vertex_count == 0 {
+            return;
         }
-        self.vbo = 0;
-        self.vao = 0;
-        self.prog = 0;
+        pass.set_pipeline(self.pipe);
+        pass.set_uniform(
+            0,
+            &HudUniforms {
+                screen: [width.max(1) as f32, height.max(1) as f32, 0.0, 0.0],
+            },
+        );
+        pass.set_bindings(&Bindings {
+            vertex_buffers: &[self.vbo],
+            ..Default::default()
+        });
+        pass.draw(0, vertex_count, 1);
+    }
+
+    pub fn destroy(&mut self, gpu: &mut GfxDevice) {
+        gpu.destroy_buffer(self.vbo);
+        gpu.destroy_pipeline(self.pipe);
+        gpu.destroy_shader(self.shader);
+        self.vbo = BufferId::INVALID;
+        self.pipe = PipelineId::INVALID;
+        self.shader = ShaderId::INVALID;
     }
 }
 

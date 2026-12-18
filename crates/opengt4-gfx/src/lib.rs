@@ -1,11 +1,11 @@
-//! Minimal dual OpenGL 3.3 Core (macOS) / OpenGL ES 3.0 (Linux AArch64) viewer,
-//! batched race renderer, 2D HUD, offscreen PPM capture, and software audio mixer.
+//! Backend-agnostic `game-kit-gfx` RHI viewer (OpenGL 3.3 Core / GLES 3.0 / Vulkan 1.3),
+//! batched race renderer, 2D HUD, offscreen PPM capture, and procedural software audio mixer.
 
 pub mod audio;
-pub mod gl;
+pub use game_kit_gfx as gfx;
+pub use game_kit_host::sdl;
 pub mod hud2d;
 pub mod renderer;
-pub mod sdl;
 pub mod shader;
 
 pub use audio::{AudioMixer, EngineAudioState, SfxEvent, SAMPLE_RATE};

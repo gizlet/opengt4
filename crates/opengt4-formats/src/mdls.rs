@@ -10,6 +10,8 @@ const MDLS_MAGIC: &[u8; 4] = b"MDLS";
 const CAR4_MAGIC: &[u8; 4] = b"CAR4";
 const PAT0_MAGIC: &[u8; 4] = b"Pat0";
 const RNW4_MAGIC: &[u8; 4] = b"RNW4";
+const VLS0_MAGIC: &[u8; 4] = b"Vls0";
+const ENV0_MAGIC: &[u8; 4] = b"Env0";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Vertex {
@@ -54,6 +56,8 @@ pub struct SubMesh {
 
 #[derive(Debug, Clone)]
 pub struct Shape {
+    /// Original 0-based slot index in the parent `MDLS` shape pointer table.
+    pub source_index: usize,
     pub format: u16,
     pub pos_scale: f32,
     pub packets: Vec<SubMesh>,
@@ -137,13 +141,228 @@ pub struct CarAsset {
     pub paint_preview_rgb: [f32; 3],
 }
 
+/// Parsed `Env0` lighting and fog parameters from a course container (slot 32).
+#[derive(Debug, Clone, Copy)]
+pub struct CourseEnv {
+    pub sun_dir: Vec3,
+    pub fog_color: Vec3,
+    pub sky_horizon: Vec3,
+    pub ambient: Vec3,
+    pub sun_diffuse: Vec3,
+    pub far_clip: f32,
+}
+
+/// One potentially-visible-set (PVS) sample node in a `Vls0` chunk.
+#[derive(Debug, Clone)]
+pub struct VlsNode {
+    pub x: f32,
+    pub z: f32,
+    /// Indices into the primary world `ModelSet::models` array.
+    pub models: Vec<u16>,
+}
+
+/// Precomputed visibility list (`Vls0`, course slot 2) paired with the primary world `MDLS`.
+#[derive(Debug, Clone)]
+pub struct Vls0 {
+    pub nodes: Vec<VlsNode>,
+}
+
+impl Vls0 {
+    /// Parse a `Vls0` chunk starting at `data[0]`.
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() < 0x38 || &data[0..4] != VLS0_MAGIC {
+            return None;
+        }
+        let chunk_size = r_u32(data, 0x14) as usize;
+        let bound = if chunk_size >= 0x38 {
+            chunk_size.min(data.len())
+        } else {
+            data.len()
+        };
+        let node_count = r_u32(data, 0x30) as usize;
+        let nodes_off = r_u32(data, 0x34) as usize;
+        if node_count == 0
+            || node_count > 4096
+            || nodes_off < 0x38
+            || nodes_off.checked_add(node_count.checked_mul(16)?)? > bound
+        {
+            return None;
+        }
+        let mut nodes = Vec::with_capacity(node_count);
+        for i in 0..node_count {
+            let o = nodes_off + i * 16;
+            let list_off = r_u32(data, o) as usize;
+            let x = r_f32(data, o + 4);
+            let z = r_f32(data, o + 12);
+            if !x.is_finite() || !z.is_finite() || list_off < 0x38 || list_off + 2 > bound {
+                continue;
+            }
+            let cnt = r_u16(data, list_off) as usize;
+            if list_off + 2 + cnt * 2 > bound {
+                continue;
+            }
+            let mut models = Vec::with_capacity(cnt);
+            for k in 0..cnt {
+                models.push(r_u16(data, list_off + 2 + k * 2));
+            }
+            nodes.push(VlsNode { x, z, models });
+        }
+        if nodes.is_empty() {
+            None
+        } else {
+            Some(Self { nodes })
+        }
+    }
+
+    /// Return the indices of up to two nearest PVS nodes to `(x, z)` within `max_dist`,
+    /// or `None` if the camera is outside the PVS coverage corridor.
+    pub fn nearest_pair(&self, x: f32, z: f32, max_dist: f32) -> Option<(usize, usize)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best0 = (usize::MAX, f32::INFINITY);
+        let mut best1 = (usize::MAX, f32::INFINITY);
+        for (i, n) in self.nodes.iter().enumerate() {
+            let dx = n.x - x;
+            let dz = n.z - z;
+            let d2 = dx * dx + dz * dz;
+            if d2 < best0.1 {
+                best1 = best0;
+                best0 = (i, d2);
+            } else if d2 < best1.1 {
+                best1 = (i, d2);
+            }
+        }
+        if best0.0 == usize::MAX || best0.1 > max_dist * max_dist {
+            return None;
+        }
+        let second = if best1.0 != usize::MAX && best1.1 <= max_dist * max_dist {
+            best1.0
+        } else {
+            best0.0
+        };
+        Some((best0.0, second))
+    }
+
+    /// Build a per-`source_index` bitmask (one bit per `VlsNode`) indicating which PVS nodes
+    /// can see each shape. An empty `Vec<u64>` means "always visible" (shape was not mapped by
+    /// any `ModelNode` draw list, so fall back to frustum culling only).
+    pub fn build_shape_masks(&self, ms: &ModelSet) -> Vec<Vec<u64>> {
+        let max_si = ms
+            .shapes
+            .iter()
+            .map(|s| s.source_index + 1)
+            .max()
+            .unwrap_or(0);
+        let words = self.nodes.len().div_ceil(64);
+        let mut mapped = vec![false; max_si];
+        for m in &ms.models {
+            for d in &m.draws {
+                if d.shape_index < max_si {
+                    mapped[d.shape_index] = true;
+                }
+            }
+        }
+        let mut masks: Vec<Vec<u64>> = mapped
+            .iter()
+            .map(|&is_m| if is_m { vec![0u64; words] } else { Vec::new() })
+            .collect();
+        for (ni, node) in self.nodes.iter().enumerate() {
+            let w = ni / 64;
+            let bit = 1u64 << (ni % 64);
+            for &mi in &node.models {
+                if let Some(m) = ms.models.get(mi as usize) {
+                    for d in &m.draws {
+                        if let Some(mask) = masks.get_mut(d.shape_index) {
+                            if !mask.is_empty() {
+                                mask[w] |= bit;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        masks
+    }
+}
+
+/// Parse an `Env0` lighting/fog chunk starting at `data[0]`, returning `None` if fields fail
+/// sanity bounds.
+pub fn parse_env0(data: &[u8]) -> Option<CourseEnv> {
+    if data.len() < 0x100 || &data[0..4] != ENV0_MAGIC {
+        return None;
+    }
+    let finite_rgb = |off: usize, hi: f32| -> Option<Vec3> {
+        let c = [r_f32(data, off), r_f32(data, off + 4), r_f32(data, off + 8)];
+        if c.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= hi) {
+            Some(c)
+        } else {
+            None
+        }
+    };
+    let far_clip = r_f32(data, 0x20);
+    let far_clip = if far_clip.is_finite() && (200.0..=50_000.0).contains(&far_clip) {
+        far_clip
+    } else {
+        4000.0
+    };
+    let fog_color = finite_rgb(0x60, 1.5)?;
+    let sky_horizon = finite_rgb(0x80, 1.5)?;
+    let raw_sun = [r_f32(data, 0xD0), r_f32(data, 0xD4), r_f32(data, 0xD8)];
+    let sun_len = (raw_sun[0] * raw_sun[0] + raw_sun[1] * raw_sun[1] + raw_sun[2] * raw_sun[2]).sqrt();
+    if !sun_len.is_finite() || !(0.5..=1.5).contains(&sun_len) {
+        return None;
+    }
+    let sun_dir = [raw_sun[0] / sun_len, raw_sun[1] / sun_len, raw_sun[2] / sun_len];
+    if sun_dir[1] < 0.02 {
+        return None;
+    }
+    let ambient = finite_rgb(0xE0, 1.5).unwrap_or([0.32, 0.32, 0.32]);
+    let sun_diffuse = finite_rgb(0xF0, 1.5).unwrap_or([1.0, 0.98, 0.95]);
+    Some(CourseEnv {
+        sun_dir,
+        fog_color,
+        sky_horizon,
+        ambient,
+        sun_diffuse,
+        far_clip,
+    })
+}
+
+/// Extract the raw `RNW4` slice embedded in a course container (slot 55, or fallback scan 32..64).
+pub fn extract_course_rnw4_bytes(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 0x100 {
+        return None;
+    }
+    let try_slot = |slot: usize| -> Option<usize> {
+        let off = r_u32(data, slot * 4) as usize;
+        if off >= 0x100 && off + 0xA0 <= data.len() && &data[off..off + 4] == RNW4_MAGIC {
+            Some(off)
+        } else {
+            None
+        }
+    };
+    let start = try_slot(55).or_else(|| (32..64).find_map(try_slot))?;
+    // Bound by the smallest subsequent header slot offset (if any) to avoid trailing padding.
+    let mut end = data.len();
+    for i in 0..64 {
+        let off = r_u32(data, i * 4) as usize;
+        if off > start && off < end {
+            end = off;
+        }
+    }
+    Some(&data[start..end])
+}
+
 /// Complete decoded course asset (primary world `MDLS`, optional extra/horizon
-/// `MDLS` slots, and `RNW4` collision/spline/grid runway).
+/// `MDLS` slots, `Env0` lighting/fog, `Vls0` PVS, and `RNW4` collision/spline/grid runway).
 #[derive(Debug, Clone)]
 pub struct CourseAsset {
     pub name: String,
     pub world_sets: Vec<ModelSet>,
     pub sky_sets: Vec<ModelSet>,
+    pub env: Option<CourseEnv>,
+    pub vls: Option<Vls0>,
     pub runway: Runway,
     pub bounds: Aabb,
 }
@@ -701,32 +920,42 @@ pub fn parse_course_asset(name: &str, data: &[u8]) -> Result<CourseAsset> {
     // Leave sky_sets empty so the renderer's clean sunlit horizon gradient displays without
     // an opaque untextured dome (PS2 slots 9/22 use runtime Env0 sky-blend shading).
 
-    // Slot 55: RNW4 runway (collision mesh, starting grid, ribbon, walls).
-    let rnw_off = r_u32(data, 55 * 4) as usize;
-    let runway = if rnw_off >= 0x100
-        && rnw_off + 0xA0 <= data.len()
-        && &data[rnw_off..rnw_off + 4] == RNW4_MAGIC
-    {
-        Runway::parse(&data[rnw_off..]).unwrap_or_else(|_| Runway::fallback_from_bounds(bounds))
-    } else {
-        // Fallback scan of header slots 32..64 for RNW4.
-        let mut found = None;
-        for i in 32..64 {
-            let off = r_u32(data, i * 4) as usize;
-            if off >= 0x100 && off + 0xA0 <= data.len() && &data[off..off + 4] == RNW4_MAGIC {
-                if let Ok(rw) = Runway::parse(&data[off..]) {
-                    found = Some(rw);
-                    break;
-                }
-            }
+    // Slot 2: Vls0 precomputed visibility list paired with slot 1 world MDLS.
+    let vls = if world_sets.len() == 1 && off1 >= 0x100 {
+        let voff = r_u32(data, 2 * 4) as usize;
+        if voff >= 0x100 && voff + 0x38 <= data.len() {
+            Vls0::parse(&data[voff..])
+        } else {
+            None
         }
-        found.unwrap_or_else(|| Runway::fallback_from_bounds(bounds))
+    } else {
+        None
     };
+
+    // Slot 32 (or scan 28..44): Env0 lighting & fog parameters.
+    let env = {
+        let try_env = |slot: usize| -> Option<CourseEnv> {
+            let off = r_u32(data, slot * 4) as usize;
+            if off >= 0x100 && off + 0x100 <= data.len() {
+                parse_env0(&data[off..])
+            } else {
+                None
+            }
+        };
+        try_env(32).or_else(|| (28..44).find_map(try_env))
+    };
+
+    // Slot 55 (fallback 32..64): RNW4 runway (collision mesh, starting grid, ribbon, walls).
+    let runway = extract_course_rnw4_bytes(data)
+        .and_then(|slice| Runway::parse(slice).ok())
+        .unwrap_or_else(|| Runway::fallback_from_bounds(bounds));
 
     Ok(CourseAsset {
         name: name.to_string(),
         world_sets,
         sky_sets,
+        env,
+        vls,
         runway,
         bounds,
     })
@@ -861,7 +1090,7 @@ pub fn parse_mdls(data: &[u8], decode_textures: bool) -> Result<ModelSet> {
             if so == 0 || so + 16 > bound {
                 continue;
             }
-            let mut shape = parse_shape(&data[so..bound])?;
+            let mut shape = parse_shape(si, &data[so..bound])?;
             let ts_idx = shape_texset[si];
             for pkt in &mut shape.packets {
                 pkt.texset_id = ts_idx;
@@ -947,7 +1176,7 @@ fn scan_model_draws(code: &[u8], shape_count: usize, texset_count: usize) -> Vec
     out
 }
 
-fn parse_shape(data: &[u8]) -> Result<Shape> {
+fn parse_shape(source_index: usize, data: &[u8]) -> Result<Shape> {
     let raw_scale = r_f32(data, 4);
     let pos_scale = if raw_scale.is_finite() && raw_scale.abs() > 1e-12 {
         raw_scale
@@ -982,6 +1211,7 @@ fn parse_shape(data: &[u8]) -> Result<Shape> {
     }
 
     Ok(Shape {
+        source_index,
         format,
         pos_scale,
         packets,
@@ -1345,5 +1575,51 @@ mod tests {
         assert_eq!(sub.indices.len(), 6);
         assert_eq!(sub.tex_id, 1);
         assert_eq!(sub.material_id, 1);
+    }
+
+    #[test]
+    fn vls0_and_env0_parse_synthetic_chunks() {
+        // Synthetic Vls0: 2 nodes, list at 0x40 and 0x50, node table at 0x60.
+        let mut v = vec![0u8; 0x80];
+        v[0..4].copy_from_slice(b"Vls0");
+        v[0x14..0x18].copy_from_slice(&(0x80u32).to_le_bytes());
+        v[0x30..0x34].copy_from_slice(&(2u32).to_le_bytes());
+        v[0x34..0x38].copy_from_slice(&(0x60u32).to_le_bytes());
+        v[0x40..0x42].copy_from_slice(&(2u16).to_le_bytes());
+        v[0x42..0x44].copy_from_slice(&(1u16).to_le_bytes());
+        v[0x44..0x46].copy_from_slice(&(3u16).to_le_bytes());
+        v[0x50..0x52].copy_from_slice(&(1u16).to_le_bytes());
+        v[0x52..0x54].copy_from_slice(&(2u16).to_le_bytes());
+        // Node 0 at (10, 20)
+        v[0x60..0x64].copy_from_slice(&(0x40u32).to_le_bytes());
+        v[0x64..0x68].copy_from_slice(&(10.0f32).to_le_bytes());
+        v[0x6C..0x70].copy_from_slice(&(20.0f32).to_le_bytes());
+        // Node 1 at (50, 20)
+        v[0x70..0x74].copy_from_slice(&(0x50u32).to_le_bytes());
+        v[0x74..0x78].copy_from_slice(&(50.0f32).to_le_bytes());
+        v[0x7C..0x80].copy_from_slice(&(20.0f32).to_le_bytes());
+
+        let vls = Vls0::parse(&v).expect("parse vls0");
+        assert_eq!(vls.nodes.len(), 2);
+        assert_eq!(vls.nodes[0].models, vec![1, 3]);
+        assert_eq!(vls.nearest_pair(12.0, 21.0, 100.0), Some((0, 1)));
+        assert_eq!(vls.nearest_pair(500.0, 500.0, 100.0), None);
+
+        // Synthetic Env0.
+        let mut e = vec![0u8; 0x100];
+        e[0..4].copy_from_slice(b"Env0");
+        e[0x20..0x24].copy_from_slice(&(5000.0f32).to_le_bytes());
+        for (i, f) in [0.7f32, 0.72, 0.68, 1.0].iter().enumerate() {
+            e[0x60 + i * 4..0x64 + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        for (i, f) in [0.9f32, 0.85, 0.88, 1.0].iter().enumerate() {
+            e[0x80 + i * 4..0x84 + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        for (i, f) in [-0.6f32, 0.8, 0.0].iter().enumerate() {
+            e[0xD0 + i * 4..0xD4 + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        let env = parse_env0(&e).expect("parse env0");
+        assert!((env.sun_dir[1] - 0.8).abs() < 1e-4);
+        assert_eq!(env.far_clip, 5000.0);
     }
 }

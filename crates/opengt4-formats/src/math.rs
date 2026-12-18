@@ -245,3 +245,95 @@ impl Aabb {
         0.5 * length(self.size())
     }
 }
+
+/// Six normalized inward-facing clip planes `(nx, ny, nz, d)` extracted from a
+/// column-major OpenGL-style (`z in [-1, 1]`) view-projection matrix via the
+/// Gribb-Hartmann method.
+#[derive(Debug, Clone, Copy)]
+pub struct Frustum {
+    pub planes: [Vec4; 6],
+}
+
+impl Frustum {
+    pub fn from_view_proj(vp: Mat4) -> Self {
+        let m = &vp.0;
+        let row = |r: usize| -> Vec4 { [m[r], m[4 + r], m[8 + r], m[12 + r]] };
+        let r0 = row(0);
+        let r1 = row(1);
+        let r2 = row(2);
+        let r3 = row(3);
+        let norm = |p: Vec4| -> Vec4 {
+            let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            if l > 1e-8 {
+                [p[0] / l, p[1] / l, p[2] / l, p[3] / l]
+            } else {
+                p
+            }
+        };
+        let add4 = |a: Vec4, b: Vec4| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+        let sub4 = |a: Vec4, b: Vec4| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+        Self {
+            planes: [
+                norm(add4(r3, r0)), // left
+                norm(sub4(r3, r0)), // right
+                norm(add4(r3, r1)), // bottom
+                norm(sub4(r3, r1)), // top
+                norm(add4(r3, r2)), // near (z >= -w)
+                norm(sub4(r3, r2)), // far  (z <= w)
+            ],
+        }
+    }
+
+    /// Returns `true` if `aabb` is invalid or overlaps/lies inside the frustum.
+    #[inline]
+    pub fn intersects_aabb(&self, aabb: Aabb) -> bool {
+        if !aabb.is_valid() {
+            return true;
+        }
+        for p in &self.planes {
+            let px = if p[0] >= 0.0 { aabb.max[0] } else { aabb.min[0] };
+            let py = if p[1] >= 0.0 { aabb.max[1] } else { aabb.min[1] };
+            let pz = if p[2] >= 0.0 { aabb.max[2] } else { aabb.min[2] };
+            if p[0] * px + p[1] * py + p[2] * pz + p[3] < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if the sphere `(center, radius)` overlaps/lies inside the frustum.
+    #[inline]
+    pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        for p in &self.planes {
+            let d = p[0] * center[0] + p[1] * center[1] + p[2] * center[2] + p[3];
+            if d < -radius {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frustum_culls_behind_side_and_far_boxes() {
+        let view = Mat4::look_at([0.0, 2.0, 0.0], [0.0, 2.0, -10.0], [0.0, 1.0, 0.0]);
+        let proj = Mat4::perspective(60.0f32.to_radians(), 16.0 / 9.0, 0.5, 200.0);
+        let f = Frustum::from_view_proj(proj.mul(view));
+
+        let box_at = |c: Vec3, r: f32| Aabb {
+            min: [c[0] - r, c[1] - r, c[2] - r],
+            max: [c[0] + r, c[1] + r, c[2] + r],
+        };
+        assert!(f.intersects_aabb(box_at([0.0, 2.0, -20.0], 2.0)));
+        assert!(f.intersects_aabb(box_at([0.0, 2.0, -0.4], 0.5))); // straddles near
+        assert!(!f.intersects_aabb(box_at([0.0, 2.0, 10.0], 2.0))); // behind camera
+        assert!(!f.intersects_aabb(box_at([120.0, 2.0, -20.0], 2.0))); // far right
+        assert!(!f.intersects_aabb(box_at([0.0, 2.0, -260.0], 5.0))); // beyond far
+        assert!(f.intersects_sphere([0.0, 2.0, -50.0], 3.0));
+        assert!(!f.intersects_sphere([0.0, 2.0, 20.0], 3.0));
+    }
+}

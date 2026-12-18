@@ -14,14 +14,26 @@
 //! Packed output is derived solely from the user's legally owned disc on their
 //! own machine and must never be committed or redistributed.
 
+pub mod bake;
+pub mod v2;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+pub use game_kit_pack::etc2;
 use opengt4_formats::{AssetSource, Error, Result};
 
-/// Manifest schema version stored in `<output>/.opengt4/pack.json`.
+/// Manifest schema version stored in `<output>/.opengt4/pack.json` for `raw-v1`.
 pub const PACK_MANIFEST_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackFormat {
+    /// Raw extracted VFS files (v1).
+    RawV1,
+    /// Pre-atlased ETC2 `.og4tex` + zlib `.og4msh` with QEM LOD1 (v2, default).
+    Og4V2,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackMode {
@@ -33,6 +45,7 @@ pub enum PackMode {
 
 #[derive(Debug, Clone)]
 pub struct PackOptions {
+    pub format: PackFormat,
     pub mode: PackMode,
     pub include_bgm: bool,
     pub include_narration: bool,
@@ -43,11 +56,16 @@ pub struct PackOptions {
     pub cars: Vec<String>,
     pub courses: Vec<String>,
     pub max_texture_dim: u32,
+    /// Maximum `Pat0` paint variations to bake per car in `og4-v2` (default `1`).
+    pub max_paints: usize,
+    /// Generate QEM-decimated distant-car `lod1` meshes in `og4-v2` (default `true`).
+    pub generate_lod: bool,
 }
 
 impl Default for PackOptions {
     fn default() -> Self {
         Self {
+            format: PackFormat::Og4V2,
             mode: PackMode::Standalone,
             include_bgm: false,
             include_narration: false,
@@ -58,6 +76,8 @@ impl Default for PackOptions {
             cars: Vec::new(),
             courses: Vec::new(),
             max_texture_dim: 512,
+            max_paints: 1,
+            generate_lod: true,
         }
     }
 }
@@ -68,6 +88,9 @@ pub struct PackReport {
     pub files_skipped: usize,
     pub source_bytes: u64,
     pub output_bytes: u64,
+    pub textures_encoded: usize,
+    pub texture_pack_bytes: u64,
+    pub mesh_pack_bytes: u64,
 }
 
 /// Returns `true` if `dir` contains a locally packed dataset marker.
@@ -82,6 +105,9 @@ pub fn pack_source(
     opts: &PackOptions,
     mut on_progress: impl FnMut(usize, usize, &str),
 ) -> Result<PackReport> {
+    if opts.format == PackFormat::Og4V2 {
+        return v2::pack_source_v2(source, output, opts, on_progress);
+    }
     if output.exists() && !output.is_dir() {
         return Err(Error::Format(format!(
             "pack output exists and is not a directory: {}",
@@ -218,7 +244,7 @@ fn should_include(
     }
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

@@ -1,14 +1,12 @@
-// Ultra-lean vertex-lit opaque course shader:
-// - No per-draw DrawUniforms binding (world transform is identity, diffuse baked in vertex color).
-// - No branches, no `discard`, no `pow`/`reflect`/`normalize` in fragment stage.
-// - Keeps hardware Early-Z / HSR active on Mali-G31 and PowerVR TBDR GPUs.
+// Ultra-lean vertex-lit opaque course shader (32 B vertex, pure implicit-LOD `textureSample`).
+// No DrawUniforms, no branches, no `discard`, no `dFdx/dFdy` / `textureGrad`.
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
     sun_dir: vec4<f32>,
-    fog_range: vec4<f32>, // xy = near/far, z = max_fog
-    fog_color: vec4<f32>, // xyz = fog RGB
+    fog_range: vec4<f32>,
+    fog_color: vec4<f32>,
     params: vec4<i32>,
 };
 
@@ -25,7 +23,7 @@ struct VsIn {
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) lit_fog: vec4<f32>, // xyz = baked vertex light * color, w = fog factor
+    @location(0) lit_fog: vec4<f32>,
     @location(1) uv: vec2<f32>,
 };
 
@@ -38,8 +36,7 @@ fn vs_main(in: VsIn) -> VsOut {
     let ndotl = max(dot(n, frame.sun_dir.xyz), 0.0);
     let hemi = n.y * 0.5 + 0.5;
     let sun_tint = mix(vec3<f32>(0.84, 0.89, 0.96), vec3<f32>(1.18, 1.15, 1.07), ndotl * 0.55 + hemi * 0.45);
-    let vcol = in.color.rgb * (255.0 / 128.0);
-    let vlit = vcol * sun_tint * 1.62;
+    let vlit = in.color.rgb * (255.0 / 128.0) * sun_tint * 1.62;
 
     let dist = length(frame.eye_pos.xyz - in.pos);
     let inv_span = 1.0 / max(frame.fog_range.y - frame.fog_range.x, 1.0);

@@ -5,7 +5,10 @@
 #[path = "shaders_gen.rs"]
 mod generated;
 
-pub use generated::{BLIT, HUD, MESH, MESH_COURSE, MESH_COURSE_BLEND, MESH_CUTOUT, SKY};
+pub use generated::{
+    BLIT, HUD, MESH, MESH_COURSE, MESH_COURSE_BLEND, MESH_COURSE_BLEND_WRAP, MESH_COURSE_WRAP,
+    MESH_CUTOUT, MESH_CUTOUT_WRAP, MESH_WRAP, SKY,
+};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -13,8 +16,8 @@ pub struct FrameUniforms {
     pub view_proj: [f32; 16],
     pub eye_pos: [f32; 4],
     pub sun_dir: [f32; 4],
-    pub fog_range: [f32; 4], // [near, far, max_fog, 0]
-    pub fog_color: [f32; 4], // [r, g, b, 0]
+    pub fog_range: [f32; 4], // [near, far, max_fog, max_grad_x]
+    pub fog_color: [f32; 4], // [r, g, b, max_grad_y]
     pub params: [i32; 4],    // [mode, is_course, 0, 0]
 }
 
@@ -23,8 +26,8 @@ pub struct FrameUniforms {
 pub struct DrawUniforms {
     pub model: [f32; 16],
     pub diffuse: [f32; 4],
-    pub specular: [f32; 4],
-    pub emissive: [f32; 4],
+    pub specular: [f32; 4],  // [r, g, b, max_grad_y]
+    pub emissive: [f32; 4],  // [r, g, b, max_grad_x]
     pub flags: [i32; 4], // [use_tex, alpha_mode, unlit, 0]
 }
 

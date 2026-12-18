@@ -80,8 +80,8 @@ GAME & VIEWER OPTIONS:
   --no-bgm                  Disable disc .ads BGM playback (keep engine SFX)
   --width <PX>              Viewport width (default: 1280)
   --height <PX>             Viewport height (default: 720)
-  --render-scale <0.5..1.0> Internal 3D scale (auto 0.75 on GLES > 480p; HUD native)
-  --draw-dist <M>           Far draw distance in meters (default: 950 desktop, 650 GLES)
+  --render-scale <0.5..1.0> Internal 3D scale (auto ~448x336 on GLES; HUD native)
+  --draw-dist <M>           Far draw distance in meters (default: 950 desktop, 450 GLES)
   --max-tex <DIM>           Runtime max texture dimension (0 = unlimited)
   --backend <MODE>          auto | gl | vk | vk-or-gl (default: auto)
   --vsync <on|off>          Override swap interval (default: on)
@@ -110,7 +110,7 @@ PACK OPTIONS:
   --course <ID>             Include only specified course(s) (repeatable; implies subset)
   --paints <N>              Max Pat0 factory paints per car in v2 (default: 1)
   --no-qem-lod              Disable QEM-decimated distant-car LOD1 in v2
-  --course-lod <0.25..1.0>  Opaque course QEM retention ratio in v2 (default: 0.60)
+  --course-lod <0.20..1.0>  Course QEM retention ratio in v2 (default: 0.35)
   --include-bgm             Include bgm/ and music/ audio
   --include-narration       Include narration/ audio (v1)
   --no-sound                Exclude sound/ SFX (v1)
@@ -191,10 +191,10 @@ fn run_pack(args: &[String]) -> Result<(), String> {
                 i += 1;
                 opts.course_lod_ratio = args
                     .get(i)
-                    .ok_or("--course-lod requires a float in 0.25..=1.0")?
+                    .ok_or("--course-lod requires a float in 0.20..=1.0")?
                     .parse::<f32>()
                     .map_err(|_| "invalid --course-lod")?
-                    .clamp(0.25, 1.0);
+                    .clamp(0.20, 1.0);
             }
             "--include-bgm" => opts.include_bgm = true,
             "--include-narration" => opts.include_narration = true,
@@ -938,13 +938,10 @@ fn run_game(
         force_bitmap: false,
     };
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
-    renderer.render_scale = cfg.render_scale.unwrap_or_else(|| {
-        if renderer.gpu().caps().is_gles && (cfg.width as u64) * (cfg.height as u64) > 640 * 480 {
-            0.75
-        } else {
-            1.0
-        }
-    });
+    let (init_dw, init_dh) = win.drawable_size();
+    renderer.render_scale = cfg
+        .render_scale
+        .unwrap_or_else(|| default_render_scale(renderer.gpu().caps().is_gles, init_dw, init_dh));
     if let Some(dd) = cfg.draw_dist {
         renderer.draw_dist = dd;
     }
@@ -1508,6 +1505,21 @@ fn run_game(
     Ok(())
 }
 
+/// Pick a default internal 3D render scale targeting ~448×336 (150k px) offscreen FBO on GLES
+/// handheld TBDR GPUs (e.g. 640×480 -> 0.70, 1024×768 -> 0.50, 1280×720 -> 0.50) while keeping
+/// desktop and small displays at native 1.0.
+fn default_render_scale(is_gles: bool, w: i32, h: i32) -> f32 {
+    if !is_gles {
+        return 1.0;
+    }
+    let px = (w.max(1) as f64) * (h.max(1) as f64);
+    if px <= 480.0 * 360.0 {
+        return 1.0;
+    }
+    let target_px = 448.0 * 336.0;
+    ((target_px / px).sqrt() as f32).clamp(0.50, 0.85)
+}
+
 fn open_window_and_gfx(
     title: &str,
     width: i32,
@@ -1607,13 +1619,9 @@ fn run_test_drive(
         force_bitmap: false,
     };
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
-    renderer.render_scale = cfg.render_scale.unwrap_or_else(|| {
-        if renderer.gpu().caps().is_gles && (cfg.width as u64) * (cfg.height as u64) > 640 * 480 {
-            0.75
-        } else {
-            1.0
-        }
-    });
+    renderer.render_scale = cfg
+        .render_scale
+        .unwrap_or_else(|| default_render_scale(renderer.gpu().caps().is_gles, w, h));
     if let Some(dd) = cfg.draw_dist {
         renderer.draw_dist = dd;
     }
@@ -1921,13 +1929,10 @@ fn run_bench(
         force_bitmap: false,
     };
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
-    renderer.render_scale = cfg.render_scale.unwrap_or_else(|| {
-        if renderer.gpu().caps().is_gles && (cfg.width as u64) * (cfg.height as u64) > 640 * 480 {
-            0.75
-        } else {
-            1.0
-        }
-    });
+    let (init_dw, init_dh) = win.drawable_size();
+    renderer.render_scale = cfg
+        .render_scale
+        .unwrap_or_else(|| default_render_scale(renderer.gpu().caps().is_gles, init_dw, init_dh));
     if let Some(dd) = cfg.draw_dist {
         renderer.draw_dist = dd;
     }
@@ -2005,9 +2010,13 @@ fn run_bench(
     let mut times_ms = Vec::with_capacity(frames);
     let mut sum_draws = 0u64;
     let mut sum_tris = 0u64;
+    let mut sum_c_draws = 0u64;
+    let mut sum_c_tris = 0u64;
     let mut sum_culled = 0u64;
     let mut sum_ubos = 0u64;
     let mut sum_sim_ms = 0.0f64;
+    let mut sum_cpu_ms = 0.0f64;
+    let mut sum_swap_ms = 0.0f64;
     let mut last_stats = FrameStats::default();
     let t_start = Instant::now();
     for _ in 0..frames {
@@ -2032,11 +2041,17 @@ fn run_bench(
             false,
             |hud| draw_race_hud(hud, dw, dh, &sess, 0, true, None),
         );
+        let cpu_t = ft.elapsed().as_secs_f64() * 1000.0;
         win.swap();
-        times_ms.push(ft.elapsed().as_secs_f64() * 1000.0);
+        let total_t = ft.elapsed().as_secs_f64() * 1000.0;
+        times_ms.push(total_t);
         sum_sim_ms += sim_t;
+        sum_cpu_ms += cpu_t;
+        sum_swap_ms += (total_t - cpu_t).max(0.0);
         sum_draws += st.draw_calls as u64;
         sum_tris += st.triangles as u64;
+        sum_c_draws += st.course_draws as u64;
+        sum_c_tris += st.course_tris as u64;
         sum_culled += st.culled_draws as u64;
         sum_ubos += st.ubo_uploads as u64;
         last_stats = st;
@@ -2051,8 +2066,8 @@ fn run_bench(
     let p1_fps = if p99_ms > 0.01 { 1000.0 / p99_ms } else { 0.0 };
     println!(
         "BENCH backend={} gpu=\"{}\" etc2={} course={} out={}x{} render={}x{} scale={:.2} dist={:.0} frames={} \
-         avg_fps={:.1} p1_fps={:.1} avg_ms={:.2} sim_ms={:.2} p95_ms={:.2} p99_ms={:.2} \
-         avg_draws={} avg_culled={} avg_ubos={} avg_tris={} vram_mib={:.1}",
+         avg_fps={:.1} p1_fps={:.1} avg_ms={:.2} cpu_ms={:.2} swap_ms={:.2} sim_ms={:.2} p95_ms={:.2} p99_ms={:.2} \
+         avg_draws={} c_draws={} avg_culled={} avg_ubos={} avg_tris={} c_tris={} vram_mib={:.1}",
         renderer.backend_label(),
         renderer.gpu().caps().renderer_name,
         renderer.gpu().caps().supports_etc2,
@@ -2067,13 +2082,17 @@ fn run_bench(
         avg_fps,
         p1_fps,
         avg_ms,
+        sum_cpu_ms / n as f64,
+        sum_swap_ms / n as f64,
         sum_sim_ms / n as f64,
         p95_ms,
         p99_ms,
         sum_draws / n as u64,
+        sum_c_draws / n as u64,
         sum_culled / n as u64,
         sum_ubos / n as u64,
         sum_tris / n as u64,
+        sum_c_tris / n as u64,
         last_stats.vram_bytes as f64 / (1024.0 * 1024.0),
     );
     Ok(())

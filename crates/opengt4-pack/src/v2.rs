@@ -6,7 +6,7 @@
 //!   archive (`OG4TEX01`, v2), deduplicated by 64-bit content hash.
 //! - `meshes/cars/<id>.og4msh` — zlib-compressed pre-atlased car body, optional
 //!   QEM-decimated `lod1`, and optional normalized OEM front/rear wheel meshes.
-//! - `meshes/courses/<id>.og4msh` — zlib-compressed pre-atlased, 128 m-chunked
+//! - `meshes/courses/<id>.og4msh` — zlib-compressed pre-atlased, 64 m-chunked
 //!   course world with baked `Vls0` node bitmasks, `Env0`, and raw `RNW4` bytes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -27,8 +27,8 @@ use opengt4_formats::mdls::{
 use opengt4_formats::{AssetSource, Error, Result};
 
 use crate::bake::{
-    bake_model_sets, bake_normalized_wheel, decimate_car_lod, decimate_course_mesh, BakeOptions,
-    BakeOutput, BakedDraw, BakedMesh, BakedTexture, BakedVertex,
+    bake_model_sets, bake_normalized_wheel, BakeOptions, BakeOutput, BakedDraw, BakedMesh,
+    BakedTexture, BakedVertex,
 };
 use crate::{json_escape, PackMode, PackOptions, PackReport};
 
@@ -41,14 +41,15 @@ pub const OG4TEX_SPEC: TexPackSpec = TexPackSpec {
     max_read_version: 2,
 };
 
-const CAR_MAGIC: &[u8; 8] = b"OG4CAR02";
-const CRS_MAGIC: &[u8; 8] = b"OG4CRS02";
+const CAR_MAGIC: &[u8; 8] = b"OG4CAR03";
+const CRS_MAGIC: &[u8; 8] = b"OG4CRS03";
 
 #[derive(Debug, Clone)]
 pub struct TexKeyRef {
     pub key: String,
     pub clamp_s: bool,
     pub clamp_t: bool,
+    pub is_atlas: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -251,7 +252,7 @@ pub fn pack_source_v2(
     let mut unique_textures: HashMap<String, BakedTexture> = HashMap::new();
     let register_textures = |out: BakeOutput,
                              unique: &mut HashMap<String, BakedTexture>|
-     -> (BakedMesh, Vec<TexKeyRef>) {
+     -> (BakedMesh, Option<BakedMesh>, Vec<TexKeyRef>) {
         let mut keys = Vec::with_capacity(out.textures.len());
         for t in out.textures {
             let key = format!("t/{:016x}", t.content_hash);
@@ -259,10 +260,11 @@ pub fn pack_source_v2(
                 key: key.clone(),
                 clamp_s: t.clamp_s,
                 clamp_t: t.clamp_t,
+                is_atlas: t.is_atlas,
             });
             unique.entry(key).or_insert(t);
         }
-        (out.mesh, keys)
+        (out.mesh, out.lod1, keys)
     };
 
     let total_steps = copy_paths.len() + car_ids.len() + course_ids.len() + 1;
@@ -316,14 +318,10 @@ pub fn pack_source_v2(
                     Err(_) => continue,
                 }
             };
-            let b_opts = BakeOptions::car(&skip, opts.max_texture_dim);
+            let mut b_opts = BakeOptions::car(&skip, opts.max_texture_dim);
+            b_opts.secondary_lod_ratio = if opts.generate_lod { Some(0.32) } else { None };
             let baked = bake_model_sets(std::slice::from_ref(&car.body), &b_opts);
-            let (body, tex_keys) = register_textures(baked, &mut unique_textures);
-            let body_lod1 = if opts.generate_lod {
-                decimate_car_lod(&body, 0.40)
-            } else {
-                None
-            };
+            let (body, body_lod1, tex_keys) = register_textures(baked, &mut unique_textures);
             paints.push(BakedPaint {
                 preview_rgb: car.paint_preview_rgb,
                 tex_keys,
@@ -335,12 +333,18 @@ pub fn pack_source_v2(
             .wheel_front
             .as_ref()
             .and_then(|w| bake_normalized_wheel(w, opts.max_texture_dim))
-            .map(|o| register_textures(o, &mut unique_textures));
+            .map(|o| {
+                let (m, _, k) = register_textures(o, &mut unique_textures);
+                (m, k)
+            });
         let wheel_rear = base_car
             .wheel_rear
             .as_ref()
             .and_then(|w| bake_normalized_wheel(w, opts.max_texture_dim))
-            .map(|o| register_textures(o, &mut unique_textures));
+            .map(|o| {
+                let (m, _, k) = register_textures(o, &mut unique_textures);
+                (m, k)
+            });
 
         let asset = BakedCarAsset {
             name: id.clone(),
@@ -377,14 +381,10 @@ pub fn pack_source_v2(
         let rnw4_bytes = mdls::extract_course_rnw4_bytes(&raw)
             .map(|s| s.to_vec())
             .unwrap_or_default();
-        let b_opts = BakeOptions::course(&empty_skip, opts.max_texture_dim, course.vls.as_ref());
+        let mut b_opts = BakeOptions::course(&empty_skip, opts.max_texture_dim, course.vls.as_ref());
+        b_opts.lod_ratio = opts.course_lod_ratio;
         let baked = bake_model_sets(&course.world_sets, &b_opts);
-        let (raw_world, world_tex_keys) = register_textures(baked, &mut unique_textures);
-        let world = if opts.course_lod_ratio < 0.98 {
-            decimate_course_mesh(raw_world, opts.course_lod_ratio)
-        } else {
-            raw_world
-        };
+        let (world, _, world_tex_keys) = register_textures(baked, &mut unique_textures);
         let vls_coords = course
             .vls
             .as_ref()
@@ -497,7 +497,15 @@ fn encode_envelope(magic: &[u8; 8], payload: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn decode_envelope(raw: &[u8], expected_magic: &[u8; 8]) -> Result<Vec<u8>> {
-    if raw.len() < 9 || &raw[0..8] != expected_magic {
+    if raw.len() < 9 {
+        return Err(Error::Format("invalid og4msh header".to_string()));
+    }
+    if &raw[0..8] != expected_magic {
+        if &raw[0..8] == b"OG4CAR02" || &raw[0..8] == b"OG4CRS02" {
+            return Err(Error::Format(
+                "outdated og4msh v2; re-run `opengt4 pack` to rebuild".to_string(),
+            ));
+        }
         return Err(Error::Format("invalid og4msh header".to_string()));
     }
     match raw[8] {
@@ -527,7 +535,9 @@ fn write_tex_keys(w: &mut BinWriter, keys: &[TexKeyRef]) {
     w.write_u32(keys.len() as u32);
     for k in keys {
         w.write_str(&k.key);
-        w.write_u8((u8::from(k.clamp_s)) | (u8::from(k.clamp_t) << 1));
+        w.write_u8(
+            u8::from(k.clamp_s) | (u8::from(k.clamp_t) << 1) | (u8::from(k.is_atlas) << 2),
+        );
     }
 }
 
@@ -541,6 +551,7 @@ fn read_tex_keys(r: &mut BinReader<'_>) -> Result<Vec<TexKeyRef>> {
             key,
             clamp_s: (flags & 1) != 0,
             clamp_t: (flags & 2) != 0,
+            is_atlas: (flags & 4) != 0,
         });
     }
     Ok(out)
@@ -554,6 +565,10 @@ fn write_mesh(w: &mut BinWriter, m: &BakedMesh) {
         w.write_f32(v.uv[0]);
         w.write_f32(v.uv[1]);
         w.write_bytes(&v.color);
+        for &c in &v.uv_rect {
+            w.write_i16(c);
+        }
+        w.write_u8(v.spec);
     }
     w.write_u32(m.indices.len() as u32);
     for &i in &m.indices {
@@ -583,11 +598,20 @@ fn read_mesh(r: &mut BinReader<'_>) -> Result<BakedMesh> {
         let normal = r.read_f32x3().map_err(map_pe)?;
         let uv = [r.read_f32().map_err(map_pe)?, r.read_f32().map_err(map_pe)?];
         let color = r.read_array::<4>().map_err(map_pe)?;
+        let uv_rect = [
+            r.read_i16().map_err(map_pe)?,
+            r.read_i16().map_err(map_pe)?,
+            r.read_i16().map_err(map_pe)?,
+            r.read_i16().map_err(map_pe)?,
+        ];
+        let spec = r.read_u8().map_err(map_pe)?;
         vertices.push(BakedVertex {
             pos,
             normal,
             uv,
             color,
+            uv_rect,
+            spec,
         });
     }
     let ic = r.read_u32().map_err(map_pe)? as usize;
@@ -794,18 +818,24 @@ mod tests {
                     normal: [0.0, 1.0, 0.0],
                     uv: [0.25, 0.75],
                     color: [128, 128, 128, 255],
+                    uv_rect: [128, 256, 1024, -2048],
+                    spec: 128,
                 },
                 BakedVertex {
                     pos: [2.0, 2.0, -3.0],
                     normal: [0.0, 1.0, 0.0],
                     uv: [0.5, 0.75],
                     color: [200, 100, 50, 200],
+                    uv_rect: [128, 256, 1024, -2048],
+                    spec: 56,
                 },
                 BakedVertex {
                     pos: [1.0, 3.0, -3.0],
                     normal: [0.0, 0.0, 1.0],
                     uv: [0.25, 0.5],
                     color: [64, 64, 64, 255],
+                    uv_rect: [128, 256, 1024, -2048],
+                    spec: 224,
                 },
             ],
             indices: vec![0, 1, 2],
@@ -827,6 +857,7 @@ mod tests {
             key: "t/0123456789abcdef".to_string(),
             clamp_s: true,
             clamp_t: false,
+            is_atlas: true,
         }];
         let crs = BakedCourseAsset {
             name: "track_demo".to_string(),
@@ -853,6 +884,6 @@ mod tests {
         assert_eq!(got.world.draws[0].vls_mask, vec![0b10101, 0b11]);
         assert_eq!(got.vls_coords, vec![[1.0, 2.0], [30.0, 40.0]]);
         assert_eq!(got.rnw4_bytes, b"RNW4test");
-        assert!(got.world_tex_keys[0].clamp_s && !got.world_tex_keys[0].clamp_t);
+        assert!(got.world_tex_keys[0].clamp_s && !got.world_tex_keys[0].clamp_t && got.world_tex_keys[0].is_atlas);
     }
 }

@@ -941,6 +941,35 @@ impl Renderer {
         self.driver_mesh.is_some()
     }
 
+    pub fn load_disc_fonts(
+        &mut self,
+        race_fnt: Option<opengt4_formats::font::Ft01Font>,
+        menu_fnt: Option<opengt4_formats::font::Ft01Font>,
+        knji: Option<opengt4_formats::font::KnjiFont>,
+    ) {
+        self.hud.load_disc_fonts(&mut self.gpu, race_fnt, menu_fnt, knji);
+    }
+
+    pub fn create_ui_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        label: &str,
+    ) -> Result<TextureId, String> {
+        Hud2D::create_rgba_texture(&mut self.gpu, width, height, rgba, label)
+    }
+
+    pub fn update_ui_texture(&mut self, tex: TextureId, width: u32, height: u32, rgba: &[u8]) {
+        self.gpu.update_texture_region(tex, 0, 0, width, height, rgba);
+    }
+
+    pub fn destroy_ui_texture(&mut self, tex: TextureId) {
+        if tex.is_valid() {
+            self.gpu.destroy_texture(tex);
+        }
+    }
+
     pub fn upload_car(&mut self, car: &CarAsset) -> CarGpuHandle {
         let skip: HashSet<usize> = car.skip_body_shapes.iter().copied().collect();
         let opts = BakeOptions::car(&skip, self.max_tex_dim);

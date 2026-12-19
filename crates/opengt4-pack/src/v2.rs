@@ -257,6 +257,30 @@ pub fn pack_source_v2(
             "character" if opts.include_ui && path == "character/driver.mdl" => {
                 copy_paths.push(path)
             }
+            "font"
+                if opts.include_ui
+                    && matches!(
+                        path.as_str(),
+                        "font/tw_menu.kf"
+                            | "font/tw_race.kf"
+                            | "font/menu.fnt"
+                            | "font/race.fnt"
+                    ) =>
+            {
+                copy_paths.push(path)
+            }
+            "sound"
+                if opts.include_sound
+                    && matches!(
+                        path.as_str(),
+                        "sound/gt4sys.ins"
+                            | "sound/gt4count.ins"
+                            | "sound/gt4race.ins"
+                            | "sound/roadnoiz.es"
+                    ) =>
+            {
+                copy_paths.push(path)
+            }
             "projects"
                 if (path.starts_with("projects/arcade/") || path.starts_with("projects/gtmode/"))
                     && path.ends_with("/rtext.rt2") =>

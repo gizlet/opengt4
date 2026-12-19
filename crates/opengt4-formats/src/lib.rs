@@ -6,6 +6,8 @@
 
 pub mod ads;
 pub mod engn;
+pub mod font;
+pub mod inst;
 pub mod iso;
 pub mod math;
 pub mod mdls;

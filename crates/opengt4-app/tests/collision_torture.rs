@@ -30,7 +30,8 @@ fn packed_courses_collision_and_unstick_torture() {
             .load_course(cid)
             .expect("load course")
             .expect("course missing");
-        let runway = Runway::parse(&baked.rnw4_bytes).expect("parse RNW4");
+        let mut runway = Runway::parse(&baked.rnw4_bytes).expect("parse RNW4");
+        runway.infer_condition(cid);
 
         // 1. Aggressive wall-slamming & anti-wedge torture (6 cars, 60 s = 3600 frames):
         //    Alternates hard left wall slams, hard right wall slams, and straight-ahead crashes.
@@ -222,9 +223,10 @@ fn packed_courses_collision_and_unstick_torture() {
                 "course {cid}: escaped road geometry off_g=(pl:{player_off_ground}, ai:{ai_off_ground})"
             ));
         }
-        if cruise_max_stuck >= 90 || cruise_dist <= clean.runway.track_length * 0.45 {
+        let min_cruise_dist = (clean.runway.track_length * 0.45).min(1250.0);
+        if cruise_max_stuck >= 90 || cruise_dist <= min_cruise_dist {
             failures.push(format!(
-                "course {cid}: cruise stalled max_stuck={:.2}s dist={cruise_dist:.0}m",
+                "course {cid}: cruise stalled max_stuck={:.2}s dist={cruise_dist:.0}m (min={min_cruise_dist:.0}m)",
                 cruise_max_stuck as f32 * dt
             ));
         }

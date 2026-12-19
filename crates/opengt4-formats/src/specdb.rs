@@ -523,16 +523,55 @@ impl SpecDatabase {
         let Some(generic_cars) = read_gtid("GENERIC_CAR.idi") else {
             return Ok(None);
         };
-        let en_strings = read_sdb("american_StrDB.sdb");
-        let zh_strings = read_sdb("big5_StrDB.sdb");
+        let all_db_files: Vec<&str> = source
+            .list_paths()
+            .iter()
+            .filter_map(|p| p.strip_prefix(&format!("{db_dir}/")))
+            .collect();
+
+        const EN_LANGS: &[&str] = &[
+            "american", "british", "english", "french", "german", "italian", "spanish",
+            "japanese", "big5", "korean",
+        ];
+        const CJK_LANGS: &[&str] = &["big5", "japanese", "korean", "chinese"];
+
+        let en_lang = pick_specdb_region(&all_db_files, "_StrDB.sdb", EN_LANGS)
+            .or_else(|| pick_specdb_region(&all_db_files, ".dbt", EN_LANGS))
+            .unwrap_or("american");
+        let zh_lang = pick_specdb_region(&all_db_files, "_StrDB.sdb", CJK_LANGS);
+
+        let en_strings = read_sdb(&format!("{en_lang}_StrDB.sdb"));
+        let zh_strings = zh_lang
+            .map(|l| read_sdb(&format!("{l}_StrDB.sdb")))
+            .unwrap_or_default();
         let uni_strings = read_sdb("UnistrDB.sdb");
 
-        let car_name_en = read_gtdb("CAR_NAME_american.dbt");
-        let car_name_zh = read_gtdb("CAR_NAME_big5.dbt");
-        let car_var = read_gtdb("CAR_VARIATION_american.dbt");
-        let var_en = read_gtdb("VARIATIONamerican.dbt");
-        let var_zh = read_gtdb("VARIATIONbig5.dbt");
-        let var_idi: HashMap<u32, String> = read_gtid("VARIATIONamerican.idi")
+        let car_name_en = read_gtdb(&format!("CAR_NAME_{en_lang}.dbt"))
+            .or_else(|| find_any_gtdb(&all_db_files, "CAR_NAME_", ".dbt", &read_gtdb));
+        let car_name_zh = zh_lang.and_then(|l| read_gtdb(&format!("CAR_NAME_{l}.dbt")));
+
+        // Discover vehicle variation mapping across ANY regional disc (US/JP/PAL/Asia/KR).
+        let var_lang = EN_LANGS
+            .iter()
+            .copied()
+            .chain(CJK_LANGS.iter().copied())
+            .find(|l| {
+                all_db_files.contains(&format!("CAR_VARIATION_{l}.dbt").as_str())
+                    && all_db_files.contains(&format!("VARIATION{l}.idi").as_str())
+            })
+            .unwrap_or(en_lang);
+        let car_var = read_gtdb(&format!("CAR_VARIATION_{var_lang}.dbt"))
+            .or_else(|| find_any_gtdb(&all_db_files, "CAR_VARIATION_", ".dbt", &read_gtdb));
+        let var_en = read_gtdb(&format!("VARIATION{en_lang}.dbt"))
+            .or_else(|| read_gtdb(&format!("VARIATION{var_lang}.dbt")));
+        let var_zh = zh_lang.and_then(|l| read_gtdb(&format!("VARIATION{l}.dbt")));
+        let var_idi: HashMap<u32, String> = read_gtid(&format!("VARIATION{var_lang}.idi"))
+            .or_else(|| {
+                all_db_files
+                    .iter()
+                    .find(|f| f.starts_with("VARIATION") && f.ends_with(".idi"))
+                    .and_then(|f| read_gtid(f))
+            })
             .unwrap_or_default()
             .into_iter()
             .map(|e| (e.row_id, e.label))
@@ -747,8 +786,9 @@ impl SpecDatabase {
 
         let mut courses = HashMap::new();
         if let Some(course_entries) = read_gtid("COURSE.idi") {
-            let cn_en = read_gtdb("COURSE_NAME_american.dbt");
-            let cn_zh = read_gtdb("COURSE_NAME_big5.dbt");
+            let cn_en = read_gtdb(&format!("COURSE_NAME_{en_lang}.dbt"))
+                .or_else(|| find_any_gtdb(&all_db_files, "COURSE_NAME_", ".dbt", &read_gtdb));
+            let cn_zh = zh_lang.and_then(|l| read_gtdb(&format!("COURSE_NAME_{l}.dbt")));
             for ce in course_entries {
                 let ne = cn_en
                     .as_ref()
@@ -837,34 +877,24 @@ impl SpecDatabase {
                 if course_code.is_empty() {
                     continue;
                 }
-                // License tests (`jpl0{a,b,c,d,e}NNNN` -> `l0{a,b,c,d,e}NNNN`).
-                if let Some(rest) = re.label.strip_prefix("jp") {
-                    if rest.starts_with("l0") && rest.len() >= 7 {
-                        let tier_ch = rest.as_bytes()[2] as char;
-                        let tier = match tier_ch {
-                            'b' => 0,
-                            'a' => 1,
-                            'c' => 2,
-                            'd' => 3,
-                            'e' | 's' => 4,
-                            _ => 5,
-                        };
-                        if tier <= 4 {
-                            let num: u8 = rest[3..].parse().unwrap_or(0);
-                            if num > 0 && num <= 20 {
-                                let loc = license_names.get(rest).cloned().unwrap_or_default();
-                                licenses.push(LicenseTestRecord {
-                                    code: rest.to_string(),
-                                    tier,
-                                    number: num,
-                                    name_en: format!("Test {}-{:02}", LicenseTestRecord::tier_label(tier), num),
-                                    name_zh: if gtmode_is_cjk { loc } else { String::new() },
-                                    course_code,
-                                });
-                            }
-                        }
-                        continue;
-                    }
+                // License tests across all disc regions (`{jp,us,eu,kr,as,cn,tw}l0{b,a,c,d,e|s}NNNN`).
+                if let Some((code, tier, num)) = parse_license_race_label(&re.label) {
+                    let loc = license_names.get(code).cloned().unwrap_or_default();
+                    let fallback_en =
+                        format!("Test {}-{:02}", LicenseTestRecord::tier_label(tier), num);
+                    licenses.push(LicenseTestRecord {
+                        code: code.to_string(),
+                        tier,
+                        number: num,
+                        name_en: if !gtmode_is_cjk && !loc.is_empty() {
+                            loc.clone()
+                        } else {
+                            fallback_en
+                        },
+                        name_zh: if gtmode_is_cjk { loc } else { String::new() },
+                        course_code,
+                    });
+                    continue;
                 }
                 let Some(hall) = classify_event_hall(&re.label) else {
                     continue;
@@ -1583,6 +1613,70 @@ pub fn load_specdb_summary(source: &AssetSource) -> Result<Option<SpecDbSummary>
     }))
 }
 
+fn pick_specdb_region<'a>(
+    files: &[&str],
+    suffix: &str,
+    preferred: &[&'a str],
+) -> Option<&'a str> {
+    for &lang in preferred {
+        let target = format!("{lang}{suffix}");
+        if files.iter().any(|f| f.eq_ignore_ascii_case(&target)) {
+            return Some(lang);
+        }
+    }
+    None
+}
+
+fn find_any_gtdb<F: Fn(&str) -> Option<GtdbTable>>(
+    files: &[&str],
+    prefix: &str,
+    suffix: &str,
+    reader: &F,
+) -> Option<GtdbTable> {
+    for &f in files {
+        if f.starts_with(prefix) && f.ends_with(suffix) {
+            if let Some(t) = reader(f) {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+/// Parse a regional license race code (`{jp,us,eu,kr,as,cn,tw}l0{b,a,c,d,e|s}NNNN` or `l0...`)
+/// into `(canonical_code, tier 0..=4, test_number 1..=20)`.
+pub fn parse_license_race_label(label: &str) -> Option<(&str, u8, u8)> {
+    let rest = if label.starts_with("l0") {
+        label
+    } else if label.len() >= 9 {
+        let pfx = &label[..2];
+        if matches!(pfx, "jp" | "us" | "eu" | "kr" | "as" | "cn" | "tw") {
+            &label[2..]
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    if !rest.starts_with("l0") || rest.len() < 7 {
+        return None;
+    }
+    let tier = match rest.as_bytes()[2] as char {
+        'b' => 0,
+        'a' => 1,
+        'c' => 2,
+        'd' => 3,
+        'e' | 's' => 4,
+        _ => return None,
+    };
+    let num: u8 = rest[3..].parse().ok()?;
+    if (1..=20).contains(&num) {
+        Some((rest, tier, num))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1727,5 +1821,26 @@ mod tests {
         buf[0x48..0x48 + val.len()].copy_from_slice(val);
         let pairs = parse_rt03_category(&buf, "CourseName");
         assert_eq!(pairs, vec![("trk_a".to_string(), "賽道甲".to_string())]);
+    }
+
+    #[test]
+    fn multi_region_license_and_table_resolution() {
+        assert_eq!(parse_license_race_label("jpl0b0001"), Some(("l0b0001", 0, 1)));
+        assert_eq!(parse_license_race_label("usl0a0004"), Some(("l0a0004", 1, 4)));
+        assert_eq!(parse_license_race_label("eul0s0016"), Some(("l0s0016", 4, 16)));
+        assert_eq!(parse_license_race_label("krl0c0008"), Some(("l0c0008", 2, 8)));
+        assert_eq!(parse_license_race_label("l0d0012"), Some(("l0d0012", 3, 12)));
+        assert_eq!(parse_license_race_label("am_sunday_0001"), None);
+
+        let pal_files = ["british_StrDB.sdb", "french_StrDB.sdb", "CAR_VARIATION_british.dbt"];
+        assert_eq!(
+            pick_specdb_region(&pal_files, "_StrDB.sdb", &["american", "british", "japanese"]),
+            Some("british")
+        );
+        let jp_files = ["japanese_StrDB.sdb", "CAR_VARIATION_japanese.dbt"];
+        assert_eq!(
+            pick_specdb_region(&jp_files, "_StrDB.sdb", &["american", "british", "japanese"]),
+            Some("japanese")
+        );
     }
 }

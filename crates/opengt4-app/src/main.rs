@@ -38,7 +38,7 @@ use opengt4_gfx::{
     ParticleRender, QualityPreset, Renderer, SfxEvent, ShadingMode, SAMPLE_RATE,
 };
 use opengt4_pack::v2::{BakedCarAsset, PackV2Reader};
-use opengt4_pack::{self, PackFormat, PackMode, PackOptions};
+use opengt4_pack::{self, PackFormat, PackMode, PackOptions, PackPreset};
 use opengt4_sim::career::{
     format_credits, resolve_part_offer, used_car_lot, CareerState, CourseCategory, PartSlot,
 };
@@ -146,6 +146,7 @@ PACK OPTIONS:
   --input <FILE|DIR>        Source ISO, .VOL, or directory
   --output <DIR>            Output directory for personal handheld pack
   --format <v2|v1>          og4-v2 (ETC2+atlased+LOD, default) or raw-v1
+  --preset <MODE>           lite | standard | full (balanced car/course/BGM tiers)
   --mode <MODE>             standalone | subset (default: standalone)
   --car <ID>                Include only specified car(s) (repeatable; implies subset)
   --course <ID>             Include only specified course(s) (repeatable; implies subset)
@@ -203,6 +204,36 @@ fn run_pack(args: &[String]) -> Result<(), String> {
                     "v2" | "og4-v2" => PackFormat::Og4V2,
                     other => return Err(format!("unknown pack format: {other}")),
                 };
+            }
+            "--preset" => {
+                i += 1;
+                let pv = args
+                    .get(i)
+                    .ok_or("--preset requires lite|standard|full")?;
+                let preset = PackPreset::parse_str(pv)
+                    .ok_or_else(|| format!("unknown --preset: {pv} (expected lite|standard|full)"))?;
+                opts.preset = preset;
+                match preset {
+                    PackPreset::Lite => {
+                        opts.course_lod_ratio = 0.58;
+                        opts.include_bgm = true;
+                        if opts.bgm_limit == 0 {
+                            opts.bgm_limit = 6;
+                        }
+                    }
+                    PackPreset::Standard => {
+                        opts.course_lod_ratio = 0.55;
+                        opts.include_bgm = true;
+                        if opts.bgm_limit == 0 {
+                            opts.bgm_limit = 12;
+                        }
+                    }
+                    PackPreset::Full => {
+                        opts.course_lod_ratio = 0.52;
+                        opts.include_bgm = true;
+                    }
+                    PackPreset::Custom => {}
+                }
             }
             "--mode" => {
                 i += 1;
@@ -729,7 +760,7 @@ fn is_good_rnw4(bytes: &[u8]) -> bool {
     }
     let len = f32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap());
     let rcnt = u16::from_le_bytes(bytes[0x3C..0x3E].try_into().unwrap());
-    len > 1200.0 && len < 6000.0 && rcnt >= 20
+    len > 800.0 && len < 30_000.0 && rcnt >= 20
 }
 
 fn find_default_course_idx(
@@ -879,12 +910,13 @@ fn load_and_upload_course(
 ) -> Result<(Runway, Option<Rep4Bank>, usize, usize, bool, usize, &'static str), String> {
     if let Some(pv) = pack_v2 {
         if let Some(baked) = pv.load_course(course_id).map_err(|e| e.to_string())? {
-            let runway = if !baked.rnw4_bytes.is_empty() {
+            let mut runway = if !baked.rnw4_bytes.is_empty() {
                 Runway::parse(&baked.rnw4_bytes)
                     .unwrap_or_else(|_| Runway::fallback_from_bounds(baked.bounds))
             } else {
                 Runway::fallback_from_bounds(baked.bounds)
             };
+            runway.infer_condition(course_id);
             let rep4 = if !baked.rep4_bytes.is_empty() {
                 Rep4Bank::from_compact_bytes(&baked.rep4_bytes)
             } else {
@@ -896,7 +928,8 @@ fn load_and_upload_course(
             return Ok((runway, rep4, draws, vram, has_env, vls_n, "og4-v2"));
         }
     }
-    let course = load_course_asset(source, catalog, course_id)?;
+    let mut course = load_course_asset(source, catalog, course_id)?;
+    course.runway.infer_condition(course_id);
     let has_env = course.env.is_some();
     let vls_n = course.vls.as_ref().map_or(0, |v| v.nodes.len());
     let (draws, vram) = renderer.upload_course(&course);
@@ -1171,7 +1204,20 @@ fn load_disc_fonts_from_source(source: &AssetSource, renderer: &mut Renderer) {
         .read_file("font/menu.fnt")
         .ok()
         .and_then(|b| Ft01Font::parse(&b).ok());
-    let knji = ["font/tw_menu.kf", "font/unicode.kf", "font/tw_race.kf"]
+    // Discover any regional `.kf` glyph atlas dynamically (TW, JP, KR, CN, or unicode).
+    let mut kf_candidates: Vec<String> = vec![
+        "font/tw_menu.kf".into(),
+        "font/jp_menu.kf".into(),
+        "font/kr_menu.kf".into(),
+        "font/cn_menu.kf".into(),
+        "font/unicode.kf".into(),
+    ];
+    for p in source.list_paths() {
+        if p.starts_with("font/") && p.ends_with(".kf") && !kf_candidates.contains(p) {
+            kf_candidates.push(p.clone());
+        }
+    }
+    let knji = kf_candidates
         .iter()
         .find_map(|p| source.read_file(p).ok().and_then(|b| KnjiFont::parse(&b).ok()));
     if race_fnt.is_some() || menu_fnt.is_some() || knji.is_some() {

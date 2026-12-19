@@ -23,8 +23,9 @@ use opengt4_pack::v2::{BakedCarAsset, BakedCourseAsset, PackV2Reader, TexKeyRef}
 use crate::hud2d::Hud2D;
 use crate::shader::{
     BlitUniforms, DrawUniforms, FrameUniforms, SkyUniforms, BLIT, BLOOM_BLUR, BLOOM_EXTRACT, MESH,
-    MESH_CAR_CUTOUT, MESH_CAR_CUTOUT_WRAP, MESH_COURSE, MESH_COURSE_BLEND, MESH_COURSE_BLEND_WRAP,
-    MESH_COURSE_WRAP, MESH_CUTOUT, MESH_CUTOUT_WRAP, MESH_WRAP, SKY,
+    MESH_CAR_CUTOUT, MESH_CAR_CUTOUT_WRAP, MESH_CAR_FAST, MESH_COURSE, MESH_COURSE_BLEND,
+    MESH_COURSE_BLEND_WRAP, MESH_COURSE_WRAP, MESH_CUTOUT, MESH_CUTOUT_WRAP, MESH_UNLIT,
+    MESH_WRAP, SKY,
 };
 
 /// Compact 32-byte GPU vertex for all fast implicit-LOD draws (clamped atlases, standalone
@@ -291,7 +292,10 @@ struct Pipelines {
     mesh_cutout_2s_wrap: PipelineId,
     mesh_blend: PipelineId,
     mesh_blend_wrap: PipelineId,
-    mesh_additive: PipelineId,
+    mesh_unlit_blend: PipelineId,
+    mesh_unlit_add: PipelineId,
+    car_fast_opaque: PipelineId,
+    car_fast_opaque_2s: PipelineId,
     mesh_wire: PipelineId,
     white_tex: TextureId,
     env_maps: [TextureId; 5],
@@ -486,6 +490,8 @@ impl Renderer {
         let mesh_wrap_shader = gpu.create_shader(&MESH_WRAP)?;
         let mesh_cutout_shader = gpu.create_shader(&MESH_CAR_CUTOUT)?;
         let mesh_cutout_wrap_shader = gpu.create_shader(&MESH_CAR_CUTOUT_WRAP)?;
+        let car_fast_shader = gpu.create_shader(&MESH_CAR_FAST)?;
+        let unlit_shader = gpu.create_shader(&MESH_UNLIT)?;
         let course_shader = gpu.create_shader(&MESH_COURSE)?;
         let course_wrap_shader = gpu.create_shader(&MESH_COURSE_WRAP)?;
         let cutout_shader = gpu.create_shader(&MESH_CUTOUT)?;
@@ -668,11 +674,31 @@ impl Renderer {
             label: "mesh_blend_wrap",
             ..base_mesh
         })?;
-        let mesh_additive = gpu.create_pipeline(&PipelineDesc {
+        let mesh_unlit_blend = gpu.create_pipeline(&PipelineDesc {
+            shader: unlit_shader,
+            cull: CullMode::None,
+            depth: DepthState::LEQUAL_READ,
+            blend: Some(BlendState::ALPHA),
+            label: "mesh_unlit_blend",
+            ..base_mesh
+        })?;
+        let mesh_unlit_add = gpu.create_pipeline(&PipelineDesc {
+            shader: unlit_shader,
             cull: CullMode::None,
             depth: DepthState::LEQUAL_READ,
             blend: Some(BlendState::ADDITIVE),
-            label: "mesh_additive",
+            label: "mesh_unlit_add",
+            ..base_mesh
+        })?;
+        let car_fast_opaque = gpu.create_pipeline(&PipelineDesc {
+            shader: car_fast_shader,
+            label: "car_fast_opaque",
+            ..base_mesh
+        })?;
+        let car_fast_opaque_2s = gpu.create_pipeline(&PipelineDesc {
+            shader: car_fast_shader,
+            cull: CullMode::None,
+            label: "car_fast_opaque_2s",
             ..base_mesh
         })?;
         let mesh_wire = gpu.create_pipeline(&PipelineDesc {
@@ -750,7 +776,10 @@ impl Renderer {
                 mesh_cutout_2s_wrap,
                 mesh_blend,
                 mesh_blend_wrap,
-                mesh_additive,
+                mesh_unlit_blend,
+                mesh_unlit_add,
+                car_fast_opaque,
+                car_fast_opaque_2s,
                 mesh_wire,
                 white_tex,
                 env_maps,
@@ -1403,9 +1432,11 @@ impl Renderer {
 
         let vp = proj.mul(view);
         let frustum = Frustum::from_view_proj(vp);
-        let max_wheel_dist_sq = if low_q { 52.0 * 52.0 } else { 95.0 * 95.0 };
-        let simple_wheel_dist_sq = if low_q { 14.0 * 14.0 } else { 48.0 * 48.0 };
+        let max_wheel_dist_sq = if low_q { 38.0 * 38.0 } else { 95.0 * 95.0 };
+        let simple_wheel_dist_sq = if low_q { 12.0 * 12.0 } else { 48.0 * 48.0 };
         let lod_dist_sq = if low_q { 18.0 * 18.0 } else { 72.0 * 72.0 };
+        let driver_dist_sq = if low_q { 26.0 * 26.0 } else { 55.0 * 55.0 };
+        let glass_dist_sq = if low_q { 26.0 * 26.0 } else { 140.0 * 140.0 };
         let max_shadow_dist_sq = if low_q { 52.0 * 52.0 } else { 95.0 * 95.0 };
         let max_part_dist_sq = if low_q { 72.0 * 72.0 } else { 240.0 * 240.0 };
 
@@ -1856,6 +1887,29 @@ impl Renderer {
                 stats.ubo_uploads += 1;
             }
 
+            // Loop 1: opaque car bodies (hero & close cars get full M16 clearcoat EnvMap;
+            // distant AI LODs use vertex-lit `car_fast` to eliminate fragment clearcoat cost).
+            for &(ci, gpu, dist_sq) in &visible_cars {
+                let inst = &cars[ci];
+                if inst.ghost {
+                    continue;
+                }
+                let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
+                let body_xform = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
+                let use_lod = !is_showroom && dist_sq > lod_dist_sq;
+                let body_mesh = if use_lod {
+                    gpu.body_lod1.as_ref().unwrap_or(&gpu.body)
+                } else {
+                    &gpu.body
+                };
+                if use_lod && shading == ShadingMode::Textured {
+                    draw_gpu_mesh_fast(&mut pass, pipes, body_mesh, body_xform, false, active_env_tex, &mut stats);
+                } else {
+                    draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, 1, false, false, active_env_tex, &mut stats);
+                }
+            }
+            // Loop 2: group all wheels and open-top drivers together to minimize pipeline switches
+            // (all racing wheels use lean vertex-lit `car_fast_opaque_2s`; showroom keeps full shader).
             for &(ci, gpu, dist_sq) in &visible_cars {
                 let inst = &cars[ci];
                 if inst.ghost {
@@ -1864,7 +1918,6 @@ impl Renderer {
                 let wp = gpu.wheels;
                 let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
                 let body_xform = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
-
                 if is_showroom || dist_sq <= max_wheel_dist_sq {
                     let use_simple = !is_showroom && dist_sq > simple_wheel_dist_sq;
                     let wf_mesh = if use_simple {
@@ -1898,19 +1951,16 @@ impl Renderer {
                         m = m
                             .mul(Mat4::rotation_x(spin))
                             .mul(Mat4::scale([ww, wr, wr]));
-                        draw_gpu_mesh(&mut pass, pipes, wmesh, m, shading, None, None, 1, true, false, active_env_tex, &mut stats);
+                        if !is_showroom && shading == ShadingMode::Textured {
+                            draw_gpu_mesh_fast(&mut pass, pipes, wmesh, m, true, active_env_tex, &mut stats);
+                        } else {
+                            draw_gpu_mesh(&mut pass, pipes, wmesh, m, shading, None, None, 1, true, false, active_env_tex, &mut stats);
+                        }
                     }
                 } else {
                     stats.culled_draws += 4;
                 }
-
-                let body_mesh = if !is_showroom && dist_sq > lod_dist_sq {
-                    gpu.body_lod1.as_ref().unwrap_or(&gpu.body)
-                } else {
-                    &gpu.body
-                };
-                draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, 1, false, false, active_env_tex, &mut stats);
-                if inst.show_driver && (is_showroom || dist_sq <= 55.0 * 55.0) {
+                if inst.show_driver && (is_showroom || dist_sq <= driver_dist_sq) {
                     if let Some(dm) = driver_mesh {
                         let seat_x = (gpu.half_width * 0.36).clamp(0.24, 0.38);
                         let seat_y = (gpu.body_min_y + body_lift + gpu.body_size[1] * 0.56).clamp(0.56, 0.88);
@@ -1919,7 +1969,11 @@ impl Renderer {
                             .mul(Mat4::translation([seat_x, seat_y, seat_z]))
                             .mul(Mat4::rotation_y((-inst.steer_rad * 0.45).clamp(-0.35, 0.35)))
                             .mul(Mat4::rotation_z(inst.driver_lean.clamp(-0.18, 0.18)));
-                        draw_gpu_mesh(&mut pass, pipes, dm, dm_mat, shading, None, None, 1, true, false, active_env_tex, &mut stats);
+                        if !is_showroom && shading == ShadingMode::Textured {
+                            draw_gpu_mesh_fast(&mut pass, pipes, dm, dm_mat, true, active_env_tex, &mut stats);
+                        } else {
+                            draw_gpu_mesh(&mut pass, pipes, dm, dm_mat, shading, None, None, 1, true, false, active_env_tex, &mut stats);
+                        }
                     }
                 }
             }
@@ -2006,7 +2060,7 @@ impl Renderer {
                 pass.set_bindings(&Bindings {
                     vertex_buffers: &[quad_vbo],
                     index_buffer: Some((quad_ebo, IndexType::U16, 0)),
-                    textures: &[tex, active_env_tex],
+                    textures: &[tex],
                     ..Default::default()
                 });
                 pass.set_uniform(1, &quad_draw_u);
@@ -2016,11 +2070,14 @@ impl Renderer {
                 stats.triangles += count * 2;
             };
 
-            draw_quad_batch(&mut pass, pipes.mesh_blend, pipes.white_tex, 0, skid_quads, &mut stats);
-            draw_quad_batch(&mut pass, pipes.mesh_blend, disc_tex, skid_quads, shadow_quads, &mut stats);
+            draw_quad_batch(&mut pass, pipes.mesh_unlit_blend, pipes.white_tex, 0, skid_quads, &mut stats);
+            draw_quad_batch(&mut pass, pipes.mesh_unlit_blend, disc_tex, skid_quads, shadow_quads, &mut stats);
 
             for &(ci, gpu, dist_sq) in &visible_cars {
                 let inst = &cars[ci];
+                if !is_showroom && !inst.ghost && dist_sq > glass_dist_sq {
+                    continue;
+                }
                 let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
                 let body_xform = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
                 let body_mesh = if !is_showroom && dist_sq > lod_dist_sq {
@@ -2037,10 +2094,10 @@ impl Renderer {
             }
 
             let brake_first = skid_quads + shadow_quads;
-            draw_quad_batch(&mut pass, pipes.mesh_additive, disc_tex, brake_first, brake_quads, &mut stats);
+            draw_quad_batch(&mut pass, pipes.mesh_unlit_add, disc_tex, brake_first, brake_quads, &mut stats);
             draw_quad_batch(
                 &mut pass,
-                pipes.mesh_blend,
+                pipes.mesh_unlit_blend,
                 disc_tex,
                 brake_first + brake_quads,
                 part_quads,
@@ -2080,7 +2137,7 @@ impl Renderer {
                 let bx = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
                 let bm = gpu.body_lod1.as_ref().unwrap_or(&gpu.body);
                 let m_env = pipes.env_maps[(env.sky_mode as usize).min(3)];
-                draw_gpu_mesh(&mut mpass, pipes, bm, bx, ShadingMode::Textured, None, None, 1, false, false, m_env, &mut stats);
+                draw_gpu_mesh_fast(&mut mpass, pipes, bm, bx, false, m_env, &mut stats);
             }
             draw_sky(&mut mpass, pipes, m_view, m_proj, true, false, env, true, &mut stats);
         }
@@ -2400,8 +2457,8 @@ fn draw_course_fast(
     let mut cur_tex = TextureId::INVALID;
     let mut cur_grad: Option<[u32; 2]> = None;
     let far_sq = draw_dist * draw_dist;
-    let blend_sq = (draw_dist * if is_gles { 0.34 } else { 0.78 }).powi(2);
-    let cutout_sq = (draw_dist * if is_gles { 0.56 } else { 0.88 }).powi(2);
+    let blend_sq = (draw_dist * if is_gles { 0.30 } else { 0.78 }).powi(2);
+    let cutout_sq = (draw_dist * if is_gles { 0.48 } else { 0.88 }).powi(2);
     for d in &mesh.draws {
         let is_blend = d.alpha_mode == 2;
         if (pass_mask == 1 && is_blend) || (pass_mask == 2 && !is_blend) {
@@ -2427,8 +2484,8 @@ fn draw_course_fast(
         let skip = d2 > far_sq
             || (d.alpha_mode == 2 && d2 > blend_sq)
             || (d.alpha_mode == 1 && d2 > cutout_sq)
-            || (is_gles && (d.index_count / 3) <= 40 && d.bounds_radius < 14.0 && d2 > 140.0 * 140.0)
-            || (is_gles && d.alpha_mode == 0 && d.bounds_radius < 22.0 && d2 > 220.0 * 220.0)
+            || (is_gles && (d.index_count / 3) <= 60 && d.bounds_radius < 14.0 && d2 > 115.0 * 115.0)
+            || (is_gles && d.alpha_mode == 0 && d.bounds_radius < 22.0 && d2 > 210.0 * 210.0)
             || (d.bounds_radius < 8.0 && d2 > 220.0 * 220.0);
         if skip {
             stats.culled_draws += 1;
@@ -2607,6 +2664,95 @@ fn draw_gpu_mesh(
     }
 }
 
+/// Lean vertex-lit opaque pass for racing wheels, open-top drivers, distant AI car LODs,
+/// and rear-view mirror cars. Uses `car_fast_opaque`/`car_fast_opaque_2s` (single texture,
+/// zero fragment clearcoat/EnvMap math) for non-wrapped opaque draws and falls back cleanly
+/// to the wrapped/cutout pipelines when a sub-draw needs them.
+fn draw_gpu_mesh_fast(
+    pass: &mut Pass<'_>,
+    pipes: &Pipelines,
+    mesh: &GpuMesh,
+    model: Mat4,
+    two_sided: bool,
+    env_tex: TextureId,
+    stats: &mut FrameStats,
+) {
+    let mut cur_pipe = PipelineId::INVALID;
+    let mut cur_tex = TextureId::INVALID;
+    let mut cur_ukey: Option<DrawUniformKey> = None;
+    for d in &mesh.draws {
+        if d.alpha_mode == 2 {
+            continue;
+        }
+        let use_wrap = d.is_wrapped && mesh.rect_vbo.is_some();
+        let is_fast = d.alpha_mode == 0 && !use_wrap;
+        let pipe = if is_fast {
+            if two_sided { pipes.car_fast_opaque_2s } else { pipes.car_fast_opaque }
+        } else if d.alpha_mode == 1 {
+            match (two_sided, use_wrap) {
+                (true, true) => pipes.mesh_cutout_2s_wrap,
+                (true, false) => pipes.mesh_cutout_2s,
+                (false, true) => pipes.mesh_cutout_wrap,
+                (false, false) => pipes.mesh_cutout,
+            }
+        } else if two_sided {
+            pipes.mesh_opaque_2s_wrap
+        } else {
+            pipes.mesh_opaque_wrap
+        };
+        let tex = if d.texture.is_valid() {
+            d.texture
+        } else {
+            pipes.white_tex
+        };
+        if pipe != cur_pipe {
+            pass.set_pipeline(pipe);
+            cur_pipe = pipe;
+            cur_tex = TextureId::INVALID;
+            cur_ukey = None;
+        }
+        if tex != cur_tex {
+            let vbs_one = [mesh.vbo];
+            let vbs_two = [mesh.vbo, mesh.rect_vbo.unwrap_or(BufferId::INVALID)];
+            let tex_one = [tex];
+            let tex_two = [tex, env_tex];
+            pass.set_bindings(&Bindings {
+                vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
+                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                textures: if is_fast { &tex_one } else { &tex_two },
+                ..Default::default()
+            });
+            cur_tex = tex;
+        }
+        let spec4 = [d.specular[0], d.specular[1], d.specular[2], d.max_grad[1]];
+        let emis4 = [d.emissive[0], d.emissive[1], d.emissive[2], d.max_grad[0]];
+        let flags3 = [i32::from(d.texture.is_valid()), d.alpha_mode, i32::from(d.unlit)];
+        let ukey = DrawUniformKey {
+            diffuse: d.diffuse.map(f32::to_bits),
+            specular: spec4.map(f32::to_bits),
+            emissive: emis4.map(f32::to_bits),
+            flags: flags3,
+        };
+        if cur_ukey != Some(ukey) {
+            pass.set_uniform(
+                1,
+                &DrawUniforms {
+                    model: model.0,
+                    diffuse: d.diffuse,
+                    specular: spec4,
+                    emissive: emis4,
+                    flags: [flags3[0], flags3[1], flags3[2], 0],
+                },
+            );
+            stats.ubo_uploads += 1;
+            cur_ukey = Some(ukey);
+        }
+        pass.draw_indexed(d.index_offset as u32, d.index_count, 1);
+        stats.draw_calls += 1;
+        stats.triangles += d.index_count / 3;
+    }
+}
+
 /// Construct a perspective projection that pins clip-space depth to `z_ndc_target`
 /// (`< 1.0`) after `mesh.wgsl`'s `clip.z = clip.z * 0.5 + clip.w * 0.5`, so sky domes and
 /// distant mountain skylines pass `LEQUAL` behind all foreground track/car pixels without
@@ -2635,12 +2781,13 @@ fn draw_sky_layer(
     let mut cur_tex = TextureId::INVALID;
     for d in &mesh.draws {
         let use_wrap = !wire && d.is_wrapped && mesh.rect_vbo.is_some();
+        let use_fast_unlit = !wire && !use_wrap;
         let pipe = if wire {
             pipes.mesh_wire
         } else if use_wrap {
             pipes.mesh_blend_wrap
         } else {
-            pipes.mesh_blend
+            pipes.mesh_unlit_blend
         };
         let tex = if d.texture.is_valid() {
             d.texture
@@ -2655,10 +2802,12 @@ fn draw_sky_layer(
         if tex != cur_tex {
             let vbs_one = [mesh.vbo];
             let vbs_two = [mesh.vbo, mesh.rect_vbo.unwrap_or(BufferId::INVALID)];
+            let tex_one = [tex];
+            let tex_two = [tex, pipes.env_maps[0]];
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
                 index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
-                textures: &[tex, pipes.env_maps[0]],
+                textures: if use_fast_unlit { &tex_one } else { &tex_two },
                 ..Default::default()
             });
             cur_tex = tex;

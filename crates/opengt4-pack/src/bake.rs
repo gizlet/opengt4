@@ -1429,17 +1429,18 @@ fn tiered_course_ratio(base_ratio: f32, bounds: Aabb, ribbon: Option<&[[f32; 3]]
     if span_xz > 180.0 {
         // Course-wide meshes (road, grass, walls): QEM preserves UV/curb boundaries with zero
         // error on flat coplanar segments while removing redundant subdivisions.
-        return (base_ratio * 1.05).clamp(0.48, 0.85);
+        return (base_ratio * 0.88).clamp(0.42, 0.72);
     }
     if min_d2 <= 28.0 * 28.0 {
-        // Tier 1: local trackside curbs, barriers, pit wall & gantries — keep crisp near-full mesh.
-        (base_ratio * 1.32).clamp(0.74, 0.95)
+        // Tier 1: local trackside curbs, barriers, pit wall & gantries — crisp road edges while
+        // preventing compact bowl circuits from blowing past handheld vertex/tiler budgets.
+        (base_ratio * 1.15).clamp(0.62, 0.86)
     } else if min_d2 <= 90.0 * 90.0 {
         // Tier 2: grandstands, trackside buildings & trees.
-        (base_ratio * 0.82).clamp(0.34, 0.68)
+        (base_ratio * 0.68).clamp(0.28, 0.56)
     } else {
         // Tier 3: distant background terrain & far buildings.
-        (base_ratio * 0.48).clamp(0.20, 0.38)
+        (base_ratio * 0.38).clamp(0.16, 0.32)
     }
 }
 

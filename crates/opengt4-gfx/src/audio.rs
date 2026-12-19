@@ -58,8 +58,14 @@ pub struct EngineAudioState {
     pub is_turbo: bool,
     pub is_raining: bool,
     pub in_tunnel: bool,
+    /// Continuous tunnel acoustic wetness (`0.0..=1.0`, blended with `in_tunnel`).
+    pub tunnel_wet: f32,
     /// Pass-by pitch ratio (`<= 0.0` treated as `1.0`).
     pub doppler: f32,
+    /// Close passing-car wind/exhaust Doppler whoosh intensity (`0.0..=1.0`).
+    pub passing_whoosh: f32,
+    /// Stereo pan (`-1.0` = left, `+1.0` = right) for the passing-car whoosh.
+    pub passing_pan: f32,
     pub gear: i8,
     pub braking: bool,
     pub afterfire: bool,
@@ -193,6 +199,9 @@ pub struct AudioMixer {
     lp_wet: f32,
     lp_rain: f32,
     lp_eng: f32,
+    lp_pass: f32,
+    hp_pass: f32,
+    pass_smooth: f32,
     rpm_smooth: f32,
     load_smooth: f32,
     prev_throttle: f32,
@@ -241,6 +250,9 @@ impl AudioMixer {
             lp_wet: 0.0,
             lp_rain: 0.0,
             lp_eng: 0.0,
+            lp_pass: 0.0,
+            hp_pass: 0.0,
+            pass_smooth: 0.0,
             rpm_smooth: 900.0,
             load_smooth: 0.0,
             prev_throttle: 0.0,
@@ -403,8 +415,10 @@ impl AudioMixer {
                 }
             }
             SfxEvent::Backfire => {
-                self.push_tone(160.0, (sr * 0.075) as usize, 0.34, true, 0.0);
-                self.push_tone(72.0, (sr * 0.11) as usize, 0.22, false, -260.0);
+                // Crisp two-stage exhaust crackle + low chest resonance.
+                self.push_tone(210.0, (sr * 0.065) as usize, 0.36, true, -900.0);
+                self.push_tone(78.0, (sr * 0.13) as usize, 0.28, false, -290.0);
+                self.push_tone(135.0, (sr * 0.095) as usize, 0.22, true, -420.0);
             }
             SfxEvent::TurboBov => {
                 self.push_tone(2600.0, (sr * 0.16) as usize, 0.11, true, -9000.0);
@@ -496,7 +510,15 @@ impl AudioMixer {
         self.backfire_cd = self.backfire_cd.saturating_sub(frames);
 
         let use_sampled = self.intake_player.is_some() || self.exhaust_player.is_some();
-        let rev_target = if eng.in_tunnel { 0.46f32 } else { 0.0f32 };
+        let rev_target = if eng.in_tunnel {
+            0.48f32.max(eng.tunnel_wet.clamp(0.0, 1.0) * 0.54)
+        } else {
+            eng.tunnel_wet.clamp(0.0, 1.0) * 0.54
+        };
+        let target_pass = eng.passing_whoosh.clamp(0.0, 1.0);
+        let pan = eng.passing_pan.clamp(-1.0, 1.0);
+        let pass_gain_l = (1.0 - pan * 0.68) * 0.65;
+        let pass_gain_r = (1.0 + pan * 0.68) * 0.65;
 
         for i in 0..frames {
             let mut l = 0.0f32;
@@ -663,6 +685,17 @@ impl AudioMixer {
                     l += rain;
                     r += rain;
                 }
+
+                // Close passing-car stereo Doppler wind & exhaust whoosh.
+                self.pass_smooth += 0.0025 * (target_pass - self.pass_smooth);
+                if self.pass_smooth > 0.004 {
+                    let cut = 0.05 + self.pass_smooth * 0.16;
+                    self.lp_pass += cut * (n - self.lp_pass);
+                    self.hp_pass += 0.018 * (self.lp_pass - self.hp_pass);
+                    let whoosh = (self.lp_pass - self.hp_pass) * self.pass_smooth * 0.34 * sfx_vol;
+                    l += whoosh * pass_gain_l;
+                    r += whoosh * pass_gain_r;
+                }
             }
 
             // Sampled PS2 `INST` VAG SFX clips (UI clicks, countdown, impacts, shifts).
@@ -786,5 +819,26 @@ mod tests {
         let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         assert!(peak > 500, "expected audible sampled output, got peak={peak}");
         assert!(peak < 32767, "unexpected hard clip");
+
+        // Verify stereo passing-car Doppler whoosh produces distinct right-panned energy.
+        let mut m2 = AudioMixer::new();
+        let st_pass = EngineAudioState {
+            active: true,
+            rpm: 2000.0,
+            redline: 8000.0,
+            speed_mps: 50.0,
+            tunnel_wet: 0.65,
+            passing_whoosh: 0.95,
+            passing_pan: 1.0,
+            ..Default::default()
+        };
+        let pcm2 = m2.render_frames(2048, st_pass);
+        let mut sum_l = 0u64;
+        let mut sum_r = 0u64;
+        for ch in pcm2.chunks_exact(2) {
+            sum_l += ch[0].unsigned_abs() as u64;
+            sum_r += ch[1].unsigned_abs() as u64;
+        }
+        assert!(sum_r > sum_l, "expected right-panned whoosh sum_r={sum_r} > sum_l={sum_l}");
     }
 }

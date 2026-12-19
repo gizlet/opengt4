@@ -2709,6 +2709,33 @@ fn run_game(
                                 SurfaceKind::Wet => 3,
                                 SurfaceKind::Dirt | SurfaceKind::Snow => 4,
                             };
+                            // Compute stereo passing-car Doppler whoosh from closest fast-moving rival.
+                            let p_pos = pr.state.pos;
+                            let p_vel = pr.state.vel;
+                            let p_right = pr.state.right();
+                            let mut passing_whoosh = 0.0f32;
+                            let mut passing_pan = 0.0f32;
+                            for (ri_idx, rival) in sess.racers.iter().enumerate() {
+                                if ri_idx == sess.player_idx {
+                                    continue;
+                                }
+                                let dx = rival.state.pos[0] - p_pos[0];
+                                let dy = rival.state.pos[1] - p_pos[1];
+                                let dz = rival.state.pos[2] - p_pos[2];
+                                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                                if dist < 18.0 && dist > 0.5 {
+                                    let rvx = rival.state.vel[0] - p_vel[0];
+                                    let rvz = rival.state.vel[2] - p_vel[2];
+                                    let rel_spd = (rvx * rvx + rvz * rvz).sqrt();
+                                    let prox = (1.0 - dist / 18.0).powi(2);
+                                    let w = (prox * (rel_spd / 22.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                                    if w > passing_whoosh {
+                                        passing_whoosh = w;
+                                        let lat = (dx * p_right[0] + dz * p_right[2]) / dist.max(1.0);
+                                        passing_pan = lat.clamp(-1.0, 1.0);
+                                    }
+                                }
+                            }
                             eng_audio = EngineAudioState {
                                 active: true,
                                 rpm: pr.state.rpm,
@@ -2721,8 +2748,11 @@ fn run_game(
                                 surface: surf_code,
                                 is_turbo: player_is_turbo,
                                 is_raining: renderer.env.sky_mode == 3,
-                                in_tunnel: false,
+                                in_tunnel: sess.player_tunnel > 0.30,
+                                tunnel_wet: sess.player_tunnel,
                                 doppler: 1.0,
+                                passing_whoosh,
+                                passing_pan,
                                 gear: pr.state.gear,
                                 braking: pr.state.braking,
                                 afterfire: pr.state.afterfire_timer > 0.10,

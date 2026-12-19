@@ -580,6 +580,7 @@ pub struct CarState {
     pub abs_active: bool,
     pub tcs_active: bool,
     prev_a_lat: f32,
+    prev_throttle_raw: f32,
     pub speed_mps: f32,
     pub forward_speed: f32,
     pub tire_slip: f32,
@@ -631,6 +632,7 @@ impl CarState {
             abs_active: false,
             tcs_active: false,
             prev_a_lat: 0.0,
+            prev_throttle_raw: 0.0,
             speed_mps: 0.0,
             forward_speed: 0.0,
             tire_slip: 0.0,
@@ -766,6 +768,7 @@ impl CarState {
             self.vel = [0.0; 3];
             self.yaw_rate = 0.0;
             self.prev_a_lat = 0.0;
+            self.prev_throttle_raw = throttle;
             self.speed_mps = 0.0;
             self.forward_speed = 0.0;
             self.tire_slip = 0.0;
@@ -793,14 +796,21 @@ impl CarState {
                 std::mem::swap(&mut throttle, &mut brake);
             }
         } else if input.shift_up && self.gear < max_g && self.shift_timer <= 0.0 {
+            let high_rpm = self.rpm > specs.redline_rpm * 0.88 && specs.peak_power_kw > 170.0;
             self.gear = if self.gear == -1 { 1 } else { self.gear + 1 };
             self.shift_timer = 0.14;
             self.shifted_this_step = true;
+            if high_rpm {
+                self.afterfire_timer = self.afterfire_timer.max(0.15);
+            }
         } else if input.shift_down && self.gear > -1 && self.shift_timer <= 0.0 {
             if self.gear == 1 && v_fwd < 4.0 {
                 self.gear = -1;
             } else if self.gear > 1 {
                 self.gear -= 1;
+                if self.rpm > specs.redline_rpm * 0.62 {
+                    self.afterfire_timer = self.afterfire_timer.max(0.16);
+                }
             }
             self.shift_timer = 0.14;
             self.shifted_this_step = true;
@@ -823,24 +833,46 @@ impl CarState {
 
         if self.auto_transmission && self.gear >= 1 && self.shift_timer <= 0.0 {
             if self.gear < max_g && self.rpm > specs.redline_rpm * 0.96 && throttle > 0.2 {
+                let high_pwr = specs.peak_power_kw > 170.0 && throttle > 0.75;
                 self.gear += 1;
                 self.shift_timer = 0.18;
                 self.shifted_this_step = true;
+                if high_pwr {
+                    self.afterfire_timer = self.afterfire_timer.max(0.14);
+                }
             } else if self.gear > 1 && self.rpm < specs.redline_rpm * 0.44 && v_fwd > 2.0 {
                 self.gear -= 1;
                 self.rpm = (self.rpm + 950.0).min(rev_cap * 0.96);
                 self.shift_timer = 0.20;
                 self.shifted_this_step = true;
-                if self.rpm > specs.redline_rpm * 0.68 {
+                if self.rpm > specs.redline_rpm * 0.64 {
                     self.afterfire_timer = 0.16;
                 }
             }
         }
+        // High-RPM sharp throttle-lift exhaust backfire pop.
+        if (self.prev_throttle_raw - throttle) > 0.55
+            && self.rpm > specs.redline_rpm * 0.72
+            && speed > 14.0
+        {
+            self.afterfire_timer = self.afterfire_timer.max(0.16);
+        }
+        self.prev_throttle_raw = throttle;
 
-        // Speed-sensitive steering (crisp at low speed, stable at high speed).
+        // Progressive speed-sensitive steering tuned for handheld analog sticks & D-pads,
+        // with gentle counter-steer stabilization during high-speed oversteer slides.
         let max_steer = (0.52 / (1.0 + speed * 0.042)).clamp(0.10, 0.52);
-        let desired_steer = steer_cmd * max_steer;
-        let steer_rate = if steer_cmd.abs() > 0.05 { 7.5 } else { 10.0 };
+        let sa = steer_cmd.abs();
+        let steer_shaped = steer_cmd.signum() * (0.62 * sa + 0.38 * sa * sa);
+        let slip_assist = if speed > 10.0 && v_fwd > 6.0 {
+            let beta = (v_lat / v_fwd.max(6.0)).atan();
+            // Gently counter-steer into rear drift angle without fighting intentional turn-in.
+            (-beta * 0.26).clamp(-0.12, 0.12)
+        } else {
+            0.0
+        };
+        let desired_steer = (steer_shaped * max_steer + slip_assist).clamp(-max_steer, max_steer);
+        let steer_rate = if steer_cmd.abs() > 0.05 { 8.2 } else { 11.0 };
         self.steer_angle += (desired_steer - self.steer_angle) * (dt * steer_rate).min(1.0);
 
         // Surface grip & rolling resistance.

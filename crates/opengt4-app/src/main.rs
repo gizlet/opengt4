@@ -1434,6 +1434,11 @@ fn run_game(
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
     load_disc_fonts_from_source(source, &mut renderer);
     let (init_dw, init_dh) = win.drawable_size();
+    let mut drs_auto = renderer.gpu().caps().is_gles
+        && cfg.render_scale.is_none()
+        && save_data.render_scale.is_none();
+    let mut drs_ema_ms = 26.0f32;
+    let mut drs_cooldown = 45u32;
     renderer.render_scale = cfg
         .render_scale
         .or(save_data.render_scale)
@@ -1712,10 +1717,7 @@ fn run_game(
                 let mirror_drawn = prepare_mirror_pose(&mut renderer, sess);
                 let view = sess.camera.view_matrix();
                 let proj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
-                let sun_screen = if renderer.quality != QualityPreset::Handheld
-                    && renderer.env.sky_mode <= 1
-                    && renderer.env.sun_intensity > 0.1
-                {
+                let sun_screen = if renderer.env.sky_mode <= 1 && renderer.env.sun_intensity > 0.1 {
                     project_sun_screen(view, proj, sess.camera.eye, renderer.env.sun_dir, cfg.width, cfg.height)
                 } else {
                     None
@@ -2377,6 +2379,7 @@ fn run_game(
                                     renderer.render_scale =
                                         step_render_scale(renderer.render_scale, lr_delta);
                                     save_data.render_scale = Some(renderer.render_scale);
+                                    drs_auto = false;
                                     save_dirty = true;
                                 }
                                 6 => {
@@ -3384,6 +3387,23 @@ fn run_game(
             }
         }
         win.swap();
+        // Smooth hysteresis dynamic resolution scaling on handheld GLES during live racing:
+        // steps down only if approaching the 30 FPS vblank cliff and steps up on fast tracks.
+        if drs_auto && matches!(screen, Screen::Race(_, _)) {
+            let frame_ms = (win.now_seconds() - now) as f32 * 1000.0;
+            if frame_ms > 1.0 && frame_ms < 120.0 {
+                drs_ema_ms = drs_ema_ms * 0.90 + frame_ms * 0.10;
+                if drs_cooldown > 0 {
+                    drs_cooldown -= 1;
+                } else if drs_ema_ms > 31.5 && renderer.render_scale > 0.605 {
+                    renderer.render_scale = (renderer.render_scale - 0.05).max(0.60);
+                    drs_cooldown = 45;
+                } else if drs_ema_ms < 21.0 && renderer.render_scale < 0.795 {
+                    renderer.render_scale = (renderer.render_scale + 0.05).min(0.80);
+                    drs_cooldown = 60;
+                }
+            }
+        }
     }
 
     world_map.destroy(&mut renderer);

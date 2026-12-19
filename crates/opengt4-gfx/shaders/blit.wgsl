@@ -41,11 +41,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         col = col + bloom * bloom_k;
     }
     if (blit.params.w > 0.5) {
-        // Photographic highlight roll-off + gentle PS2 broadcast contrast curve.
+        // Photographic highlight roll-off + gentle PS2 broadcast contrast & saturation lift
+        // (computed once on the final output pixel instead of per overdrawn course fragment).
         let mapped = col / (vec3<f32>(1.0) + col * 0.14);
         let c = clamp(mapped * 1.08, vec3<f32>(0.0), vec3<f32>(1.0));
         let scurve = c * c * (vec3<f32>(3.0) - c * 2.0);
-        col = mix(c, scurve, 0.14);
+        let contrasted = mix(c, scurve, 0.14);
+        let luma = dot(contrasted, vec3<f32>(0.299, 0.587, 0.114));
+        col = mix(vec3<f32>(luma), contrasted, 1.05);
     }
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

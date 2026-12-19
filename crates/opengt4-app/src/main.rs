@@ -1,6 +1,8 @@
 //! `opengt4` CLI entrypoint: playable 3D showroom & arcade racing loop,
 //! single-asset viewer, local handheld asset packer, and automated E2E tests.
 
+mod gtmode;
+mod gtmode_ui;
 mod save;
 mod ui;
 
@@ -31,17 +33,25 @@ use opengt4_gfx::{
 };
 use opengt4_pack::v2::{BakedCarAsset, PackV2Reader};
 use opengt4_pack::{self, PackFormat, PackMode, PackOptions};
+use opengt4_sim::career::{
+    format_credits, resolve_part_offer, used_car_lot, CareerState, CourseCategory, PartSlot,
+};
 use opengt4_sim::ghost::GhostRecording;
 use opengt4_sim::physics::{CarSpecs, DriveInput};
 use opengt4_sim::race::{AiDifficulty, RaceCameraMode, RaceEntry, RaceMode, RacePhase, RaceSession};
 use opengt4_sim::replay::{compute_doppler, ReplayCamMode, ReplayPlayer, REPLAY_SPEEDS};
 use opengt4_sim::{CameraMode, SimCatalog, ViewerCamera};
 
+use crate::gtmode::{
+    license_target_times, CarFilter, CareerRaceKind, GtAction, GtInput, GtLaunchRequest,
+    GtModeController, KeyBindings, SC_PAGEDOWN, SC_PAGEUP,
+};
+use crate::gtmode_ui::{draw_gtmode_ui, GtSubPage};
 use crate::save::SaveData;
 use crate::ui::{
-    draw_perf_overlay, draw_race_hud, draw_race_hud_ex, draw_replay_hud, draw_showroom_ui,
-    step_render_scale, HudExtras, PerfOverlay, ShowroomUiState, UiLang, PAUSE_ITEM_COUNT,
-    SHOWROOM_ROWS,
+    draw_bspec_hud, draw_perf_overlay, draw_race_hud, draw_race_hud_ex, draw_replay_hud,
+    draw_showroom_ui, step_render_scale, HudExtras, PerfOverlay, ShowroomUiState, UiLang,
+    PAUSE_ITEM_COUNT, SHOWROOM_ROWS,
 };
 
 fn main() {
@@ -327,6 +337,8 @@ struct AppArgs {
     screenshot: Option<PathBuf>,
     smoke_catalog: Option<usize>,
     test_drive: Option<PathBuf>,
+    gtmode_shot: Option<PathBuf>,
+    test_career: bool,
 }
 
 fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
@@ -370,6 +382,8 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
         screenshot: None,
         smoke_catalog: None,
         test_drive: None,
+        gtmode_shot: None,
+        test_career: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -574,6 +588,13 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
                     args.get(i).ok_or("--test-drive requires an output dir")?,
                 ));
             }
+            "--gtmode-shot" => {
+                i += 1;
+                cfg.gtmode_shot = Some(PathBuf::from(
+                    args.get(i).ok_or("--gtmode-shot requires an output dir")?,
+                ));
+            }
+            "--test-career" => cfg.test_career = true,
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -646,6 +667,12 @@ fn run_app(args: &[String]) -> Result<(), String> {
     }
     if let Some(frames) = cfg.bench_frames {
         return run_bench(&source, pack_v2.as_ref(), &catalog, specdb.as_ref(), &cfg, frames);
+    }
+    if cfg.test_career {
+        return run_test_career(&catalog, specdb.as_ref());
+    }
+    if let Some(out_dir) = &cfg.gtmode_shot {
+        return run_gtmode_shot(&source, pack_v2.as_ref(), &catalog, specdb.as_ref(), &cfg, out_dir);
     }
     if let Some(out_dir) = &cfg.test_drive {
         return run_test_drive(&source, pack_v2.as_ref(), &catalog, specdb.as_ref(), &cfg, out_dir);
@@ -1036,10 +1063,20 @@ fn load_car_engine_sound(
     car_id: &str,
     muffler_stage: u8,
 ) -> (Option<EngineSoundSet>, bool) {
+    load_car_engine_sound_ex(source, specdb, car_id, muffler_stage, false)
+}
+
+fn load_car_engine_sound_ex(
+    source: &AssetSource,
+    specdb: Option<&SpecDatabase>,
+    car_id: &str,
+    muffler_stage: u8,
+    force_turbo: bool,
+) -> (Option<EngineSoundSet>, bool) {
     let Some(rec) = specdb.and_then(|db| db.cars.get(car_id)) else {
-        return (None, false);
+        return (None, force_turbo);
     };
-    let is_turbo = rec.aspiration.to_ascii_uppercase().contains("TURBO");
+    let is_turbo = force_turbo || rec.aspiration.to_ascii_uppercase().contains("TURBO");
     let set = EngineSoundSet::load_from_source(source, rec.sound_id, is_turbo, muffler_stage);
     (set, is_turbo)
 }
@@ -1077,10 +1114,52 @@ struct ReplayState {
     status: Option<String>,
 }
 
+struct ActiveCareerRace {
+    kind: CareerRaceKind,
+    settled: bool,
+    sim_speed: u8,
+    payout_banner: Option<String>,
+}
+
 enum Screen {
     Showroom,
+    GtMode,
     Race(Box<RaceSession>, Vec<CarGpuHandle>),
     Replay(Box<ReplayState>),
+}
+
+fn load_course_contour(
+    cache: &mut HashMap<String, Vec<[f32; 2]>>,
+    source: &AssetSource,
+    pack_v2: Option<&PackV2Reader>,
+    catalog: &SimCatalog,
+    course_id: &str,
+) -> Vec<[f32; 2]> {
+    if let Some(pts) = cache.get(course_id) {
+        return pts.clone();
+    }
+    let pts = if let Some(pv) = pack_v2 {
+        pv.load_course(course_id)
+            .ok()
+            .flatten()
+            .and_then(|c| Runway::parse(&c.rnw4_bytes).ok())
+            .map(|rw| rw.ribbon.iter().map(|p| [p.center[0], p.center[2]]).collect())
+            .unwrap_or_default()
+    } else if let Some(p) = catalog.course_path(source, course_id) {
+        source
+            .read_file(&p)
+            .ok()
+            .and_then(|b| mdls::extract_course_rnw4_bytes(&b).and_then(|s| Runway::parse(s).ok()))
+            .map(|rw| rw.ribbon.iter().map(|pt| [pt.center[0], pt.center[2]]).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if cache.len() > 24 {
+        cache.clear();
+    }
+    cache.insert(course_id.to_string(), pts.clone());
+    pts
 }
 
 fn ghost_file_path(save_path: Option<&Path>, course_id: &str) -> Option<PathBuf> {
@@ -1262,6 +1341,15 @@ fn run_game(
     let mut sr_angle = std::f32::consts::PI - 0.65;
     let mut sr_auto_pause = 0.0f32;
     let mut sr_dragging = false;
+    let mut career = save_data.career.clone().unwrap_or_default();
+    let mut keybinds = KeyBindings::from_map(&save_data.keybinds);
+    let mut gt_ctrl: Option<GtModeController> = None;
+    let mut gtmode_selected = false;
+    let mut car_filter = CarFilter::All;
+    let mut course_filter = CourseCategory::All;
+    let mut contour_cache: HashMap<String, Vec<[f32; 2]>> = HashMap::new();
+    let mut active_career_race: Option<ActiveCareerRace> = None;
+    let mut return_to_gtmode = false;
 
     let mut screen = match cfg.launch {
         LaunchMode::DirectRace(rm) => {
@@ -1354,6 +1442,10 @@ fn run_game(
                     disc_serial: &disc_serial,
                     status_msg: None,
                     muted: mixer.muted,
+                    gtmode_selected: false,
+                    car_filter_label: car_filter.label(),
+                    course_filter_label: course_filter.label(zh),
+                    course_contour: None,
                 };
                 renderer.render_race_to_ppm(
                     cfg.width,
@@ -1415,7 +1507,7 @@ fn run_game(
                     },
                 )?;
             }
-            Screen::Replay(_) => {}
+            Screen::GtMode | Screen::Replay(_) => {}
         }
         println!("Saved screenshot to {}", out.display());
         return Ok(());
@@ -1445,6 +1537,12 @@ fn run_game(
         let mut next_bgm = false;
         let mut toggle_hud = false;
         let mut action_f = false;
+        let mut open_gtmode = false;
+        let mut aux_x_pad = false;
+        let mut tab_key = false;
+        let mut page_up = false;
+        let mut page_down = false;
+        let mut raw_key_pressed: Option<usize> = None;
 
         while let Some(ev) = win.poll_event() {
             match ev {
@@ -1456,6 +1554,7 @@ fn run_game(
                         let was = keys[sc];
                         keys[sc] = true;
                         if !was {
+                            raw_key_pressed = Some(sc);
                             match sc {
                                 SCANCODE_UP | SCANCODE_W => nav_up = true,
                                 SCANCODE_DOWN | SCANCODE_S => nav_down = true,
@@ -1468,7 +1567,11 @@ fn run_game(
                                     }
                                 }
                                 SCANCODE_ESCAPE | SCANCODE_P => back_pause = true,
-                                SCANCODE_C | SCANCODE_TAB => cam_cycle = true,
+                                SCANCODE_C => cam_cycle = true,
+                                SCANCODE_TAB => {
+                                    cam_cycle = true;
+                                    tab_key = true;
+                                }
                                 SCANCODE_R => reset_car = true,
                                 SCANCODE_E | SCANCODE_X => shift_up = true,
                                 SCANCODE_Q | SCANCODE_Z => shift_down = true,
@@ -1476,6 +1579,9 @@ fn run_game(
                                 SCANCODE_N => next_bgm = true,
                                 SCANCODE_H => toggle_hud = true,
                                 SCANCODE_F => action_f = true,
+                                SCANCODE_G => open_gtmode = true,
+                                SC_PAGEUP => page_up = true,
+                                SC_PAGEDOWN => page_down = true,
                                 SCANCODE_T => renderer.shading = renderer.shading.next(),
                                 SCANCODE_F3 => show_fps = !show_fps,
                                 _ => {}
@@ -1528,9 +1634,17 @@ fn run_game(
                 back_pause = true;
             }
             if pressed(Button::Start) { back_pause = true; }
-            if pressed(Button::Y) { cam_cycle = true; }
-            if pressed(Button::X) && matches!(screen, Screen::Replay(_)) {
-                toggle_hud = true;
+            if pressed(Button::Y) {
+                cam_cycle = true;
+                if matches!(screen, Screen::Showroom) {
+                    open_gtmode = true;
+                }
+            }
+            if pressed(Button::X) {
+                aux_x_pad = true;
+                if matches!(screen, Screen::Replay(_)) {
+                    toggle_hud = true;
+                }
             }
             if pressed(Button::Select)
                 && !pad_frame.mapped.down(Button::Start)
@@ -1568,6 +1682,8 @@ fn run_game(
         let mut transition_to_race = false;
         let mut transition_to_showroom = false;
         let mut transition_to_replay = false;
+        let mut transition_to_gtmode = false;
+        let mut pending_gt_launch: Option<GtLaunchRequest> = None;
         let mut reload_showroom_car = false;
         let mut eng_audio = EngineAudioState::default();
 
@@ -1595,7 +1711,7 @@ fn run_game(
                         sr_angle += dt * 0.36;
                     }
                 }
-                let step = if keys[SCANCODE_LSHIFT] { 10isize } else { 1isize };
+                let step = if keys[SCANCODE_LSHIFT] || page_up || page_down { 10isize } else { 1isize };
                 if nav_up {
                     showroom_row = (showroom_row + SHOWROOM_ROWS - 1) % SHOWROOM_ROWS;
                     mixer.trigger(SfxEvent::UiMove);
@@ -1604,16 +1720,61 @@ fn run_game(
                     showroom_row = (showroom_row + 1) % SHOWROOM_ROWS;
                     mixer.trigger(SfxEvent::UiMove);
                 }
-                let delta = if nav_right { step } else if nav_left { -step } else { 0 };
+                if action_f || aux_x_pad {
+                    if showroom_row == 1 {
+                        car_filter = car_filter.next();
+                        if !car_filter.matches(&catalog.cars[car_idx], specdb, Some(&career)) {
+                            if let Some(ni) = catalog.cars.iter().position(|c| car_filter.matches(c, specdb, Some(&career))) {
+                                car_idx = ni;
+                                paint_idx = 0;
+                                reload_showroom_car = true;
+                            }
+                        }
+                        mixer.trigger(SfxEvent::UiMove);
+                    } else if showroom_row == 3 {
+                        course_filter = course_filter.next();
+                        if !course_filter.matches(&catalog.courses[course_idx]) {
+                            if let Some(ni) = catalog.courses.iter().position(|c| course_filter.matches(c)) {
+                                course_idx = ni;
+                            }
+                        }
+                        mixer.trigger(SfxEvent::UiMove);
+                    }
+                }
+                if open_gtmode {
+                    transition_to_gtmode = true;
+                    mixer.trigger(SfxEvent::UiConfirm);
+                }
+                let delta = if nav_right || page_down { step } else if nav_left || page_up { -step } else { 0 };
                 if delta != 0 {
                     status_msg = None;
                     match showroom_row {
-                        0 => mode = if delta > 0 { mode.next() } else { mode.prev() },
+                        0 => {
+                            if gtmode_selected {
+                                gtmode_selected = false;
+                                mode = if delta > 0 { RaceMode::ArcadeRace } else { RaceMode::FreeRun };
+                            } else if delta > 0 && mode == RaceMode::FreeRun {
+                                gtmode_selected = true;
+                            } else if delta < 0 && mode == RaceMode::ArcadeRace {
+                                gtmode_selected = true;
+                            } else {
+                                mode = if delta > 0 { mode.next() } else { mode.prev() };
+                            }
+                        }
                         1 => {
-                            let n = catalog.cars.len() as isize;
-                            car_idx = ((car_idx as isize + delta).rem_euclid(n)) as usize;
-                            paint_idx = 0;
-                            reload_showroom_car = true;
+                            let matching: Vec<usize> = catalog
+                                .cars
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| car_filter.matches(c, specdb, Some(&career)))
+                                .map(|(i, _)| i)
+                                .collect();
+                            if !matching.is_empty() {
+                                let pos = matching.iter().position(|&i| i == car_idx).unwrap_or(0) as isize;
+                                car_idx = matching[(pos + delta).rem_euclid(matching.len() as isize) as usize];
+                                paint_idx = 0;
+                                reload_showroom_car = true;
+                            }
                         }
                         2 => {
                             let n = sr_car.paint_count().max(1) as isize;
@@ -1621,8 +1782,17 @@ fn run_game(
                             reload_showroom_car = true;
                         }
                         3 => {
-                            let n = catalog.courses.len() as isize;
-                            course_idx = ((course_idx as isize + delta).rem_euclid(n)) as usize;
+                            let matching: Vec<usize> = catalog
+                                .courses
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| course_filter.matches(c))
+                                .map(|(i, _)| i)
+                                .collect();
+                            if !matching.is_empty() {
+                                let pos = matching.iter().position(|&i| i == course_idx).unwrap_or(0) as isize;
+                                course_idx = matching[(pos + delta).rem_euclid(matching.len() as isize) as usize];
+                            }
                         }
                         4 => {
                             laps = (laps as isize + delta.signum()).clamp(1, 20) as u32;
@@ -1648,7 +1818,10 @@ fn run_game(
                     mixer.trigger(SfxEvent::UiMove);
                 }
                 if confirm {
-                    if showroom_row == SHOWROOM_ROWS - 1 {
+                    if gtmode_selected && (showroom_row == 0 || showroom_row == SHOWROOM_ROWS - 1) {
+                        mixer.trigger(SfxEvent::UiConfirm);
+                        transition_to_gtmode = true;
+                    } else if showroom_row == SHOWROOM_ROWS - 1 {
                         mixer.trigger(SfxEvent::UiConfirm);
                         transition_to_race = true;
                     } else {
@@ -1658,6 +1831,63 @@ fn run_game(
                 }
                 if back_pause {
                     running = false;
+                }
+            }
+            Screen::GtMode => {
+                sr_angle += dt * 0.34;
+                let ctrl = gt_ctrl.get_or_insert_with(|| {
+                    GtModeController::new(&catalog.cars, specdb, &career)
+                });
+                ctrl.tick_toast(dt);
+                let g_in = GtInput {
+                    up: nav_up || page_up,
+                    down: nav_down || page_down,
+                    left: nav_left,
+                    right: nav_right,
+                    tab_prev: shift_down && has_pad,
+                    tab_next: shift_up && has_pad,
+                    confirm,
+                    back: back_pause,
+                    aux_x: action_f || aux_x_pad,
+                    aux_y: cam_cycle,
+                    fast: keys[SCANCODE_LSHIFT] || page_up || page_down,
+                    raw_key: raw_key_pressed,
+                };
+                if g_in.up || g_in.down || g_in.left || g_in.right {
+                    mixer.trigger(SfxEvent::UiMove);
+                }
+                let mut dirty_save = false;
+                match ctrl.handle_input(
+                    &g_in,
+                    &mut career,
+                    &mut keybinds,
+                    &catalog.cars,
+                    &catalog.courses,
+                    specdb,
+                    zh,
+                    &mut dirty_save,
+                ) {
+                    GtAction::None => {}
+                    GtAction::ExitToShowroom => {
+                        transition_to_showroom = true;
+                        return_to_gtmode = false;
+                    }
+                    GtAction::PreviewCar(cid, p_idx) => {
+                        if let Some(ci) = catalog.cars.iter().position(|c| c == &cid) {
+                            car_idx = ci;
+                            paint_idx = p_idx;
+                            reload_showroom_car = true;
+                        }
+                    }
+                    GtAction::Launch(req) => {
+                        mixer.trigger(SfxEvent::UiConfirm);
+                        pending_gt_launch = Some(req);
+                    }
+                }
+                if dirty_save {
+                    save_data.career = Some(career.clone());
+                    save_data.keybinds = keybinds.to_map();
+                    persist_save(save_writes, &save_data);
                 }
             }
             Screen::Race(sess, _handles) => {
@@ -1819,10 +2049,10 @@ fn run_game(
                                 && pad_frame.mapped.down(Button::Select)
                                 && !pad_frame.mapped.down(Button::Start);
                             sess.camera.look_back = kb_look_back || gc_look_back;
-                            let kb_thr: f32 = if keys[SCANCODE_W] || keys[SCANCODE_UP] { 1.0 } else { 0.0 };
-                            let kb_brk: f32 = if keys[SCANCODE_S] || keys[SCANCODE_DOWN] { 1.0 } else { 0.0 };
-                            let kb_str = (if keys[SCANCODE_D] || keys[SCANCODE_RIGHT] { 1.0 } else { 0.0 })
-                                - (if keys[SCANCODE_A] || keys[SCANCODE_LEFT] { 1.0 } else { 0.0 });
+                            let kb_thr: f32 = if keys[keybinds.codes[0]] || keys[SCANCODE_UP] { 1.0 } else { 0.0 };
+                            let kb_brk: f32 = if keys[keybinds.codes[1]] || keys[SCANCODE_DOWN] { 1.0 } else { 0.0 };
+                            let kb_str = (if keys[keybinds.codes[3]] || keys[SCANCODE_RIGHT] { 1.0 } else { 0.0 })
+                                - (if keys[keybinds.codes[2]] || keys[SCANCODE_LEFT] { 1.0 } else { 0.0 });
                             let (gc_thr, gc_brk, gc_str, gc_hb) = if has_pad {
                                 let m = &pad_frame.mapped;
                                 let thr = m.triggers[1]
@@ -1843,16 +2073,91 @@ fn run_game(
                                 (0.0, 0.0, 0.0, false)
                             };
                             let gc_nos = has_pad && auto_tx && pad_frame.mapped.down(Button::L1);
-                            let input = DriveInput {
+                            let mut input = DriveInput {
                                 throttle: kb_thr.max(gc_thr),
                                 brake: kb_brk.max(gc_brk),
                                 steer: if kb_str != 0.0 { kb_str } else { gc_str },
-                                handbrake: keys[SCANCODE_SPACE] || gc_hb,
-                                shift_up,
-                                shift_down,
-                                nos: keys[SCANCODE_LSHIFT] || gc_nos,
+                                handbrake: keys[keybinds.codes[4]] || gc_hb,
+                                shift_up: shift_up || raw_key_pressed == Some(keybinds.codes[5]),
+                                shift_down: shift_down || raw_key_pressed == Some(keybinds.codes[6]),
+                                nos: keys[keybinds.codes[7]] || gc_nos,
                             };
-                            let ev = sess.update(dt, input);
+                            let mut substeps = 1u8;
+                            if let Some((ref mut pace, ref mut overtake)) = sess.bspec_order {
+                                if nav_right { *pace = (*pace + 1).min(5); }
+                                if nav_left { *pace = (*pace).saturating_sub(1).max(1); }
+                                if confirm { *overtake = !*overtake; }
+                                if let Some(ref mut acr) = active_career_race {
+                                    if tab_key || shift_up {
+                                        acr.sim_speed = match acr.sim_speed {
+                                            1 => 2,
+                                            2 => 3,
+                                            _ => 1,
+                                        };
+                                    }
+                                    substeps = acr.sim_speed.clamp(1, 3);
+                                }
+                                input = DriveInput::default();
+                            }
+                            let mut ev = sess.update(dt, input);
+                            for _ in 1..substeps {
+                                if sess.phase == RacePhase::Finished { break; }
+                                let e2 = sess.update(dt, DriveInput::default());
+                                ev.player_lap_completed |= e2.player_lap_completed;
+                                ev.player_finished |= e2.player_finished;
+                                if e2.last_completed_lap.is_some() {
+                                    ev.last_completed_lap = e2.last_completed_lap;
+                                }
+                            }
+                            if let Some(ref mut acr) = active_career_race {
+                                if !acr.settled {
+                                    let lic_done = matches!(acr.kind, CareerRaceKind::License { .. }) && ev.last_completed_lap.is_some();
+                                    if ev.player_finished || lic_done {
+                                        acr.settled = true;
+                                        let rank = sess.player().rank;
+                                        let dist_km = (sess.runway.track_length * sess.player().lap.max(1) as f32) * 0.001;
+                                        let msg = match &acr.kind {
+                                            CareerRaceKind::Event { event, bspec } => {
+                                                let ap = sess.compute_aspec_points();
+                                                let pay = career.record_event_finish(
+                                                    event, rank, dist_km, ap, *bspec, &catalog.cars, specdb,
+                                                );
+                                                let mut s = format!("P{rank}  +{} CR", format_credits(pay.prize_cr + pay.bonus_cr));
+                                                if pay.aspec_gained > 0 { s.push_str(&format!("  +{} A-SPEC", pay.aspec_gained)); }
+                                                if pay.bspec_gained > 0.0 { s.push_str(&format!("  +{:.0} B-SPEC", pay.bspec_gained)); }
+                                                if let Some(ref pc) = pay.prize_car_id {
+                                                    s.push_str(&format!("  PRIZE: {}", car_display_name(specdb, pc, zh, true)));
+                                                }
+                                                s
+                                            }
+                                            CareerRaceKind::License { test } => {
+                                                let lt = ev.last_completed_lap.unwrap_or(999.0);
+                                                let [tg, ts, tb] = license_target_times(sess.runway.track_length, test.tier);
+                                                let medal = if lt <= tg { 1 } else if lt <= ts { 2 } else if lt <= tb { 3 } else { 0 };
+                                                let cr = career.record_license_finish(&test.code, medal);
+                                                let ml = match medal { 1 => "GOLD", 2 => "SILVER", 3 => "BRONZE", _ => "TRY AGAIN" };
+                                                sess.phase = RacePhase::Finished;
+                                                format!("{}  {}  ({:.2}s)  +{} CR", test.code.to_uppercase(), ml, lt, format_credits(cr))
+                                            }
+                                            CareerRaceKind::Mission { mission } => {
+                                                let cleared = rank == 1;
+                                                let cr = career.record_mission_finish(&mission.code, cleared);
+                                                if cleared {
+                                                    format!("M{:02} CLEARED!  +{} CR  +50 A-SPEC", mission.number, format_credits(cr))
+                                                } else {
+                                                    format!("M{:02} P{rank} — FINISH P1 TO CLEAR", mission.number)
+                                                }
+                                            }
+                                        };
+                                        save_data.career = Some(career.clone());
+                                        persist_save(save_writes, &save_data);
+                                        acr.payout_banner = Some(msg.clone());
+                                        if let Some(ref mut c) = gt_ctrl {
+                                            c.set_toast(msg, false);
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(tick) = ev.countdown_tick {
                                 mixer.trigger(if tick == 0 {
                                     SfxEvent::CountdownGo
@@ -2034,7 +2339,89 @@ fn run_game(
             }
         }
 
-        if transition_to_race {
+        if let Some(req) = pending_gt_launch.take() {
+            if let Some(ci) = catalog.cars.iter().position(|c| c == &req.car_id) {
+                if let Some(h) = sr_handle.take() {
+                    renderer.remove_car(h);
+                }
+                match build_race_session(
+                    source,
+                    pack_v2,
+                    catalog,
+                    specdb,
+                    &mut renderer,
+                    ci,
+                    req.paint_idx,
+                    &req.course_id,
+                    req.mode,
+                    req.difficulty,
+                    req.laps,
+                    auto_tx,
+                    abs_enabled,
+                    tcs_enabled,
+                    zh,
+                    false,
+                    cfg.prefer_lod,
+                ) {
+                    Ok((mut sess, handles)) => {
+                        let pi = sess.player_idx;
+                        let tuned = sess.racers[pi].specs.with_tuning(&req.tuning);
+                        sess.racers[pi].specs = tuned;
+                        sess.bspec_order = req.bspec.then_some((3, false));
+                        sess.camera.mode = camera_mode;
+                        let p_state = sess.player().state;
+                        sess.camera.snap_to(&p_state);
+                        if audio_ok {
+                            let (eset, turbo) = load_car_engine_sound_ex(
+                                source,
+                                specdb,
+                                &sess.player().car_id,
+                                req.tuning.muffler_stage,
+                                req.tuning.is_turbo,
+                            );
+                            mixer.set_engine_sound(eset);
+                            player_is_turbo = turbo;
+                        }
+                        active_career_race = Some(ActiveCareerRace {
+                            kind: req.kind,
+                            settled: false,
+                            sim_speed: 1,
+                            payout_banner: None,
+                        });
+                        return_to_gtmode = true;
+                        screen = Screen::Race(Box::new(sess), handles);
+                    }
+                    Err(e) => {
+                        if let Some(ref mut c) = gt_ctrl {
+                            c.set_toast(format!("LAUNCH FAILED: {e}"), true);
+                        }
+                        sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
+                    }
+                }
+            }
+        } else if transition_to_gtmode {
+            if let Some(c) = career.active() {
+                if let Some(ci) = catalog.cars.iter().position(|id| id == &c.car_id) {
+                    if ci != car_idx || paint_idx != c.paint_idx as usize {
+                        car_idx = ci;
+                        paint_idx = c.paint_idx as usize;
+                        if let Ok(next) = load_car_any(source, pack_v2, catalog, &catalog.cars[car_idx], paint_idx, cfg.prefer_lod) {
+                            if let Some(h) = sr_handle.take() {
+                                renderer.remove_car(h);
+                            }
+                            sr_specs = resolve_car_specs(specdb, next.name(), next.bounds(), next.wheels());
+                            sr_handle = Some(next.upload(&mut renderer, pack_v2));
+                            sr_car = next;
+                        }
+                    }
+                }
+            }
+            if sr_handle.is_none() {
+                sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
+            }
+            gt_ctrl = Some(GtModeController::new(&catalog.cars, specdb, &career));
+            screen = Screen::GtMode;
+        } else if transition_to_race {
             if let Some(h) = sr_handle.take() {
                 renderer.remove_car(h);
             }
@@ -2109,11 +2496,28 @@ fn run_game(
         } else if transition_to_showroom {
             renderer.clear_course();
             renderer.clear_cars();
-            sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
+            active_career_race = None;
             mixer.set_engine_sound(None);
             player_is_turbo = false;
             win.set_title("opengt4");
-            screen = Screen::Showroom;
+            if return_to_gtmode {
+                return_to_gtmode = false;
+                if let Some(c) = career.active() {
+                    if let Some(ci) = catalog.cars.iter().position(|id| id == &c.car_id) {
+                        car_idx = ci;
+                        paint_idx = c.paint_idx as usize;
+                        if let Ok(next) = load_car_any(source, pack_v2, catalog, &catalog.cars[car_idx], paint_idx, cfg.prefer_lod) {
+                            sr_specs = resolve_car_specs(specdb, next.name(), next.bounds(), next.wheels());
+                            sr_car = next;
+                        }
+                    }
+                }
+                sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
+                screen = Screen::GtMode;
+            } else {
+                sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
+                screen = Screen::Showroom;
+            }
         }
 
         // Switch BGM playlist on Showroom <-> Race transitions and auto-advance finished tracks.
@@ -2179,8 +2583,14 @@ fn run_game(
                 if let Some(h) = sr_handle {
                     let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
                     let cid = &catalog.cars[car_idx];
-                    let course_label = course_display_name(specdb, &catalog.courses[course_idx], zh);
+                    let course_id = &catalog.courses[course_idx];
+                    let course_label = course_display_name(specdb, course_id, zh);
                     let eng_sum = specdb.and_then(|db| db.format_engine_summary(cid));
+                    let contour_pts = if dw > 700 {
+                        load_course_contour(&mut contour_cache, source, pack_v2, catalog, course_id)
+                    } else {
+                        Vec::new()
+                    };
                     let ui_st = ShowroomUiState {
                         zh,
                         selected_row: showroom_row,
@@ -2199,7 +2609,7 @@ fn run_game(
                         course_count: catalog.courses.len(),
                         course_best_lap: save_data
                             .best_laps
-                            .get(&catalog.courses[course_idx])
+                            .get(course_id)
                             .map(|r| r.seconds),
                         laps,
                         auto_tx,
@@ -2211,12 +2621,44 @@ fn run_game(
                         disc_serial: &disc_serial,
                         status_msg: status_msg.as_deref(),
                         muted: mixer.muted,
+                        gtmode_selected,
+                        car_filter_label: car_filter.label(),
+                        course_filter_label: course_filter.label(zh),
+                        course_contour: (!contour_pts.is_empty()).then_some(contour_pts.as_slice()),
                     };
                     last_frame_stats = renderer.render_race_frame(dw, dh, view, proj, eye, &cars, &[], true, |hud| {
                         draw_showroom_ui(hud, dw, dh, &ui_st);
                         if let Some(p) = &perf_opt {
                             draw_perf_overlay(hud, dw, dh, p);
                         }
+                    });
+                }
+            }
+            Screen::GtMode => {
+                if let (Some(h), Some(ctrl)) = (sr_handle, gt_ctrl.as_mut()) {
+                    let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
+                    let hi_course = ctrl.highlighted_course(specdb, &catalog.courses);
+                    let contour_pts = hi_course
+                        .as_deref()
+                        .map(|cid| load_course_contour(&mut contour_cache, source, pack_v2, catalog, cid))
+                        .unwrap_or_default();
+                    let active_sp = career.active().map(|c| {
+                        resolve_car_specs(specdb, &c.car_id, sr_car.bounds(), sr_car.wheels())
+                    });
+                    let mut label_buf = String::new();
+                    let frame = ctrl.build_frame(
+                        &career,
+                        &keybinds,
+                        &catalog.cars,
+                        &catalog.courses,
+                        specdb,
+                        active_sp,
+                        (!contour_pts.is_empty()).then_some(contour_pts.as_slice()),
+                        zh,
+                        &mut label_buf,
+                    );
+                    last_frame_stats = renderer.render_race_frame(dw, dh, view, proj, eye, &cars, &[], true, |hud| {
+                        draw_gtmode_ui(hud, dw, dh, &frame);
                     });
                 }
             }
@@ -2263,6 +2705,24 @@ fn run_game(
                             zh,
                             &extras,
                         );
+                        if let Some((pace, ot)) = sess.bspec_order {
+                            if matches!(sess.phase, RacePhase::Countdown | RacePhase::Racing) {
+                                let spd = active_career_race.as_ref().map_or(1, |a| a.sim_speed);
+                                draw_bspec_hud(hud, dw, dh, pace, ot, spd, zh);
+                            }
+                        }
+                        if sess.phase == RacePhase::Finished {
+                            if let Some(ref banner) = active_career_race.as_ref().and_then(|a| a.payout_banner.clone()) {
+                                let s = (dh as f32 / 720.0).clamp(0.62, 1.5);
+                                let bw = (dw as f32 - 60.0 * s).min(680.0 * s);
+                                let bx = (dw as f32 - bw) * 0.5;
+                                let by = dh as f32 * 0.14;
+                                hud.rect(bx, by, bw, 40.0 * s, [0.10, 0.36, 0.18, 0.94]);
+                                hud.rect_outline(bx, by, bw, 40.0 * s, 1.6, [0.98, 0.82, 0.26, 1.0]);
+                                let fit = hud.truncate_text(banner, 1.65 * s, bw - 20.0 * s);
+                                hud.text_center(&fit, dw as f32 * 0.5, by + 11.0 * s, 1.65 * s, [1.0, 0.96, 0.72, 1.0]);
+                            }
+                        }
                         if let Some(p) = &perf_opt {
                             draw_perf_overlay(hud, dw, dh, p);
                         }
@@ -2660,6 +3120,10 @@ fn run_test_drive(
         disc_serial: source.disc_info().and_then(|d| d.boot_serial.as_deref()).unwrap_or("LOCAL"),
         status_msg: None,
         muted: false,
+        gtmode_selected: false,
+        car_filter_label: "ALL",
+        course_filter_label: "ALL",
+        course_contour: None,
     };
     renderer.render_race_to_ppm(w, h, view, proj, eye, &cars, &[], true, &out_dir.join("01_showroom.ppm"), |hud| {
         draw_showroom_ui(hud, w, h, &ui0);
@@ -3474,9 +3938,13 @@ fn print_info(source: &AssetSource, catalog: &SimCatalog, specdb: Option<&SpecDa
     }
     if let Some(db) = specdb {
         println!(
-            "SpecDB decoded: {} cars, {} localized courses",
+            "SpecDB decoded: {} cars, {} localized courses, {} events, {} licenses, {} missions, {} part catalogs",
             db.cars.len(),
-            db.courses.len()
+            db.courses.len(),
+            db.events.len(),
+            db.licenses.len(),
+            db.missions.len(),
+            db.part_catalogs.len(),
         );
     }
     let mut by_top: BTreeMap<&str, (usize, u64, u64)> = BTreeMap::new();
@@ -3496,4 +3964,240 @@ fn print_info(source: &AssetSource, catalog: &SimCatalog, specdb: Option<&SpecDa
             us as f64 / (1024.0 * 1024.0)
         );
     }
+}
+
+fn run_test_career(catalog: &SimCatalog, specdb: Option<&SpecDatabase>) -> Result<(), String> {
+    if catalog.cars.is_empty() {
+        return Err("no cars in catalog".to_string());
+    }
+    let db = specdb.ok_or("SpecDB required for --test-career")?;
+    let mut career = CareerState::default();
+    assert_eq!(career.credits, 10_000, "starting credits should be 10,000");
+
+    // 1. Verify weekly rotating used car lot has an affordable starter car.
+    let lot_w0 = used_car_lot(career.day, Some(db), &catalog.cars);
+    let lot_w1 = used_car_lot(career.day + 7, Some(db), &catalog.cars);
+    if lot_w0.is_empty() || lot_w0[0].price_cr > 10_000 {
+        return Err(format!("used car lot missing <=10,000 Cr starter: {:?}", lot_w0.first()));
+    }
+    if lot_w0[0].mileage_km == lot_w1[0].mileage_km && catalog.cars.len() > 3 {
+        return Err("used car lot did not rotate across week boundary".to_string());
+    }
+    let starter = lot_w0[0].clone();
+    career.buy_used_car(&starter).map_err(str::to_string)?;
+    let starter_nm = car_display_name(Some(db), &starter.car_id, false, true);
+    println!("Career step 1: bought {} for {} Cr ({} km), left {} Cr", starter_nm, starter.price_cr, starter.mileage_km, career.credits);
+
+    // 2. GT Auto wash + oil change.
+    career.gt_auto_wash().map_err(str::to_string)?;
+    career.gt_auto_oil().map_err(str::to_string)?;
+
+    // 3. Install aftermarket muffler or turbo from SpecDB and verify PS increases.
+    career.credits += 15_000;
+    let rec = db.car(&starter.car_id);
+    let base_specs = resolve_car_specs(Some(db), &starter.car_id, Aabb::default(), WheelPlacement::default());
+    let ps_before = base_specs
+        .with_tuning(&career.active().unwrap().to_tuning_setup(rec, Some(db)))
+        .horsepower_ps();
+    let db_parts = rec.and_then(|r| db.part_catalogs.get(&r.label).map(Vec::as_slice));
+    let turbo = resolve_part_offer(PartSlot::Turbo, 1, db_parts);
+    let muf = resolve_part_offer(PartSlot::Muffler, 1, db_parts);
+    career.buy_part(turbo).map_err(str::to_string)?;
+    career.buy_part(muf).map_err(str::to_string)?;
+    let ps_after = base_specs
+        .with_tuning(&career.active().unwrap().to_tuning_setup(rec, Some(db)))
+        .horsepower_ps();
+    if ps_after <= ps_before {
+        return Err(format!("expected tuned PS > base PS: {ps_before} -> {ps_after}"));
+    }
+    println!(
+        "Career step 2-3: wash+oil+turbo({} Cr, db={})+muffler -> {} PS => {} PS",
+        turbo.price_cr, turbo.from_db, ps_before, ps_after
+    );
+
+    // 4. Win first real SpecDB event in A-Spec, then second in B-Spec.
+    let ev1 = db.events.first().ok_or("no SpecDB events decoded")?;
+    let cr0 = career.credits;
+    let pay1 = career.record_event_finish(ev1, 1, 6.2, 55, false, &catalog.cars, Some(db));
+    if career.credits <= cr0 || career.aspec_points < 55 || career.event_trophies.get(&ev1.code) != Some(&1) {
+        return Err("A-Spec event payout did not record properly".to_string());
+    }
+    println!(
+        "Career step 4: A-Spec win {} -> +{} Cr (+{} bonus), A-Spec={}, prize={:?}",
+        ev1.code, pay1.prize_cr, pay1.bonus_cr, career.aspec_points, pay1.prize_car_id
+    );
+    let ev2 = db.events.get(1).unwrap_or(ev1);
+    let pay2 = career.record_event_finish(ev2, 1, 5.0, 0, true, &catalog.cars, Some(db));
+    if pay2.bspec_gained <= 0.0 || career.bspec_skill <= 0.0 {
+        return Err("B-Spec skill did not advance".to_string());
+    }
+    println!(
+        "Career step 5: B-Spec win {} -> +{:.1} B-Spec skill (total {:.1}), garage={}, day={}",
+        ev2.code, pay2.bspec_gained, career.bspec_skill, career.garage.len(), career.day
+    );
+
+    // 5. License + mission completion + save.json round-trip.
+    if let Some(lic) = db.licenses.first() {
+        let _ = career.record_license_finish(&lic.code, 1);
+    }
+    if let Some(mis) = db.missions.first() {
+        let _ = career.record_mission_finish(&mis.code, true);
+    }
+    let mut sd = SaveData::default();
+    sd.career = Some(career.clone());
+    sd.keybinds.insert("nos".to_string(), "RSHIFT".to_string());
+    let json = sd.to_json();
+    let parsed = SaveData::from_json(&json).ok_or("save.json round-trip parse failed")?;
+    if parsed.career.as_ref() != Some(&career) || parsed.keybinds.get("nos").map(String::as_str) != Some("RSHIFT") {
+        return Err("save.json career/keybinds round-trip mismatch".to_string());
+    }
+    println!(
+        "Career E2E PASSED! ({} events, {} licenses, {} missions, {} part catalogs, save JSON {} B)",
+        db.events.len(),
+        db.licenses.len(),
+        db.missions.len(),
+        db.part_catalogs.len(),
+        json.len()
+    );
+    Ok(())
+}
+
+fn run_gtmode_shot(
+    source: &AssetSource,
+    pack_v2: Option<&PackV2Reader>,
+    catalog: &SimCatalog,
+    specdb: Option<&SpecDatabase>,
+    cfg: &AppArgs,
+    out_dir: &Path,
+) -> Result<(), String> {
+    if catalog.cars.is_empty() {
+        return Err("no cars in catalog".to_string());
+    }
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let w = cfg.width;
+    let h = cfg.height;
+    let zh = cfg.lang.unwrap_or(UiLang::Zh).resolve_zh();
+    let aspect = w as f32 / h as f32;
+    let (_win, gpu) = open_window_and_gfx("opengt4-gtshot", w, h, true, cfg.backend, Some(false))?;
+    let font_cfg = FontConfig {
+        explicit_path: cfg.font_path.clone(),
+        force_bitmap: false,
+    };
+    let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
+    renderer.render_scale = cfg
+        .render_scale
+        .unwrap_or_else(|| default_render_scale(renderer.gpu().caps().is_gles, w, h));
+
+    let car_idx = cfg
+        .car
+        .as_ref()
+        .and_then(|id| catalog.cars.iter().position(|c| c == id))
+        .unwrap_or(0);
+    let cid = catalog.cars[car_idx].clone();
+    let sr_car = load_car_any(source, pack_v2, catalog, &cid, 0, cfg.prefer_lod)?;
+    let sr_specs = resolve_car_specs(specdb, sr_car.name(), sr_car.bounds(), sr_car.wheels());
+    let sr_h = sr_car.upload(&mut renderer, pack_v2);
+    let (view, proj, eye, cars) = showroom_frame_params(sr_h, sr_car.bounds(), std::f32::consts::PI - 0.65, aspect);
+
+    let mut career = CareerState::default();
+    career.credits = 48_250;
+    career.day = 12;
+    career.aspec_points = 185;
+    career.bspec_skill = 64.0;
+    career.grant_prize_car(&cid);
+    career.garage[0].mileage_km = 1_420.0;
+    career.garage[0].oil_health = 0.85;
+    career.garage[0].parts[PartSlot::Muffler as usize] = 1;
+    if let Some(ev) = specdb.and_then(|d| d.events.first()) {
+        career.event_trophies.insert(ev.code.clone(), 1);
+    }
+    let keybinds = KeyBindings::default();
+    let mut ctrl = GtModeController::new(&catalog.cars, specdb, &career);
+    let mut contour_cache = HashMap::new();
+    let tag = if zh { "zh" } else { "en" };
+
+    let pages = [
+        ("gt_home", GtSubPage::Home),
+        ("gt_used", GtSubPage::UsedCars),
+        ("gt_garage", GtSubPage::Garage),
+        ("gt_tuning", GtSubPage::Tuning),
+        ("gt_setup", GtSubPage::Setup),
+        ("gt_events", GtSubPage::EventHall),
+        ("gt_licenses", GtSubPage::Licenses),
+    ];
+    for (name, pg) in pages {
+        ctrl.page = pg;
+        ctrl.sel = 0;
+        ctrl.tab = 0;
+        ctrl.toast = None;
+        let hi_c = ctrl.highlighted_course(specdb, &catalog.courses);
+        let cpts = hi_c
+            .as_deref()
+            .map(|c| load_course_contour(&mut contour_cache, source, pack_v2, catalog, c))
+            .unwrap_or_default();
+        let mut buf = String::new();
+        let frame = ctrl.build_frame(
+            &career,
+            &keybinds,
+            &catalog.cars,
+            &catalog.courses,
+            specdb,
+            Some(sr_specs),
+            (!cpts.is_empty()).then_some(cpts.as_slice()),
+            zh,
+            &mut buf,
+        );
+        let out = out_dir.join(format!("{name}_{w}x{h}_{tag}.ppm"));
+        renderer.render_race_to_ppm(w, h, view, proj, eye, &cars, &[], true, &out, |hud| {
+            draw_gtmode_ui(hud, w, h, &frame);
+        })?;
+        println!("Saved {}", out.display());
+    }
+
+    // Also capture a B-Spec race frame on the first course (or --course).
+    renderer.remove_car(sr_h);
+    let course_idx = cfg
+        .course
+        .as_ref()
+        .and_then(|id| catalog.courses.iter().position(|c| c == id))
+        .unwrap_or(0);
+    let course_id = &catalog.courses[course_idx];
+    let (mut sess, handles) = build_race_session(
+        source,
+        pack_v2,
+        catalog,
+        specdb,
+        &mut renderer,
+        car_idx,
+        0,
+        course_id,
+        RaceMode::ArcadeRace,
+        AiDifficulty::Normal,
+        3,
+        true,
+        true,
+        true,
+        zh,
+        true,
+        cfg.prefer_lod,
+    )?;
+    sess.bspec_order = Some((4, true));
+    for _ in 0..90 {
+        let _ = sess.update(1.0 / 60.0, DriveInput::default());
+    }
+    let (rcars, parts) = collect_race_render_ex(&sess, &handles, Some(&catalog.open_top_cars));
+    let rview = sess.camera.view_matrix();
+    let rproj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
+    let extras = HudExtras {
+        quality_label: renderer.quality.label(zh),
+        ..Default::default()
+    };
+    let cur_scale = renderer.render_scale;
+    let out_bs = out_dir.join(format!("gt_bspec_{w}x{h}_{tag}.ppm"));
+    renderer.render_race_to_ppm(w, h, rview, rproj, sess.camera.eye, &rcars, &parts, false, &out_bs, |hud| {
+        draw_race_hud_ex(hud, w, h, &sess, 0, true, None, cur_scale, zh, &extras);
+        draw_bspec_hud(hud, w, h, 4, true, 2, zh);
+    })?;
+    println!("Saved {}", out_bs.display());
+    Ok(())
 }

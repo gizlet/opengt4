@@ -292,6 +292,18 @@ pub struct CarSpecRecord {
     pub final_drive_x1000: u16,
     /// Five-digit `ENGN` bank ID from `ENGINE.dbt` (`sound/engine/{:05}`).
     pub sound_id: u16,
+    /// Dealership price in credits from `GENERIC_CAR.dbt` (`0` = prize/unlisted).
+    pub price_cr: u32,
+    /// Model year from `GENERIC_CAR.dbt`.
+    pub year: u16,
+    /// Country code byte from `GENERIC_CAR.dbt`.
+    pub country_code: u8,
+    /// Manufacturer ID byte from `GENERIC_CAR.dbt`.
+    pub maker_id: u8,
+    /// Tuner ID from `GENERIC_CAR.dbt`.
+    pub tuner_id: u16,
+    /// Resolved manufacturer/tuner display label.
+    pub maker_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -301,12 +313,183 @@ pub struct CourseSpecRecord {
     pub name_zh: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EventHallKind {
+    Beginner,
+    Professional,
+    Extreme,
+    Regional,
+    Rally,
+    Endurance,
+    OneMake,
+}
+
+impl EventHallKind {
+    pub const ALL: [Self; 7] = [
+        Self::Beginner,
+        Self::Professional,
+        Self::Extreme,
+        Self::Regional,
+        Self::Rally,
+        Self::Endurance,
+        Self::OneMake,
+    ];
+
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::Beginner, false) => "BEGINNER",
+            (Self::Beginner, true) => "新手赛事",
+            (Self::Professional, false) => "PRO",
+            (Self::Professional, true) => "专业赛事",
+            (Self::Extreme, false) => "EXTREME",
+            (Self::Extreme, true) => "极限赛事",
+            (Self::Regional, false) => "REGIONAL",
+            (Self::Regional, true) => "地区锦标",
+            (Self::Rally, false) => "RALLY",
+            (Self::Rally, true) => "拉力赛",
+            (Self::Endurance, false) => "ENDURANCE",
+            (Self::Endurance, true) => "耐力赛",
+            (Self::OneMake, false) => "ONE-MAKE",
+            (Self::OneMake, true) => "单一品牌",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrivetrainReq {
+    #[default]
+    Any,
+    Fr,
+    Ff,
+    Awd,
+    Mr,
+    Rr,
+}
+
+impl DrivetrainReq {
+    pub fn matches(self, code: u8) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Fr => code == 0,
+            Self::Ff => code == 1,
+            Self::Awd => code == 2,
+            Self::Mr => code == 3,
+            Self::Rr => code == 4,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "ANY",
+            Self::Fr => "FR",
+            Self::Ff => "FF",
+            Self::Awd => "AWD",
+            Self::Mr => "MR",
+            Self::Rr => "RR",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RaceEventRecord {
+    pub code: String,
+    pub series_code: String,
+    pub round: u8,
+    pub hall: EventHallKind,
+    pub name_en: String,
+    pub name_zh: String,
+    pub info_zh: String,
+    pub course_code: String,
+    pub laps: u8,
+    pub entry_count: u8,
+    pub prize_cr: [u32; 3],
+    pub license_req: u8,
+    pub drivetrain_req: DrivetrainReq,
+    /// `0=Any, 1=NA, 2=Turbo/SC`.
+    pub aspiration_req: u8,
+    /// AI strength percentage (`60..=110`).
+    pub ai_level: u8,
+}
+
+impl RaceEventRecord {
+    pub fn display_name(&self, zh: bool) -> String {
+        let base = if zh && !self.name_zh.is_empty() {
+            &self.name_zh
+        } else {
+            &self.name_en
+        };
+        if self.round > 0 {
+            format!("{base} R{}", self.round)
+        } else {
+            base.to_string()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LicenseTestRecord {
+    pub code: String,
+    /// `0=B, 1=A, 2=IB, 3=IA, 4=S`.
+    pub tier: u8,
+    pub number: u8,
+    pub name_en: String,
+    pub name_zh: String,
+    pub course_code: String,
+}
+
+impl LicenseTestRecord {
+    pub fn tier_label(tier: u8) -> &'static str {
+        match tier {
+            0 => "B",
+            1 => "A",
+            2 => "IB",
+            3 => "IA",
+            _ => "S",
+        }
+    }
+
+    pub fn display_name(&self, zh: bool) -> String {
+        let nm = if zh && !self.name_zh.is_empty() {
+            &self.name_zh
+        } else {
+            &self.name_en
+        };
+        format!("{}-{:02} {}", Self::tier_label(self.tier), self.number, nm)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MissionRecord {
+    pub number: u8,
+    pub code: String,
+    pub title: String,
+    pub brief: String,
+}
+
+/// Decoded per-car aftermarket tuning part from `SpecDB` `.dbt` tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecPartInfo {
+    /// `0=Turbo, 1=SC, 2=NA, 3=Muffler, 4=ECU, 5=IC, 6=Port, 7=Balance, 8=Disp, 9=Weight, 10=Brake, 11=Susp, 12=LSD, 13=NOS`.
+    pub slot: u8,
+    pub stage: u8,
+    pub price_cr: u32,
+    /// Power percentage (`100` = `1.00x`).
+    pub power_pct: u16,
+    /// Mass percentage (`100` = `1.00x`).
+    pub mass_pct: u8,
+}
+
 /// Joined `SpecDB` catalog loaded dynamically from a user-supplied asset source.
 #[derive(Debug, Clone, Default)]
 pub struct SpecDatabase {
     pub db_dir: String,
     pub cars: HashMap<String, CarSpecRecord>,
     pub courses: HashMap<String, CourseSpecRecord>,
+    pub tuners: HashMap<String, String>,
+    pub events: Vec<RaceEventRecord>,
+    pub licenses: Vec<LicenseTestRecord>,
+    pub missions: Vec<MissionRecord>,
+    pub part_catalogs: HashMap<String, Vec<SpecPartInfo>>,
 }
 
 impl SpecDatabase {
@@ -363,6 +546,61 @@ impl SpecDatabase {
         let ch_tbl = read_gtdb("CHASSIS.dbt");
         let dt_tbl = read_gtdb("DRIVETRAIN.dbt");
         let ge_tbl = read_gtdb("GEAR.dbt");
+        let gc_tbl = read_gtdb("GENERIC_CAR.dbt");
+
+        // Load localized career UI text (`projects/gtmode/*/rtext.rt2`) if present.
+        let mut tuners: HashMap<String, String> = HashMap::new();
+        let mut event_names: HashMap<String, String> = HashMap::new();
+        let mut event_infos: HashMap<String, String> = HashMap::new();
+        let mut license_names: HashMap<String, String> = HashMap::new();
+        let mut mission_names: HashMap<String, String> = HashMap::new();
+        let mut gtmode_is_cjk = true;
+        if let Some(gm_path) = source
+            .list_paths()
+            .iter()
+            .find(|p| p.starts_with("projects/gtmode/") && p.ends_with("/rtext.rt2"))
+            .cloned()
+        {
+            if let Ok(rt_bytes) = source.read_file(&gm_path) {
+                let region = gm_path.split('/').nth(2).unwrap_or("").to_ascii_uppercase();
+                gtmode_is_cjk = matches!(region.as_str(), "TW" | "CN" | "HK" | "JP" | "KR" | "SC" | "TC");
+                for (k, v) in parse_rt03_category(&rt_bytes, "TunerName") {
+                    let c = clean_spec_string(&v);
+                    if !k.is_empty() && !c.is_empty() {
+                        tuners.insert(k, c);
+                    }
+                }
+                for (k, v) in parse_rt03_category(&rt_bytes, "EventName") {
+                    let c = clean_spec_string(&v);
+                    if !k.is_empty() && !c.is_empty() {
+                        event_names.insert(k, c);
+                    }
+                }
+                for (k, v) in parse_rt03_category(&rt_bytes, "EventInfo") {
+                    let c = clean_spec_string(&v);
+                    if !k.is_empty() && !c.is_empty() {
+                        event_infos.insert(k, c);
+                    }
+                }
+                for (k, v) in parse_rt03_category(&rt_bytes, "LicenseName") {
+                    let c = clean_spec_string(&v);
+                    if !k.is_empty() && !c.is_empty() {
+                        license_names.insert(k, c);
+                    }
+                }
+                for (k, v) in parse_rt03_category(&rt_bytes, "MissionName") {
+                    let c = clean_spec_string(&v);
+                    if !k.is_empty() && !c.is_empty() {
+                        mission_names.insert(k, c);
+                    }
+                }
+            }
+        }
+        let mut tuner_match_list: Vec<(String, String)> = tuners
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect();
+        tuner_match_list.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         let mut cars = HashMap::with_capacity(generic_cars.len());
         for gc in generic_cars {
@@ -420,7 +658,23 @@ impl SpecDatabase {
                 reverse_ratio_x1000: 0,
                 final_drive_x1000: 0,
                 sound_id: 0,
+                price_cr: 0,
+                year: 0,
+                country_code: 0,
+                maker_id: 0,
+                tuner_id: 0,
+                maker_name: String::new(),
             };
+            if let Some(r) = gc_tbl.as_ref().and_then(|t| t.get(rid)) {
+                if r.len() >= 18 {
+                    rec.price_cr = read_u32(r, 8);
+                    rec.year = read_u16(r, 12);
+                    rec.country_code = r[14];
+                    rec.maker_id = r[15];
+                    rec.tuner_id = read_u16(r, 16);
+                }
+            }
+            rec.maker_name = infer_maker_name(&rec.name_en, &tuner_match_list);
 
             let eng_key = format!("en_{}_a", gc.label);
             if let (Some(&erid), Some(tbl)) = (eng_idx.get(&eng_key), eng_tbl.as_ref()) {
@@ -559,10 +813,147 @@ impl SpecDatabase {
             }
         }
 
+        let mut events = Vec::new();
+        let mut licenses = Vec::new();
+        let mut missions = Vec::new();
+        let crs_by_id: HashMap<u32, String> = read_gtid("COURSE.idi")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.row_id, e.label))
+            .collect();
+        if let (Some(race_idi), Some(race_tbl)) = (read_gtid("RACE.idi"), read_gtdb("RACE.dbt")) {
+            let mut series_rounds: HashMap<String, u8> = HashMap::new();
+            let mut sorted_races = race_idi;
+            sorted_races.sort_by(|a, b| a.label.cmp(&b.label));
+            for re in sorted_races {
+                let Some(row) = race_tbl.get(re.row_id) else {
+                    continue;
+                };
+                if row.len() < 88 {
+                    continue;
+                }
+                let crs_id = read_u32(row, 0);
+                let course_code = crs_by_id.get(&crs_id).cloned().unwrap_or_default();
+                if course_code.is_empty() {
+                    continue;
+                }
+                // License tests (`jpl0{a,b,c,d,e}NNNN` -> `l0{a,b,c,d,e}NNNN`).
+                if let Some(rest) = re.label.strip_prefix("jp") {
+                    if rest.starts_with("l0") && rest.len() >= 7 {
+                        let tier_ch = rest.as_bytes()[2] as char;
+                        let tier = match tier_ch {
+                            'b' => 0,
+                            'a' => 1,
+                            'c' => 2,
+                            'd' => 3,
+                            'e' | 's' => 4,
+                            _ => 5,
+                        };
+                        if tier <= 4 {
+                            let num: u8 = rest[3..].parse().unwrap_or(0);
+                            if num > 0 && num <= 20 {
+                                let loc = license_names.get(rest).cloned().unwrap_or_default();
+                                licenses.push(LicenseTestRecord {
+                                    code: rest.to_string(),
+                                    tier,
+                                    number: num,
+                                    name_en: format!("Test {}-{:02}", LicenseTestRecord::tier_label(tier), num),
+                                    name_zh: if gtmode_is_cjk { loc } else { String::new() },
+                                    course_code,
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let Some(hall) = classify_event_hall(&re.label) else {
+                    continue;
+                };
+                let series_code = re
+                    .label
+                    .rsplit_once('_')
+                    .map(|(a, _)| a.to_string())
+                    .unwrap_or_else(|| re.label.clone());
+                let round_cnt = series_rounds.entry(series_code.clone()).or_insert(0);
+                *round_cnt = round_cnt.saturating_add(1);
+                let p1 = u32::from(read_u16(row, 32)) * 100;
+                let p2 = u32::from(read_u16(row, 34)) * 100;
+                let p3 = u32::from(read_u16(row, 36)) * 100;
+                let entry_count = row[62].clamp(2, 6);
+                let laps = row[67].clamp(1, 200);
+                let license_req = row[69].min(5);
+                let drivetrain_req = infer_drivetrain_req(&series_code, row[70]);
+                let aspiration_req = row[72].min(2);
+                let ai_level = if row[87] >= 50 && row[87] <= 120 {
+                    row[87]
+                } else {
+                    88
+                };
+                let loc_name = event_names.get(&series_code).cloned().unwrap_or_default();
+                let loc_info = event_infos.get(&series_code).cloned().unwrap_or_default();
+                let fallback_en = title_case_code(
+                    series_code
+                        .strip_prefix("am_")
+                        .or_else(|| series_code.strip_prefix("pr_"))
+                        .or_else(|| series_code.strip_prefix("ex_"))
+                        .or_else(|| series_code.strip_prefix("en_"))
+                        .or_else(|| series_code.strip_prefix("rh_"))
+                        .unwrap_or(&series_code),
+                );
+                events.push(RaceEventRecord {
+                    code: re.label,
+                    series_code,
+                    round: *round_cnt,
+                    hall,
+                    name_en: if !gtmode_is_cjk && !loc_name.is_empty() {
+                        loc_name.clone()
+                    } else {
+                        fallback_en
+                    },
+                    name_zh: if gtmode_is_cjk { loc_name } else { String::new() },
+                    info_zh: if gtmode_is_cjk { loc_info } else { String::new() },
+                    course_code,
+                    laps,
+                    entry_count,
+                    prize_cr: [p1.max(500), p2.max(250), p3.max(100)],
+                    license_req,
+                    drivetrain_req,
+                    aspiration_req,
+                    ai_level,
+                });
+            }
+            licenses.sort_by_key(|l| (l.tier, l.number));
+            events.sort_by(|a, b| a.hall.cmp(&b.hall).then_with(|| a.code.cmp(&b.code)));
+        }
+        for n in 1..=34u8 {
+            let ck = format!("COURSE_{n:02}");
+            let dk = format!("DOCUMENT_{n:02}");
+            if let Some(title) = mission_names.get(&ck) {
+                missions.push(MissionRecord {
+                    number: n,
+                    code: format!("m{n:02}"),
+                    title: title.clone(),
+                    brief: mission_names.get(&dk).cloned().unwrap_or_default(),
+                });
+            }
+        }
+
+        // Decode per-car aftermarket tuning part prices & multipliers from SpecDB tables.
+        let mut part_catalogs: HashMap<String, Vec<SpecPartInfo>> = HashMap::new();
+        load_part_tables(&read_gtid, &read_gtdb, &mut part_catalogs);
+        for v in part_catalogs.values_mut() {
+            v.sort_by_key(|p| (p.slot, p.stage));
+        }
+
         Ok(Some(Self {
             db_dir,
             cars,
             courses,
+            tuners,
+            events,
+            licenses,
+            missions,
+            part_catalogs,
         }))
     }
 
@@ -719,6 +1110,168 @@ pub fn title_case_code(code: &str) -> String {
         }
     }
     out
+}
+
+fn infer_maker_name(name_en: &str, tuners: &[(String, String)]) -> String {
+    let lc = name_en.to_ascii_lowercase();
+    let compact: String = lc.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    for (k, v) in tuners {
+        if k.len() >= 2 && compact.starts_with(k.as_str()) {
+            return v.clone();
+        }
+    }
+    name_en
+        .split_whitespace()
+        .next()
+        .unwrap_or("OTHER")
+        .to_string()
+}
+
+fn classify_event_hall(label: &str) -> Option<EventHallKind> {
+    if label.starts_with("am_") {
+        Some(EventHallKind::Beginner)
+    } else if label.starts_with("pr_") {
+        Some(EventHallKind::Professional)
+    } else if label.starts_with("ex_") {
+        Some(EventHallKind::Extreme)
+    } else if label.starts_with("en_") {
+        Some(EventHallKind::Endurance)
+    } else if label.starts_with("rh_") {
+        Some(EventHallKind::Rally)
+    } else if label.starts_with("jpr") || label.starts_with("eur") || label.starts_with("usr") {
+        Some(EventHallKind::Regional)
+    } else if label.starts_with("de_")
+        || label.starts_with("fr_")
+        || label.starts_with("it_")
+        || label.starts_with("jp_")
+        || label.starts_with("kr_")
+        || label.starts_with("uk_")
+        || label.starts_with("us_")
+    {
+        Some(EventHallKind::OneMake)
+    } else {
+        None
+    }
+}
+
+fn infer_drivetrain_req(series_code: &str, raw_byte: u8) -> DrivetrainReq {
+    let lc = series_code.to_ascii_lowercase();
+    if lc.ends_with("_ff") || lc.contains("_ff_") {
+        return DrivetrainReq::Ff;
+    }
+    if lc.ends_with("_fr") || lc.contains("_fr_") {
+        return DrivetrainReq::Fr;
+    }
+    if lc.ends_with("_4wd") || lc.contains("_4wd_") {
+        return DrivetrainReq::Awd;
+    }
+    if lc.ends_with("_mr") || lc.contains("_mr_") {
+        return DrivetrainReq::Mr;
+    }
+    if lc.ends_with("_rr") || lc.contains("_rr_") {
+        return DrivetrainReq::Rr;
+    }
+    match raw_byte {
+        1 => DrivetrainReq::Fr,
+        2 => DrivetrainReq::Ff,
+        3 => DrivetrainReq::Awd,
+        4 => DrivetrainReq::Mr,
+        5 => DrivetrainReq::Rr,
+        _ => DrivetrainReq::Any,
+    }
+}
+
+fn parse_part_label<'a>(label: &'a str, prefix: &str) -> Option<(&'a str, u8)> {
+    let rest = label.strip_prefix(prefix)?;
+    let (car_label, suf) = rest.rsplit_once('_')?;
+    if car_label.is_empty() || suf.len() != 1 {
+        return None;
+    }
+    let stage = match suf.as_bytes()[0] {
+        b'b' => 1,
+        b'c' => 2,
+        b'd' => 3,
+        b'e' => 4,
+        b'f' => 5,
+        _ => return None,
+    };
+    Some((car_label, stage))
+}
+
+fn load_part_tables<F, G>(
+    read_gtid: &F,
+    read_gtdb: &G,
+    out: &mut HashMap<String, Vec<SpecPartInfo>>,
+) where
+    F: Fn(&str) -> Option<Vec<IdIndexEntry>>,
+    G: Fn(&str) -> Option<GtdbTable>,
+{
+    // (table_stem, label_prefix, slot_idx, layout_kind)
+    // layout_kind:
+    //   0: TURBINEKIT/NATUNE (u32[0]=price, u16[2..4]=pct)
+    //   1: MUFFLER/COMPUTER/INTERCOOLER/PORTPOLISH/ENGINEBALANCE/DISPLACEMENT (u16[0..2]=pct, u16[2]=price)
+    //   2: SUPERCHARGER (u16[0]=pct, u16[2]=price)
+    //   3: LIGHTWEIGHT (u16[1]=price, r[5]=mass_pct)
+    //   4: BRAKE/LSD (u16[0]=price)
+    //   5: SUSPENSION (u16[6]=price)
+    //   6: NOS (u16[1]=price)
+    const SPECS: &[(&str, &str, u8, u8)] = &[
+        ("TURBINEKIT", "tk_", 0, 0),
+        ("SUPERCHARGER", "sc_", 1, 2),
+        ("NATUNE", "nt_", 2, 0),
+        ("MUFFLER", "mu_", 3, 1),
+        ("COMPUTER", "co_", 4, 1),
+        ("INTERCOOLER", "ic_", 5, 1),
+        ("PORTPOLISH", "pp_", 6, 1),
+        ("ENGINEBALANCE", "eb_", 7, 1),
+        ("DISPLACEMENT", "ds_", 8, 1),
+        ("LIGHTWEIGHT", "lw_", 9, 3),
+        ("BRAKE", "br_", 10, 4),
+        ("SUSPENSION", "su_", 11, 5),
+        ("LSD", "ls_", 12, 4),
+        ("NOS", "no_", 13, 6),
+    ];
+    for &(stem, pref, slot, kind) in SPECS {
+        let (Some(idi), Some(tbl)) = (
+            read_gtid(&format!("{stem}.idi")),
+            read_gtdb(&format!("{stem}.dbt")),
+        ) else {
+            continue;
+        };
+        for e in idi {
+            let Some((car_label, stage)) = parse_part_label(&e.label, pref) else {
+                continue;
+            };
+            let Some(r) = tbl.get(e.row_id) else { continue };
+            let (price_cr, power_pct, mass_pct) = match kind {
+                0 if r.len() >= 8 => {
+                    let price = read_u32(r, 0);
+                    let p_lo = read_u16(r, 4);
+                    let p_hi = read_u16(r, 6);
+                    let pct = if slot == 0 {
+                        if p_hi > 100 && p_hi <= 260 { p_hi } else { p_lo }
+                    } else {
+                        p_lo
+                    };
+                    (price, pct.clamp(100, 260), 100)
+                }
+                1 if r.len() >= 6 => (u32::from(read_u16(r, 4)), read_u16(r, 2).clamp(100, 180), 100),
+                2 if r.len() >= 6 => (u32::from(read_u16(r, 4)), read_u16(r, 0).clamp(100, 200), 100),
+                3 if r.len() >= 6 => (u32::from(read_u16(r, 2)), 100, r[5].clamp(78, 99)),
+                4 if r.len() >= 2 => (u32::from(read_u16(r, 0)), 100, 100),
+                5 if r.len() >= 14 => (u32::from(read_u16(r, 12)), 100, 100),
+                6 if r.len() >= 4 => (u32::from(read_u16(r, 2)), 100, 100),
+                _ => continue,
+            };
+            out.entry(car_label.to_string()).or_default().push(SpecPartInfo {
+                slot,
+                stage,
+                price_cr,
+                power_pct,
+                mass_pct,
+            });
+        }
+    }
 }
 
 fn index_by_label(entries: Option<Vec<IdIndexEntry>>) -> HashMap<String, u32> {

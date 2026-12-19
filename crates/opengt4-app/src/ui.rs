@@ -91,6 +91,10 @@ pub struct ShowroomUiState<'a> {
     pub disc_serial: &'a str,
     pub status_msg: Option<&'a str>,
     pub muted: bool,
+    pub gtmode_selected: bool,
+    pub car_filter_label: &'a str,
+    pub course_filter_label: &'a str,
+    pub course_contour: Option<&'a [[f32; 2]]>,
 }
 
 pub const SHOWROOM_ROWS: usize = 9;
@@ -189,7 +193,11 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
     hud.rect_outline(px, py, pw, ph, 1.5, [0.24, 0.44, 0.72, 0.65]);
     hud.rect(px, py, pw, 4.0 * s, [0.16, 0.56, 0.98, 1.0]);
 
-    let mode_val = mode_label(st.mode, zh).to_string();
+    let mode_val = if st.gtmode_selected {
+        tr(zh, "GT MODE (CAREER)", "GT 生涯模式").to_string()
+    } else {
+        mode_label(st.mode, zh).to_string()
+    };
     let car_val = if st.car_short_name != st.car_id {
         format!("{} ({}/{})", st.car_short_name, st.car_index + 1, st.car_count)
     } else {
@@ -263,7 +271,11 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
                 );
             }
             hud.text_center(
-                tr(zh, ">> START RACE <<", ">> 开始比赛 <<"),
+                if st.gtmode_selected {
+                    tr(zh, ">> ENTER GT MODE <<", ">> 进入 GT 模式 <<")
+                } else {
+                    tr(zh, ">> START RACE <<", ">> 开始比赛 <<")
+                },
                 px + pw * 0.5,
                 ry + 15.0 * s,
                 2.3 * s,
@@ -299,6 +311,10 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
                 [0.56, 0.64, 0.74, 0.9]
             },
         );
+        if i == 1 && !st.car_filter_label.is_empty() && st.car_filter_label != "ALL" {
+            let fl = format!("[{}]", st.car_filter_label);
+            hud.text_right(&fl, px + pw - 20.0 * s, ry + 6.0 * s, 1.15 * s, [0.98, 0.80, 0.34, 0.95]);
+        }
         if i == 3 {
             if let Some(best) = st.course_best_lap {
                 let rec = format!("{} {}", tr(zh, "BEST", "纪录"), format_lap_time(best));
@@ -309,6 +325,9 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
                     1.20 * s,
                     [0.42, 0.94, 0.58, 0.95],
                 );
+            } else if !st.course_filter_label.is_empty() && st.course_filter_label != "ALL" && st.course_filter_label != "全部" {
+                let fl = format!("[{}]", st.course_filter_label);
+                hud.text_right(&fl, px + pw - 20.0 * s, ry + 6.0 * s, 1.15 * s, [0.42, 0.84, 1.0, 0.95]);
             }
         }
         let tx = if *is_paint {
@@ -402,6 +421,21 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
         hud.text_right(&fit, sx + sw - 14.0 * s, ry, 1.45 * s, [0.95, 0.97, 1.0, 1.0]);
     }
 
+    // Compact 2D course contour preview directly beneath the spec card on desktop/wide view.
+    if let Some(pts) = st.course_contour {
+        if pts.len() >= 4 && !narrow {
+            crate::gtmode_ui::draw_course_contour(
+                hud,
+                sx + sw - 128.0 * s,
+                sy + sh + 10.0 * s,
+                128.0 * s,
+                78.0 * s,
+                pts,
+                [0.36, 0.84, 1.0, 0.92],
+            );
+        }
+    }
+
     // Bottom-right full vehicle name header (when no error toast is active).
     if let Some(msg) = st.status_msg {
         let mw = (440.0 * s).min(fw - 40.0 * s);
@@ -430,12 +464,12 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
     hud.rect(0.0, fh - 36.0 * s, fw, 36.0 * s, [0.02, 0.04, 0.08, 0.84]);
     let hint_raw = if zh {
         format!(
-            "方向: 选择/切换   Q/E/拖动: 旋转   确认/A: 开始   M: {}   ESC: 退出",
+            "方向: 选择  F/X: 筛选  G/Y: GT模式  A: 开始  M: {}  ESC: 退出",
             if st.muted { "取消静音" } else { "静音" }
         )
     } else {
         format!(
-            "UP/DN: SELECT  L/R: CHANGE  Q/E/DRAG: ROTATE  ENTER/A: START  M: {}  ESC: QUIT",
+            "U/D: SEL  L/R: CHG  F: FILTER  G: GT MODE  ENTER/A: START  M: {}",
             if st.muted { "UNMUTE" } else { "MUTE" }
         )
     };
@@ -1388,4 +1422,48 @@ pub fn draw_replay_hud(
         pw,
     );
     hud.text_center(&hint, fw * 0.5, by + 42.0 * s, 1.15 * s, [0.76, 0.84, 0.92, 0.88]);
+}
+
+/// Compact B-Spec race director command bar (pace 1..=5, overtake toggle, 1x..3x speed).
+pub fn draw_bspec_hud(
+    hud: &mut Hud2D,
+    w: i32,
+    h: i32,
+    pace: u8,
+    overtake: bool,
+    sim_speed: u8,
+    zh: bool,
+) {
+    let fw = w as f32;
+    let fh = h as f32;
+    let s = (fh / 720.0).clamp(0.60, 1.5);
+    let bw = (366.0 * s).min(fw - 28.0 * s);
+    let bh = 52.0 * s;
+    let bx = (fw - bw) * 0.5 - if fw <= 700.0 { 16.0 * s } else { 0.0 };
+    let by = fh - bh - 52.0 * s;
+    hud.rect(bx, by, bw, bh, [0.04, 0.08, 0.16, 0.86]);
+    hud.rect_outline(bx, by, bw, bh, 1.4, [0.98, 0.78, 0.24, 0.90]);
+    hud.rect(bx, by, 5.0 * s, bh, [0.98, 0.72, 0.18, 1.0]);
+    let pace_lbl = match (pace.clamp(1, 5), zh) {
+        (1, false) => "1 SLOW",
+        (1, true) => "1 慢速",
+        (2, false) => "2 CRUISE",
+        (2, true) => "2 巡航",
+        (3, false) => "3 STEADY",
+        (3, true) => "3 稳定",
+        (4, false) => "4 FAST",
+        (4, true) => "4 提速",
+        (_, false) => "5 PUSH",
+        (_, true) => "5 全力",
+    };
+    let ot_lbl = if overtake { tr(zh, "OVERTAKE: ON", "超车: 开") } else { tr(zh, "OVERTAKE: OFF", "超车: 关") };
+    hud.text_shadow("B-SPEC", bx + 14.0 * s, by + 9.0 * s, 1.55 * s, [0.98, 0.82, 0.34, 1.0]);
+    hud.text_center(&format!("{pace_lbl}   |   {ot_lbl}"), bx + bw * 0.52, by + 9.0 * s, 1.4 * s, if overtake { [0.42, 0.96, 0.58, 1.0] } else { [0.92, 0.96, 1.0, 1.0] });
+    hud.text_right(&format!("{sim_speed}x"), bx + bw - 14.0 * s, by + 9.0 * s, 1.55 * s, [0.42, 0.84, 1.0, 1.0]);
+    let hint = hud.truncate_text(
+        tr(zh, "L/R: PACE  ENTER/A: OVERTAKE  C/Y: CAM  R1/TAB: SPEED", "左右: 节奏  A: 超车  Y: 视角  R1: 倍速"),
+        1.12 * s,
+        bw - 24.0 * s,
+    );
+    hud.text_center(&hint, bx + bw * 0.5, by + 34.0 * s, 1.12 * s, [0.76, 0.84, 0.92, 0.90]);
 }

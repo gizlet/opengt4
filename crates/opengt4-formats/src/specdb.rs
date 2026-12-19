@@ -1388,6 +1388,85 @@ pub fn parse_rt03_category_count(data: &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(data[12..16].try_into().unwrap()))
 }
 
+/// Indexed view of all categories and `(key -> localized string)` pairs inside an `RT03` `.rt2` file.
+#[derive(Debug, Clone, Default)]
+pub struct RTextTable {
+    pub categories: HashMap<String, HashMap<String, String>>,
+}
+
+impl RTextTable {
+    /// Parse every category inside an `RT03` localized text bundle.
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let ncat = parse_rt03_category_count(data)? as usize;
+        let read_cstr = |off: usize| -> String {
+            if off >= data.len() {
+                return String::new();
+            }
+            let end = data[off..].iter().position(|&b| b == 0).unwrap_or(0);
+            String::from_utf8_lossy(&data[off..off + end]).into_owned()
+        };
+        let mut categories = HashMap::with_capacity(ncat.min(4096));
+        for i in 0..ncat.min(4096) {
+            let Some(o) = 16usize.checked_add(i * 16) else {
+                break;
+            };
+            if o + 16 > data.len() {
+                break;
+            }
+            let cname = read_cstr(read_u32(data, o) as usize);
+            let count = read_u32(data, o + 4) as usize;
+            let entries_off = read_u32(data, o + 8) as usize;
+            let mut map = HashMap::with_capacity(count.min(8192));
+            for k in 0..count.min(8192) {
+                let Some(eo) = entries_off.checked_add(k * 8) else {
+                    break;
+                };
+                if eo + 8 > data.len() {
+                    break;
+                }
+                let key = read_cstr(read_u32(data, eo) as usize);
+                let val = read_cstr(read_u32(data, eo + 4) as usize);
+                if !key.is_empty() {
+                    map.insert(key, val);
+                }
+            }
+            if !cname.is_empty() {
+                categories.insert(cname, map);
+            }
+        }
+        Ok(Self { categories })
+    }
+
+    /// Look up `key` inside `category` (also accepting `Project::Category` suffix matches).
+    pub fn get(&self, category: &str, key: &str) -> Option<&str> {
+        if let Some(v) = self.categories.get(category).and_then(|m| m.get(key)) {
+            return Some(v.as_str());
+        }
+        let suffix = format!("::{category}");
+        for (cname, map) in &self.categories {
+            if cname.ends_with(&suffix) {
+                if let Some(v) = map.get(key) {
+                    return Some(v.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up `key` in `category` first, falling back to any category containing `key`.
+    pub fn get_or_any(&self, category: &str, key: &str) -> Option<&str> {
+        if let Some(v) = self.get(category, key) {
+            return Some(v);
+        }
+        for map in self.categories.values() {
+            if let Some(v) = map.get(key) {
+                return Some(v.as_str());
+            }
+        }
+        None
+    }
+}
+
 /// Extract `(key, value)` string pairs from a named category inside an `RT03` `.rt2` bundle.
 pub fn parse_rt03_category(data: &[u8], category: &str) -> Vec<(String, String)> {
     let Ok(ncat) = parse_rt03_category_count(data) else {

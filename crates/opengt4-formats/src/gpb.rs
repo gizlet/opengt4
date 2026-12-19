@@ -1,7 +1,10 @@
 //! Clean-room parser for `gpb2` UI resource archives (`projects/*/*.gpb`),
 //! containing `Tex1` UI sprites/backgrounds and `MDLS` 3D map icons.
 
+use std::borrow::Cow;
+
 use crate::mdls::{self, ModelSet};
+use crate::rofs::maybe_decompress_ps2zip;
 use crate::tex1;
 use crate::{Error, Result};
 
@@ -86,16 +89,22 @@ impl Gpb2Archive {
         Some(&self.raw[e.offset..e.offset + e.size])
     }
 
+    /// Return entry bytes, inflating embedded `PS2ZIP` payloads transparently.
+    pub fn entry_bytes_decompressed(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+        let raw = self.entry_bytes(name).or_else(|| self.find_suffix_bytes(name))?;
+        Some(maybe_decompress_ps2zip(raw))
+    }
+
     /// Decode a `Tex1` entry and crop to its Transfer-0 pixel bounds so power-of-2 padding is removed.
     pub fn decode_image(&self, name: &str) -> Option<GpbImage> {
-        let slice = self.entry_bytes(name).or_else(|| self.find_suffix_bytes(name))?;
-        decode_tex1_ui_image(slice)
+        let slice = self.entry_bytes_decompressed(name)?;
+        decode_tex1_ui_image(&slice)
     }
 
     /// Decode an embedded `MDLS` 3D icon from the archive.
     pub fn decode_mdls(&self, name: &str) -> Option<ModelSet> {
-        let slice = self.entry_bytes(name).or_else(|| self.find_suffix_bytes(name))?;
-        mdls::parse_mdls(slice, true).ok()
+        let slice = self.entry_bytes_decompressed(name)?;
+        mdls::parse_mdls(&slice, true).ok()
     }
 
     /// Stitch the 16 `map1.png..map16.png` 4×4 tiles from the career world-map archive

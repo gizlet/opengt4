@@ -314,6 +314,20 @@ impl RoFsVolume {
     }
 }
 
+pub fn is_ps2zip(raw: &[u8]) -> bool {
+    raw.len() >= 8 && u32::from_le_bytes(raw[0..4].try_into().unwrap()) == PS2ZIP_MAGIC
+}
+
+/// Transparently inflate a `PS2ZIP`-compressed buffer or return the original slice unchanged.
+pub fn maybe_decompress_ps2zip(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if is_ps2zip(raw) {
+        if let Ok(buf) = decompress_ps2zip(raw, None) {
+            return std::borrow::Cow::Owned(buf);
+        }
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
 pub fn decompress_ps2zip(raw: &[u8], expected_len: Option<usize>) -> Result<Vec<u8>> {
     if raw.len() < 8 {
         return Err(Error::Format("PS2ZIP payload shorter than 8 bytes".to_string()));

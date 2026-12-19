@@ -1597,7 +1597,6 @@ pub struct UiArt {
 }
 
 /// Frame-rate-independent PS2 60 Hz exponential damping (`interpolate_ratio` in `.mproject`).
-#[allow(dead_code)]
 #[inline]
 pub fn damp_60hz(cur: f32, target: f32, ratio_60hz: f32, dt: f32) -> f32 {
     let r = ratio_60hz.clamp(0.001, 0.999);
@@ -1606,7 +1605,6 @@ pub fn damp_60hz(cur: f32, target: f32, ratio_60hz: f32, dt: f32) -> f32 {
 }
 
 /// Smoothly gliding PS2 menu arrow cursor (`CursorRoot.gpb` `cursor.png`).
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct Ps2Cursor {
     pub x: f32,
@@ -1630,7 +1628,6 @@ impl Default for Ps2Cursor {
     }
 }
 
-#[allow(dead_code)]
 impl Ps2Cursor {
     pub fn snap(&mut self, x: f32, y: f32) {
         self.x = x;
@@ -1703,13 +1700,11 @@ impl Ps2Cursor {
 }
 
 /// Smooth PS2-style black crossfade between menu screens (`~0.22 s`).
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScreenFade {
     pub alpha: f32,
 }
 
-#[allow(dead_code)]
 impl ScreenFade {
     pub fn trigger(&mut self) {
         self.alpha = 1.0;

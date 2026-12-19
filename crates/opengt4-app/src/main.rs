@@ -5,6 +5,7 @@ mod gtmode;
 mod gtmode_ui;
 mod save;
 mod ui;
+mod world_map;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -55,8 +56,11 @@ use crate::save::SaveData;
 use crate::ui::{
     draw_bspec_hud, draw_intro_screen, draw_perf_overlay, draw_prize_reveal_screen, draw_race_hud,
     draw_race_hud_ex, draw_replay_hud, draw_showroom_ui, draw_title_screen, step_render_scale,
-    HudExtras, PerfOverlay, PrizeRevealUiState, ShowroomUiState, TitleUiState, UiArt, UiLang,
-    UiSprite, PAUSE_ITEM_COUNT, SHOWROOM_ROWS, TITLE_ITEM_COUNT,
+    HudExtras, PerfOverlay, PrizeRevealUiState, ScreenFade, ShowroomUiState, TitleUiState, UiArt,
+    UiLang, UiSprite, PAUSE_ITEM_COUNT, SHOWROOM_ROWS, TITLE_ITEM_COUNT,
+};
+use crate::world_map::{
+    draw_authentic_world_map, logical_view_width, WorldMapData, WorldMapHeader, WorldMapState,
 };
 
 fn main() {
@@ -1455,6 +1459,9 @@ fn run_game(
     let mut course_filter = CourseCategory::All;
     let mut contour_cache: HashMap<String, Vec<[f32; 2]>> = HashMap::new();
     let mut ui_art = UiArt::load_from_source(source, &mut renderer, 640, 480);
+    let mut world_map = WorldMapData::load_from_source(source, &mut renderer);
+    let mut map_state = WorldMapState::default();
+    let mut screen_fade = ScreenFade::default();
     let mut ui_pulse_t = 0.0f32;
     let mut active_career_race: Option<ActiveCareerRace> = None;
     let mut return_to_gtmode = false;
@@ -2190,20 +2197,73 @@ fn run_game(
                     fast: keys[SCANCODE_LSHIFT] || page_up || page_down,
                     raw_key: raw_key_pressed,
                 };
-                if g_in.up || g_in.down || g_in.left || g_in.right {
-                    mixer.trigger(SfxEvent::UiMove);
-                }
                 let mut dirty_save = false;
-                match ctrl.handle_input(
-                    &g_in,
-                    &mut career,
-                    &mut keybinds,
-                    &catalog.cars,
-                    &catalog.courses,
-                    specdb,
-                    zh,
-                    &mut dirty_save,
-                ) {
+                let action = if ctrl.page == GtSubPage::Home {
+                    let (dw_now, dh_now) = win.drawable_size();
+                    let vw = logical_view_width(dw_now.max(1), dh_now.max(1));
+                    if !map_state.initialized {
+                        let start_id = if career.garage.is_empty() { "UsedCarUSA" } else { "Home" };
+                        if !map_state.focus_by_id(&world_map, start_id, true, vw) {
+                            map_state.focus_node(&world_map, 0, true, vw);
+                        }
+                    }
+                    let mut moved = false;
+                    if g_in.up {
+                        moved = map_state.navigate_dir(&world_map, 0.0, -1.0, vw);
+                    } else if g_in.down {
+                        moved = map_state.navigate_dir(&world_map, 0.0, 1.0, vw);
+                    } else if g_in.left {
+                        moved = map_state.navigate_dir(&world_map, -1.0, 0.0, vw);
+                    } else if g_in.right {
+                        moved = map_state.navigate_dir(&world_map, 1.0, 0.0, vw);
+                    }
+                    if moved {
+                        mixer.trigger(SfxEvent::UiMove);
+                    }
+                    map_state.update(&world_map, dt, vw);
+                    if g_in.back {
+                        mixer.trigger(SfxEvent::UiMove);
+                        transition_to_title = true;
+                        return_to_gtmode = false;
+                        GtAction::None
+                    } else if g_in.aux_y {
+                        mixer.trigger(SfxEvent::UiConfirm);
+                        ctrl.page = GtSubPage::Controls;
+                        ctrl.sel = 0;
+                        screen_fade.trigger();
+                        GtAction::None
+                    } else if g_in.confirm {
+                        if let Some(node) = world_map.nodes.get(map_state.selected) {
+                            mixer.trigger(SfxEvent::UiConfirm);
+                            screen_fade.trigger();
+                            ctrl.enter_map_action(&node.action, &career, &catalog.cars, specdb)
+                        } else {
+                            GtAction::None
+                        }
+                    } else {
+                        GtAction::None
+                    }
+                } else {
+                    if g_in.up || g_in.down || g_in.left || g_in.right {
+                        mixer.trigger(SfxEvent::UiMove);
+                    }
+                    let prev_page = ctrl.page;
+                    let act = ctrl.handle_input(
+                        &g_in,
+                        &mut career,
+                        &mut keybinds,
+                        &catalog.cars,
+                        &catalog.courses,
+                        specdb,
+                        zh,
+                        &mut dirty_save,
+                    );
+                    if ctrl.page != prev_page {
+                        screen_fade.trigger();
+                    }
+                    act
+                };
+                match action {
                     GtAction::None => {}
                     GtAction::ExitToShowroom => {
                         transition_to_showroom = true;
@@ -2723,6 +2783,7 @@ fn run_game(
         }
 
         if transition_to_title {
+            screen_fade.trigger();
             screen = Screen::Title(TitleState {
                 selected: 0,
                 options_open: false,
@@ -2810,6 +2871,13 @@ fn run_game(
                 sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
             }
             gt_ctrl = Some(GtModeController::new(&catalog.cars, specdb, &career));
+            let (dw_now, dh_now) = win.drawable_size();
+            let vw = logical_view_width(dw_now.max(1), dh_now.max(1));
+            let start_id = if career.garage.is_empty() { "UsedCarUSA" } else { "Home" };
+            if !map_state.focus_by_id(&world_map, start_id, true, vw) {
+                map_state.focus_node(&world_map, 0, true, vw);
+            }
+            screen_fade.trigger();
             screen = Screen::GtMode;
         } else if transition_to_race {
             if let Some(h) = sr_handle.take() {
@@ -2987,6 +3055,7 @@ fn run_game(
             None
         };
         let (dw, dh) = win.drawable_size();
+        screen_fade.update(dt);
         let aspect = dw as f32 / dh as f32;
         match &screen {
             Screen::Intro(intro) => {
@@ -3016,6 +3085,7 @@ fn run_game(
                     };
                     last_frame_stats = renderer.render_race_frame(dw, dh, view, proj, eye, &cars, &[], true, |hud| {
                         draw_title_screen(hud, dw, dh, &ui_art, &tst);
+                        screen_fade.draw(hud, dw, dh);
                     });
                 }
             }
@@ -3090,32 +3160,57 @@ fn run_game(
                 }
             }
             Screen::GtMode => {
-                if let (Some(h), Some(ctrl)) = (sr_handle, gt_ctrl.as_mut()) {
-                    let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
-                    let hi_course = ctrl.highlighted_course(specdb, &catalog.courses);
-                    let contour_pts = hi_course
-                        .as_deref()
-                        .map(|cid| load_course_contour(&mut contour_cache, source, pack_v2, catalog, cid))
-                        .unwrap_or_default();
-                    let active_sp = career.active().map(|c| {
-                        resolve_car_specs(specdb, &c.car_id, sr_car.bounds(), sr_car.wheels())
-                    });
-                    let mut label_buf = String::new();
-                    let frame = ctrl.build_frame(
-                        &career,
-                        &keybinds,
-                        &catalog.cars,
-                        &catalog.courses,
-                        specdb,
-                        active_sp,
-                        (!contour_pts.is_empty()).then_some(contour_pts.as_slice()),
-                        zh,
-                        &mut label_buf,
-                    );
-                    let g_empty = career.garage.is_empty();
-                    last_frame_stats = renderer.render_race_frame(dw, dh, view, proj, eye, &cars, &[], true, |hud| {
-                        draw_gtmode_ui_with_art(hud, dw, dh, &frame, Some(&ui_art), g_empty, ui_pulse_t);
-                    });
+                if let Some(ctrl) = gt_ctrl.as_mut() {
+                    if ctrl.page == GtSubPage::Home {
+                        let active_label = career
+                            .active()
+                            .map(|c| car_display_name(specdb, &c.car_id, zh, true))
+                            .unwrap_or("--");
+                        let hdr = WorldMapHeader {
+                            zh,
+                            credits: career.credits,
+                            day: career.day,
+                            active_car_label: active_label,
+                            active_car_rgb: sr_car.paint_preview_rgb(),
+                            has_active_car: career.active().is_some(),
+                            garage_empty: career.garage.is_empty(),
+                            toast: ctrl.toast.as_ref().map(|(m, e, _)| (m.as_str(), *e)),
+                        };
+                        last_frame_stats = renderer.render_ui_frame(dw, dh, |hud| {
+                            draw_authentic_world_map(hud, dw, dh, &world_map, &map_state, &ui_art, &hdr);
+                            if let Some(p) = &perf_opt {
+                                draw_perf_overlay(hud, dw, dh, p);
+                            }
+                            screen_fade.draw(hud, dw, dh);
+                        });
+                    } else if let Some(h) = sr_handle {
+                        let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
+                        let hi_course = ctrl.highlighted_course(specdb, &catalog.courses);
+                        let contour_pts = hi_course
+                            .as_deref()
+                            .map(|cid| load_course_contour(&mut contour_cache, source, pack_v2, catalog, cid))
+                            .unwrap_or_default();
+                        let active_sp = career.active().map(|c| {
+                            resolve_car_specs(specdb, &c.car_id, sr_car.bounds(), sr_car.wheels())
+                        });
+                        let mut label_buf = String::new();
+                        let frame = ctrl.build_frame(
+                            &career,
+                            &keybinds,
+                            &catalog.cars,
+                            &catalog.courses,
+                            specdb,
+                            active_sp,
+                            (!contour_pts.is_empty()).then_some(contour_pts.as_slice()),
+                            zh,
+                            &mut label_buf,
+                        );
+                        let g_empty = career.garage.is_empty();
+                        last_frame_stats = renderer.render_race_frame(dw, dh, view, proj, eye, &cars, &[], true, |hud| {
+                            draw_gtmode_ui_with_art(hud, dw, dh, &frame, Some(&ui_art), g_empty, ui_pulse_t);
+                            screen_fade.draw(hud, dw, dh);
+                        });
+                    }
                 }
             }
             Screen::Race(sess, handles) => {
@@ -3267,6 +3362,7 @@ fn run_game(
         win.swap();
     }
 
+    world_map.destroy(&mut renderer);
     ui_art.destroy(&mut renderer);
     input_host.stop_rumble();
     if let Some(dev) = audio_dev {
@@ -4615,8 +4711,14 @@ fn run_gtmode_shot(
     let mut contour_cache = HashMap::new();
     let tag = if zh { "zh" } else { "en" };
     let mut ui_art = UiArt::load_from_source(source, &mut renderer, 640, 480);
-    println!("UI gpb2 art loaded: has_any={} title_logo={} world_map={}",
-        ui_art.has_any(), ui_art.title_logo.is_some(), ui_art.world_map.is_some());
+    let mut world_map = WorldMapData::load_from_source(source, &mut renderer);
+    println!(
+        "UI gpb2 art loaded: has_any={} title_logo={} world_map_authentic={} buildings={}",
+        ui_art.has_any(),
+        ui_art.title_logo.is_some(),
+        world_map.is_authentic,
+        world_map.nodes.len()
+    );
 
     // Capture Phase 3 Intro (PSS frame on ISO, disc splash on pack), Title Hub,
     // First-Time New-Player Guided World Map, and Prize Car Reveal!
@@ -4673,25 +4775,46 @@ fn run_gtmode_shot(
         println!("Saved {}", out_title.display());
 
         let new_career = CareerState::default();
-        let mut new_ctrl = GtModeController::new(&catalog.cars, specdb, &new_career);
-        new_ctrl.toast = None;
-        let mut new_buf = String::new();
-        let new_frame = new_ctrl.build_frame(
-            &new_career,
-            &keybinds,
-            &catalog.cars,
-            &catalog.courses,
-            specdb,
-            None,
-            None,
+        let vw = logical_view_width(w, h);
+        let mut new_ms = WorldMapState::default();
+        if !new_ms.focus_by_id(&world_map, "UsedCarUSA", true, vw) {
+            new_ms.focus_node(&world_map, 0, true, vw);
+        }
+        let new_hdr = WorldMapHeader {
             zh,
-            &mut new_buf,
-        );
+            credits: new_career.credits,
+            day: new_career.day,
+            active_car_label: "--",
+            active_car_rgb: [0.15, 0.16, 0.18],
+            has_active_car: false,
+            garage_empty: true,
+            toast: None,
+        };
         let out_new = out_dir.join(format!("00_gt_map_newplayer_{w}x{h}_{tag}.ppm"));
-        renderer.render_race_to_ppm(w, h, view, proj, eye, &cars, &[], true, &out_new, |hud| {
-            draw_gtmode_ui_with_art(hud, w, h, &new_frame, Some(&ui_art), true, 0.4);
+        renderer.render_ui_to_ppm(w, h, &out_new, |hud| {
+            draw_authentic_world_map(hud, w, h, &world_map, &new_ms, &ui_art, &new_hdr);
         })?;
         println!("Saved {}", out_new.display());
+
+        let mut ext_ms = WorldMapState::default();
+        if !ext_ms.focus_by_id(&world_map, "ExtremeHall", true, vw) {
+            ext_ms.focus_node(&world_map, 0, true, vw);
+        }
+        let ext_hdr = WorldMapHeader {
+            zh,
+            credits: 100_000,
+            day: 2,
+            active_car_label: car_display_name(specdb, &cid, zh, true),
+            active_car_rgb: sr_car.paint_preview_rgb(),
+            has_active_car: true,
+            garage_empty: false,
+            toast: None,
+        };
+        let out_ext = out_dir.join(format!("00_gt_map_extreme_{w}x{h}_{tag}.ppm"));
+        renderer.render_ui_to_ppm(w, h, &out_ext, |hud| {
+            draw_authentic_world_map(hud, w, h, &world_map, &ext_ms, &ui_art, &ext_hdr);
+        })?;
+        println!("Saved {}", out_ext.display());
 
         let pst = PrizeRevealUiState {
             zh,
@@ -4739,11 +4862,33 @@ fn run_gtmode_shot(
             &mut buf,
         );
         let out = out_dir.join(format!("{name}_{w}x{h}_{tag}.ppm"));
-        renderer.render_race_to_ppm(w, h, view, proj, eye, &cars, &[], true, &out, |hud| {
-            draw_gtmode_ui_with_art(hud, w, h, &frame, Some(&ui_art), false, 0.4);
-        })?;
+        if pg == GtSubPage::Home {
+            let vw = logical_view_width(w, h);
+            let mut home_ms = WorldMapState::default();
+            if !home_ms.focus_by_id(&world_map, "Home", true, vw) {
+                home_ms.focus_node(&world_map, 0, true, vw);
+            }
+            let hdr = WorldMapHeader {
+                zh,
+                credits: career.credits,
+                day: career.day,
+                active_car_label: car_display_name(specdb, &cid, zh, true),
+                active_car_rgb: sr_car.paint_preview_rgb(),
+                has_active_car: true,
+                garage_empty: false,
+                toast: None,
+            };
+            renderer.render_ui_to_ppm(w, h, &out, |hud| {
+                draw_authentic_world_map(hud, w, h, &world_map, &home_ms, &ui_art, &hdr);
+            })?;
+        } else {
+            renderer.render_race_to_ppm(w, h, view, proj, eye, &cars, &[], true, &out, |hud| {
+                draw_gtmode_ui_with_art(hud, w, h, &frame, Some(&ui_art), false, 0.4);
+            })?;
+        }
         println!("Saved {}", out.display());
     }
+    world_map.destroy(&mut renderer);
     ui_art.destroy(&mut renderer);
 
     // Also capture a B-Spec race frame on the first course (or --course).

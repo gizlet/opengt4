@@ -16,6 +16,7 @@ use opengt4_sim::physics::{CarSpecs, TireCompound, TuningSetup};
 use opengt4_sim::race::{AiDifficulty, RaceMode};
 
 use crate::gtmode_ui::{GtListItem, GtModeFrame, GtSubPage, GtTabBar};
+use crate::world_map::MapNodeAction;
 
 pub const SC_PAGEUP: usize = 75;
 pub const SC_PAGEDOWN: usize = 78;
@@ -345,11 +346,66 @@ impl GtModeController {
         }
     }
 
-    fn refresh_used(&mut self, day: u32, db: Option<&SpecDatabase>, cars: &[String]) {
+    pub fn refresh_used(&mut self, day: u32, db: Option<&SpecDatabase>, cars: &[String]) {
         let w = day / 7;
         if w != self.used_week || self.used_cache.is_empty() {
             self.used_week = w;
             self.used_cache = used_car_lot(day, db, cars);
+        }
+    }
+
+    /// Execute the action bound to a real `.mproject` GT World Map facility building.
+    pub fn enter_map_action(
+        &mut self,
+        action: &MapNodeAction,
+        career: &CareerState,
+        cars: &[String],
+        db: Option<&SpecDatabase>,
+    ) -> GtAction {
+        self.refresh_used(career.day, db, cars);
+        match action {
+            MapNodeAction::Showroom => GtAction::ExitToShowroom,
+            MapNodeAction::SubPage {
+                page,
+                tab,
+                country_hint,
+            } => {
+                self.page = *page;
+                self.tab = tab.unwrap_or(0);
+                self.sel = 0;
+                match page {
+                    GtSubPage::Garage => {
+                        self.sel = career.active_car.min(career.garage.len().saturating_sub(1));
+                        if let Some(g) = career.garage.get(self.sel) {
+                            return GtAction::PreviewCar(g.car_id.clone(), g.paint_idx as usize);
+                        }
+                    }
+                    GtSubPage::Dealership => {
+                        if let Some(cc) = *country_hint {
+                            if let Some(idx) = self.makers.iter().enumerate().skip(1).find_map(|(i, mk)| {
+                                cars.iter()
+                                    .any(|cid| {
+                                        db.and_then(|d| d.car(cid))
+                                            .is_some_and(|r| r.maker_name == *mk && r.country_code == cc)
+                                    })
+                                    .then_some(i)
+                            }) {
+                                self.tab = idx;
+                            }
+                        }
+                        if let Some(cid) = self.dealer_list(cars, db).first() {
+                            return GtAction::PreviewCar((*cid).clone(), 0);
+                        }
+                    }
+                    GtSubPage::UsedCars => {
+                        if let Some(o) = self.used_cache.first() {
+                            return GtAction::PreviewCar(o.car_id.clone(), o.paint_idx as usize);
+                        }
+                    }
+                    _ => {}
+                }
+                GtAction::None
+            }
         }
     }
 

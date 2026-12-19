@@ -81,6 +81,10 @@ pub struct BakedCourseAsset {
     pub rnw4_bytes: Vec<u8>,
     pub world: BakedMesh,
     pub world_tex_keys: Vec<TexKeyRef>,
+    /// Optional baked camera-centered sky dome (`slot[21]`).
+    pub sky: Option<(BakedMesh, Vec<TexKeyRef>)>,
+    /// Optional baked world-space distant horizon / mountain skyline (`slot[22]`).
+    pub horizon: Option<(BakedMesh, Vec<TexKeyRef>)>,
 }
 
 /// Fast runtime reader for an `og4-v2` packed directory.
@@ -468,10 +472,34 @@ pub fn pack_source_v2(
         let rnw4_bytes = mdls::extract_course_rnw4_bytes(&raw)
             .map(|s| s.to_vec())
             .unwrap_or_default();
+        let ribbon_pts: Vec<[f32; 3]> = course.runway.ribbon.iter().map(|p| p.center).collect();
         let mut b_opts = BakeOptions::course(&empty_skip, opts.max_texture_dim, course.vls.as_ref());
         b_opts.lod_ratio = opts.course_lod_ratio;
+        if !ribbon_pts.is_empty() {
+            b_opts.road_ribbon = Some(&ribbon_pts);
+        }
         let baked = bake_model_sets(&course.world_sets, &b_opts);
         let (world, _, world_tex_keys) = register_textures(baked, &mut unique_textures);
+        let sky = if !course.sky_sets.is_empty() {
+            let mut s_opts = BakeOptions::course(&empty_skip, opts.max_texture_dim, None);
+            s_opts.unlit_all = true;
+            s_opts.chunk_course = false;
+            let sb = bake_model_sets(&course.sky_sets, &s_opts);
+            let (m, _, k) = register_textures(sb, &mut unique_textures);
+            Some((m, k))
+        } else {
+            None
+        };
+        let horizon = if !course.horizon_sets.is_empty() {
+            let mut h_opts = BakeOptions::course(&empty_skip, opts.max_texture_dim, None);
+            h_opts.unlit_all = true;
+            h_opts.chunk_course = false;
+            let hb = bake_model_sets(&course.horizon_sets, &h_opts);
+            let (m, _, k) = register_textures(hb, &mut unique_textures);
+            Some((m, k))
+        } else {
+            None
+        };
         let vls_coords = course
             .vls
             .as_ref()
@@ -485,6 +513,8 @@ pub fn pack_source_v2(
             rnw4_bytes,
             world,
             world_tex_keys,
+            sky,
+            horizon,
         };
         let payload = encode_course(&asset);
         let blob = encode_envelope(CRS_MAGIC, &payload)?;
@@ -850,6 +880,16 @@ fn encode_course(c: &BakedCourseAsset) -> Vec<u8> {
     w.write_bytes(&c.rnw4_bytes);
     write_tex_keys(&mut w, &c.world_tex_keys);
     write_mesh(&mut w, &c.world);
+    for opt in [&c.sky, &c.horizon] {
+        match opt {
+            Some((m, keys)) => {
+                w.write_u8(1);
+                write_tex_keys(&mut w, keys);
+                write_mesh(&mut w, m);
+            }
+            None => w.write_u8(0),
+        }
+    }
     w.into_bytes()
 }
 
@@ -877,6 +917,20 @@ fn decode_course(name: &str, bytes: &[u8]) -> Result<BakedCourseAsset> {
     let rnw4_bytes = r.read_slice(rl).map_err(map_pe)?.to_vec();
     let world_tex_keys = read_tex_keys(&mut r)?;
     let world = read_mesh(&mut r)?;
+    let read_opt_layer = |r: &mut BinReader<'_>| -> Result<Option<(BakedMesh, Vec<TexKeyRef>)>> {
+        if r.remaining() == 0 {
+            return Ok(None);
+        }
+        if r.read_u8().map_err(map_pe)? != 0 {
+            let keys = read_tex_keys(r)?;
+            let m = read_mesh(r)?;
+            Ok(Some((m, keys)))
+        } else {
+            Ok(None)
+        }
+    };
+    let sky = read_opt_layer(&mut r)?;
+    let horizon = read_opt_layer(&mut r)?;
     Ok(BakedCourseAsset {
         name: name.to_string(),
         bounds,
@@ -885,6 +939,8 @@ fn decode_course(name: &str, bytes: &[u8]) -> Result<BakedCourseAsset> {
         rnw4_bytes,
         world,
         world_tex_keys,
+        sky,
+        horizon,
     })
 }
 
@@ -964,10 +1020,14 @@ mod tests {
             rnw4_bytes: b"RNW4test".to_vec(),
             world: mesh.clone(),
             world_tex_keys: keys.clone(),
+            sky: Some((mesh.clone(), keys.clone())),
+            horizon: None,
         };
         let blob = encode_envelope(CRS_MAGIC, &encode_course(&crs)).unwrap();
         let got = decode_course("track_demo", &decode_envelope(&blob, CRS_MAGIC).unwrap()).unwrap();
         assert_eq!(got.world.vertices, mesh.vertices);
+        assert!(got.sky.is_some());
+        assert!(got.horizon.is_none());
         assert_eq!(got.world.draws[0].vls_mask, vec![0b10101, 0b11]);
         assert_eq!(got.vls_coords, vec![[1.0, 2.0], [30.0, 40.0]]);
         assert_eq!(got.rnw4_bytes, b"RNW4test");

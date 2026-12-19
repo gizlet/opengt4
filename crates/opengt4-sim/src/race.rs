@@ -289,6 +289,10 @@ pub struct Racer {
     pub ai_lane_offset: f32,
     pub ai_skill: f32,
     pub ai_stuck_timer: f32,
+    /// Progress checkpoint for the no-progress watchdog (catches cars bouncing off the same
+    /// obstacle, whose speed never stays low long enough for `ai_stuck_timer`).
+    pub ai_progress_ref: f32,
+    pub ai_progress_timer: f32,
     prev_skid_rear: Option<[Vec3; 2]>,
 }
 
@@ -782,6 +786,8 @@ impl RaceSession {
                 ai_lane_offset: 0.0,
                 ai_skill: skill,
                 ai_stuck_timer: 0.0,
+                ai_progress_ref: f32::NEG_INFINITY,
+                ai_progress_timer: 0.0,
                 prev_skid_rear: None,
             });
         }
@@ -1245,6 +1251,8 @@ impl RaceSession {
             r.rank = i + 1;
             r.ai_lane_offset = 0.0;
             r.ai_stuck_timer = 0.0;
+            r.ai_progress_ref = f32::NEG_INFINITY;
+            r.ai_progress_timer = 0.0;
             r.prev_skid_rear = None;
         }
         self.particles.clear();
@@ -1572,12 +1580,32 @@ impl RaceSession {
                 } else {
                     self.racers[i].ai_stuck_timer = 0.0;
                 }
+                // No-progress watchdog: less than 8 m of forward progress in 3 s means the car is
+                // shuttling against an obstacle; place it back on the ribbon a little ahead.
+                let prog = self.racers[i].total_progress;
+                if prog > self.racers[i].ai_progress_ref + 8.0 {
+                    self.racers[i].ai_progress_ref = prog;
+                    self.racers[i].ai_progress_timer = 0.0;
+                } else {
+                    self.racers[i].ai_progress_timer += dt;
+                    if self.racers[i].ai_progress_timer > 3.0 {
+                        let v = self.racers[i].v_coord + 8.0;
+                        let v = if self.runway.is_circuit { v.rem_euclid(track_len) } else { v };
+                        self.racers[i].state.reset_to_ribbon(&self.runway, v);
+                        self.racers[i].ai_progress_ref = prog;
+                        self.racers[i].ai_progress_timer = 0.0;
+                        self.racers[i].ai_stuck_timer = 0.0;
+                        self.racers[i].ai_lane_offset = 0.0;
+                        self.racers[i].prev_skid_rear = None;
+                    }
+                }
             }
 
             // Progress & lap tracking via signed wrapped delta.
-            if let Some((ri, new_v, _, _)) = self
-                .runway
-                .project_onto_ribbon(self.racers[i].state.pos[0], self.racers[i].state.pos[2])
+            let p_i = self.racers[i].state.pos;
+            if let Some((ri, new_v, _, _)) =
+                self.runway
+                    .project_onto_ribbon_hint(p_i[0], p_i[1], p_i[2], self.racers[i].v_coord)
             {
                 let mut dv = new_v - self.racers[i].v_coord;
                 if self.runway.is_circuit {
@@ -1588,6 +1616,7 @@ impl RaceSession {
                     }
                 }
                 self.racers[i].v_coord = new_v;
+                self.racers[i].state.ribbon_v = new_v;
                 if !locked {
                     self.racers[i].total_progress += dv;
                 }
@@ -2615,12 +2644,43 @@ fn compute_ai_input(
     let damp = if speed > 12.0 { st.yaw_rate * 0.16 } else { 0.0 };
     let steer = (steer_err * 2.2 + damp).clamp(-1.0, 1.0);
 
+    // Facing away from the racing line (after a spin or a wall deflection): scrub speed to a
+    // tight U-turn pace instead of driving the wrong way at full throttle.
+    if cos_err < -0.15 {
+        v_target = v_target.min(6.0);
+    } else if cos_err < 0.35 {
+        v_target = v_target.min(11.0);
+    }
+    // Point-to-point stages (hill climbs, drag strips): roll to a stop before the end barrier.
+    if !runway.is_circuit {
+        // The ribbon may extend past the last road triangle (drag-strip run-offs), so the
+        // usable end is the first sampled point ahead with no road under the centerline.
+        let mut remaining = runway.track_length - r.v_coord;
+        if !runway.road_tris.is_empty() {
+            for ds in [15.0f32, 30.0, 50.0, 75.0, 105.0, 140.0] {
+                if ds >= remaining {
+                    break;
+                }
+                if let Some(rp) = runway.sample_ribbon_at(r.v_coord + ds) {
+                    if runway.sample_ground(rp.center[0], rp.center[2], rp.center[1] + 4.0).is_none() {
+                        remaining = ds;
+                        break;
+                    }
+                }
+            }
+        }
+        let stop_room = (remaining - 22.0).max(0.0);
+        v_target = v_target.min((2.0 * 5.5 * stop_room).sqrt());
+    }
+
     // Rally Dirt/Snow loose-surface drift modulation: smooth throttle through wide powerslides.
     let v_lat = dot(st.vel, right);
     let beta_abs = (v_lat / st.forward_speed.abs().max(5.0)).atan().abs();
     let loose_drift = matches!(st.surface, SurfaceKind::Dirt | SurfaceKind::Snow) && beta_abs > 0.16;
 
-    let (throttle, brake) = if speed > v_target + 1.5 {
+    let (throttle, brake) = if v_target < 1.0 {
+        (0.0, 1.0)
+    } else if speed > v_target + 1.5 {
         (0.0, ((speed - v_target) / 6.0).clamp(0.35, 1.0))
     } else if speed > v_target - 0.5 {
         (0.28, 0.0)

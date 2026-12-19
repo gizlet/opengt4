@@ -639,6 +639,15 @@ pub struct CarState {
     pub slipstream_factor: f32,
     /// Thermal brake rotor glow intensity (`0.0..=1.0`), heating under heavy braking and cooling with airflow.
     pub brake_heat: f32,
+    /// Seconds spent pinned (throttle held in a forward gear while barely moving); drives the
+    /// barrier-escape assist so no car can stay wedged against geometry.
+    pub wedge_timer: f32,
+    /// Last ribbon `v` (meters) the race session projected this car onto; continuity hint for
+    /// physics-side ribbon lookups on self-overlapping layouts.
+    pub ribbon_v: f32,
+    /// Seconds spent with no road triangle under the car (holes in the collision patchwork);
+    /// past `0.5 s` the car is rescued back onto the nearest drivable ribbon point.
+    pub void_timer: f32,
     /// 4-corner suspension compression estimate `[FL, FR, RL, RR]` (meters).
     pub susp_travel: [f32; 4],
 }
@@ -688,6 +697,9 @@ impl CarState {
             penalty_timer: 0.0,
             slipstream_factor: 0.0,
             brake_heat: 0.0,
+            wedge_timer: 0.0,
+            ribbon_v: f32::NAN,
+            void_timer: 0.0,
             susp_travel: [0.0; 4],
         }
     }
@@ -735,11 +747,9 @@ impl CarState {
     }
 
     pub fn reset_to_ribbon(&mut self, runway: &Runway, v_coord: f32) {
-        if let Some(rp) = runway.sample_ribbon_at(v_coord) {
+        let pick = nearest_drivable_ribbon_point(runway, v_coord);
+        if let Some((rp, y)) = pick {
             let yaw = rp.tangent[0].atan2(rp.tangent[2]);
-            let y = runway
-                .sample_ground(rp.center[0], rp.center[2], rp.center[1] + 10.0)
-                .map_or(rp.center[1], |h| h.y);
             self.pos = [rp.center[0], y, rp.center[2]];
             self.yaw = yaw;
             self.vel = [0.0; 3];
@@ -769,6 +779,7 @@ impl CarState {
         let clamped_dt = dt.clamp(0.0, 0.08);
         let steps = ((clamped_dt / MAX_SUBSTEP).ceil() as usize).clamp(1, 10);
         let h = clamped_dt / steps as f32;
+        let pos0 = self.pos;
 
         for s in 0..steps {
             let sub_in = if s == 0 {
@@ -779,6 +790,83 @@ impl CarState {
                 input
             };
             self.substep(h, sub_in, runway, specs, locked_on_grid);
+        }
+        // Measure real displacement: a car pinned against a barrier can report a nonzero
+        // `speed_mps` while the wall clamps its position every frame.
+        let disp = ((self.pos[0] - pos0[0]).powi(2) + (self.pos[2] - pos0[2]).powi(2)).sqrt();
+        let moved_speed = if clamped_dt > 1e-4 { disp / clamped_dt } else { self.speed_mps };
+        self.update_wedge_escape(clamped_dt, input, runway, locked_on_grid, moved_speed);
+        if self.void_timer > 0.5 && runway.ribbon.len() >= 2 {
+            let hint = self.ribbon_v;
+            let v = runway
+                .project_onto_ribbon_hint(self.pos[0], self.pos[1], self.pos[2], hint)
+                .map_or(hint, |(_, v, _, _)| v);
+            let keep = self.speed_mps.min(12.0);
+            self.reset_to_ribbon(runway, v);
+            let f = self.forward();
+            self.vel = [f[0] * keep, 0.0, f[2] * keep];
+            self.speed_mps = keep;
+            self.forward_speed = keep;
+            self.void_timer = 0.0;
+        }
+    }
+
+    /// Barrier-escape assist: a car holding throttle in a forward gear but pinned below
+    /// `1.2 m/s` (nose/door against a guardrail, corner pocket, or kerb wall) first pivots toward
+    /// the racing ribbon and gets nudged back toward the road center; if it is still pinned after
+    /// `1.1 s` it is rolled back onto the ribbon centerline at walking pace.
+    fn update_wedge_escape(
+        &mut self,
+        dt: f32,
+        input: DriveInput,
+        runway: &Runway,
+        locked_on_grid: bool,
+        moved_speed: f32,
+    ) {
+        let pushing = !locked_on_grid
+            && input.throttle > 0.35
+            && input.brake < 0.2
+            && self.gear >= 1
+            && self.on_ground;
+        if pushing && self.speed_mps.min(moved_speed) < 1.5 {
+            self.wedge_timer += dt;
+        } else {
+            self.wedge_timer = (self.wedge_timer - dt * 2.0).max(0.0);
+            return;
+        }
+        if self.wedge_timer < 0.6 || runway.ribbon.len() < 2 {
+            return;
+        }
+        let Some((ri, v, _lat, center)) =
+            runway.project_onto_ribbon_hint(self.pos[0], self.pos[1], self.pos[2], self.ribbon_v)
+        else {
+            return;
+        };
+        if self.wedge_timer >= 1.1 {
+            let tan = runway.ribbon[ri].tangent;
+            self.reset_to_ribbon(runway, v + 1.5);
+            self.vel = [tan[0] * 4.0, 0.0, tan[2] * 4.0];
+            self.speed_mps = 4.0;
+            self.forward_speed = 4.0;
+            self.wedge_timer = 0.0;
+            return;
+        }
+        // Soft stage: swing the nose toward the ribbon tangent and drift toward the center.
+        let tan = runway.ribbon[ri].tangent;
+        let want_yaw = tan[0].atan2(tan[2]);
+        let mut dyaw = (want_yaw - self.yaw).rem_euclid(std::f32::consts::TAU);
+        if dyaw > std::f32::consts::PI {
+            dyaw -= std::f32::consts::TAU;
+        }
+        let turn = dyaw.clamp(-2.2 * dt, 2.2 * dt);
+        self.yaw = (self.yaw + turn).rem_euclid(std::f32::consts::TAU);
+        self.yaw_rate = turn / dt.max(1e-4);
+        let to_c = [center[0] - self.pos[0], center[2] - self.pos[2]];
+        let d = (to_c[0] * to_c[0] + to_c[1] * to_c[1]).sqrt();
+        if d > 0.25 {
+            let push = (1.6 * dt).min(d);
+            self.pos[0] += to_c[0] / d * push;
+            self.pos[2] += to_c[1] / d * push;
         }
     }
 
@@ -1125,13 +1213,12 @@ impl CarState {
                 - brk_n * 0.32
                 - if input.handbrake { specs.max_brake_n * 0.35 } else { 0.0 })
             .abs();
-            let fmax_f = (eff_front * front_mu).max(120.0);
-            let fmax_r = (eff_rear * rear_mu).max(120.0);
-            let ux_f = (fx_front / fmax_f).clamp(0.0, 0.92);
-            let ux_r = (fx_rear / fmax_r).clamp(0.0, 0.92);
+            // Utilization is measured against a slightly enlarged ellipse (real tires peak at
+            // different slip for Fx and Fy, so pure-longitudinal demand never zeroes Fy), and the
+            // coupling only bites once an axle exceeds ~45% longitudinal usage.
             let fc_blend = ((speed - 5.0) / 9.0).clamp(0.0, 1.0);
-            let fc_f = 1.0 - fc_blend * (1.0 - (1.0 - ux_f * ux_f * 0.68).max(0.45).sqrt());
-            let fc_r = 1.0 - fc_blend * (1.0 - (1.0 - ux_r * ux_r * 0.72).max(0.40).sqrt());
+            let fc_f = 1.0 - fc_blend * (1.0 - friction_circle_factor(fx_front, eff_front * front_mu, 0.42));
+            let fc_r = 1.0 - fc_blend * (1.0 - friction_circle_factor(fx_rear, eff_rear * rear_mu, 0.48));
 
             let fy_f = -(alpha_f * stiff_f).tanh() * eff_front * front_mu * fc_f;
             let fy_r = -(alpha_r * stiff_r).tanh() * eff_rear * rear_mu * fc_r;
@@ -1319,6 +1406,11 @@ impl CarState {
                 .iter()
                 .find_map(|o| runway.sample_ground(self.pos[0] + o[0], self.pos[2] + o[1], self.pos[1]))
         });
+        if ground_hit.is_some() || runway.road_tris.is_empty() {
+            self.void_timer = 0.0;
+        } else {
+            self.void_timer += dt;
+        }
         if let Some(hit) = ground_hit {
             let diff = hit.y - self.pos[1];
             if diff >= -0.45 {
@@ -1338,8 +1430,39 @@ impl CarState {
                 self.ground_normal[2] + (hit.normal[2] - self.ground_normal[2]) * blend,
             ]);
         } else if !runway.road_tris.is_empty() {
-            if let Some((_, _, _, center)) = runway.project_onto_ribbon(self.pos[0], self.pos[2]) {
-                // Gently pull back toward nearest valid track surface if off road geometry.
+            // First look for road right next to the car (mesh seams, small holes in the road
+            // patchwork): step onto the nearest real triangle instead of hovering at the edge
+            // while throttle and the ribbon pull fight each other.
+            let mut near: Option<(f32, f32, f32)> = None;
+            'rings: for &r in &[0.6f32, 1.2, 2.0, 3.2, 4.8] {
+                for k in 0..12 {
+                    let a = k as f32 * (std::f32::consts::TAU / 12.0);
+                    let (px, pz) = (self.pos[0] + a.cos() * r, self.pos[2] + a.sin() * r);
+                    if let Some(h) = runway.sample_ground(px, pz, self.pos[1] + 2.0) {
+                        if (h.y - self.pos[1]).abs() < 2.5 {
+                            near = Some((px, h.y, pz));
+                            break 'rings;
+                        }
+                    }
+                }
+            }
+            if let Some((px, py, pz)) = near {
+                self.pos = [px, py, pz];
+                self.vel[0] *= 0.85;
+                self.vel[2] *= 0.85;
+                self.vel[1] = 0.0;
+                self.on_ground = true;
+            }
+            let target = if near.is_some() {
+                None
+            } else {
+                runway
+                .project_onto_ribbon_hint(self.pos[0], self.pos[1], self.pos[2], self.ribbon_v)
+                .and_then(|(_, v, _, _)| nearest_drivable_ribbon_point(runway, v))
+                .map(|(rp, y)| [rp.center[0], y, rp.center[2]])
+            };
+            if let Some(center) = target {
+                // Gently pull back toward the nearest drivable track surface if off road geometry.
                 let pull = (dt * 4.5).min(0.45);
                 self.pos[0] += (center[0] - self.pos[0]) * pull;
                 self.pos[2] += (center[2] - self.pos[2]) * pull;
@@ -1354,8 +1477,10 @@ impl CarState {
             }
         }
 
-        // 4-wheel independent ground probing (FL, FR, RL, RR) for realistic road camber,
-        // crest/compression pitch, and individual wheel curb deflection.
+        // 4-wheel independent ground probing (FL, FR, RL, RR) for per-wheel suspension travel and
+        // curb deflection. Visual-only: the physics ground normal stays on the authoritative road
+        // triangle under the car, because curb/overpass samples at the wheel corners produced
+        // spurious bank-gravity forces (city circuits stalled AI cars completely).
         let mut wheel_bump = [0.0f32; 4];
         if self.on_ground && !runway.road_tris.is_empty() {
             let cf = self.forward();
@@ -1367,37 +1492,19 @@ impl CarState {
                 (-ht, -lr), // RL
                 (ht, -lr),  // RR
             ];
-            let mut h_w = [self.pos[1]; 4];
-            let mut hits = 0u8;
             for (k, &(ox, oz)) in w_offs.iter().enumerate() {
                 let wx = self.pos[0] + cr[0] * ox + cf[0] * oz;
                 let wz = self.pos[2] + cr[2] * ox + cf[2] * oz;
                 if let Some(wh) = runway.sample_ground(wx, wz, self.pos[1] + 0.5) {
-                    let dy = (wh.y - self.pos[1]).clamp(-0.35, 0.35);
-                    h_w[k] = self.pos[1] + dy;
+                    // Height relative to the plane under the car center (removes the road slope).
+                    let plane_y = self.pos[1]
+                        - (self.ground_normal[0] * (wx - self.pos[0])
+                            + self.ground_normal[2] * (wz - self.pos[2]))
+                            / self.ground_normal[1].max(0.3);
+                    let dy = (wh.y - plane_y).clamp(-0.20, 0.20);
                     let curb_kick = if wh.surface == SurfaceKind::Curb { 0.022 } else { 0.0 };
                     wheel_bump[k] = (dy * 0.32 + curb_kick).clamp(-0.045, 0.045);
-                    hits += 1;
                 }
-            }
-            if hits == 4 {
-                let front_y = 0.5 * (h_w[0] + h_w[1]);
-                let rear_y = 0.5 * (h_w[2] + h_w[3]);
-                let left_y = 0.5 * (h_w[0] + h_w[2]);
-                let right_y = 0.5 * (h_w[1] + h_w[3]);
-                let pitch_slope = ((front_y - rear_y) / specs.wheelbase.max(1.5)).clamp(-0.35, 0.35);
-                let roll_slope = ((right_y - left_y) / (ht * 2.0)).clamp(-0.35, 0.35);
-                let n_4w = normalize([
-                    -cr[0] * roll_slope - cf[0] * pitch_slope,
-                    1.0,
-                    -cr[2] * roll_slope - cf[2] * pitch_slope,
-                ]);
-                let b4 = (dt * 10.0).min(0.45);
-                self.ground_normal = normalize([
-                    self.ground_normal[0] + (n_4w[0] - self.ground_normal[0]) * b4,
-                    self.ground_normal[1] + (n_4w[1] - self.ground_normal[1]) * b4,
-                    self.ground_normal[2] + (n_4w[2] - self.ground_normal[2]) * b4,
-                ]);
             }
         }
 
@@ -1629,6 +1736,37 @@ fn aligned_basis(pos: Vec3, yaw: f32, up_normal: Vec3) -> Mat4 {
         [back[0], back[1], back[2], 0.0],
         [pos[0], pos[1], pos[2], 1.0],
     )
+}
+
+/// Nearest ribbon sample (walking back, then forward, in 2.5 m steps up to ~40 m) whose
+/// centerline lies over real road geometry, plus the ground height there. Some stage ends
+/// (drag-strip run-offs, pit stubs) have centerlines past the last road triangle, so recovery
+/// code must never target them blindly.
+pub fn nearest_drivable_ribbon_point(
+    runway: &Runway,
+    v_coord: f32,
+) -> Option<(opengt4_formats::runway::RibbonPoint, f32)> {
+    let has_tris = !runway.road_tris.is_empty();
+    for k in 0..32 {
+        let off = if k % 2 == 0 { -(k as f32) * 2.5 } else { (k as f32) * 2.5 };
+        let rp = runway.sample_ribbon_at(v_coord + off)?;
+        match runway.sample_ground(rp.center[0], rp.center[2], rp.center[1] + 10.0) {
+            Some(h) => return Some((rp, h.y)),
+            None if !has_tris => return Some((rp, rp.center[1])),
+            None => {}
+        }
+    }
+    runway.sample_ribbon_at(v_coord).map(|rp| (rp, rp.center[1]))
+}
+
+/// Remaining lateral-grip fraction for one axle given its longitudinal force demand `fx` and
+/// peak grip `fy_max` (combined-slip friction ellipse). Utilization is measured against a
+/// slightly enlarged ellipse and only bites above ~45% longitudinal usage, so pure traction or
+/// braking never zeroes cornering force (floor `sqrt(1 - k)`).
+pub fn friction_circle_factor(fx: f32, fy_max: f32, k: f32) -> f32 {
+    let fmax = (fy_max * 1.25).max(120.0);
+    let ux = ((fx.abs() / fmax - 0.45) / 0.55).clamp(0.0, 1.0);
+    (1.0 - ux * ux * k.clamp(0.0, 0.9)).sqrt()
 }
 
 /// Classify engine architecture from `SpecDB` layout string for audio harmonics:
@@ -1889,19 +2027,33 @@ mod tests {
         }
         assert!(hot.brake_heat < peak_heat && hot.brake_heat > 0.05, "expected smooth airflow cooling: {peak_heat} -> {}", hot.brake_heat);
 
-        // Friction circle: hard braking mid-corner reduces available lateral cornering acceleration.
-        let mut coast = CarState::spawn([0.0, 0.0, 0.0], 0.0, true);
-        coast.vel = [0.0, 0.0, 32.0];
-        let mut brk = coast;
-        for _ in 0..8 {
-            coast.step(1.0 / 60.0, DriveInput { steer: 0.7, ..Default::default() }, &rw, &specs, false);
-            brk.step(1.0 / 60.0, DriveInput { steer: 0.7, brake: 1.0, ..Default::default() }, &rw, &specs, false);
+        // Friction ellipse: light longitudinal demand leaves full lateral grip, full demand
+        // trims it smoothly but never below the `sqrt(1 - k)` floor.
+        assert_eq!(friction_circle_factor(0.0, 8000.0, 0.42), 1.0);
+        assert_eq!(friction_circle_factor(3000.0, 8000.0, 0.42), 1.0);
+        let mid = friction_circle_factor(7000.0, 8000.0, 0.42);
+        let full = friction_circle_factor(20_000.0, 8000.0, 0.42);
+        assert!(mid < 1.0 && full < mid, "mid={mid} full={full}");
+        assert!((full - 0.58f32.sqrt()).abs() < 1e-4, "floor={full}");
+    }
+
+    #[test]
+    fn pinned_car_escapes_wall_pocket_under_full_throttle_and_lock() {
+        let rw = walled_box_runway();
+        let specs = CarSpecs::default();
+        // Nose jammed into the z = +40 end wall with full lock into the corner pocket.
+        let mut car = CarState::spawn([6.4, 0.0, 37.6], 0.6, true);
+        let mut slow_run = 0usize;
+        let mut worst = 0usize;
+        for _ in 0..300 {
+            car.step(1.0 / 60.0, DriveInput { throttle: 1.0, steer: 1.0, ..Default::default() }, &rw, &specs, false);
+            if car.speed_mps < 2.2 {
+                slow_run += 1;
+                worst = worst.max(slow_run);
+            } else {
+                slow_run = 0;
+            }
         }
-        assert!(
-            coast.g_lat.abs() > brk.g_lat.abs(),
-            "expected friction circle to reduce lateral g under full brake: coast={} vs brk={}",
-            coast.g_lat,
-            brk.g_lat
-        );
+        assert!(worst < 130, "car stayed pinned for {worst} frames at {:?}", car.pos);
     }
 }

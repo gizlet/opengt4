@@ -1125,12 +1125,50 @@ impl Runway {
     /// Uses a 64 m spatial hash grid for O(1) local lookup (crucial for 20 km+ endurance circuits),
     /// falling back to a full scan whenever the query point is far from the track corridor.
     pub fn project_onto_ribbon(&self, x: f32, z: f32) -> Option<(usize, f32, f32, Vec3)> {
+        self.project_scored(x, z, |_, _| 0.0)
+    }
+
+    /// Continuity-aware projection for tracking a moving car: prefers ribbon segments whose
+    /// `v` lies near `hint_v` (the car's previous projection) and whose centerline height is
+    /// close to `y`, so self-overlapping slalom layouts, hairpin stacks and overpasses never make
+    /// progress jump hundreds of meters between unrelated segments.
+    pub fn project_onto_ribbon_hint(
+        &self,
+        x: f32,
+        y: f32,
+        z: f32,
+        hint_v: f32,
+    ) -> Option<(usize, f32, f32, Vec3)> {
+        if !hint_v.is_finite() || !y.is_finite() {
+            return self.project_onto_ribbon(x, z);
+        }
+        let len = self.track_length.max(1.0);
+        let circuit = self.is_circuit;
+        self.project_scored(x, z, move |v, cy| {
+            let mut dv = (v - hint_v).abs();
+            if circuit {
+                dv = dv.min(len - dv);
+            }
+            // A car advances < 1.5 m per 60 Hz tick, so anything beyond ~15 m from the previous
+            // projection is almost certainly a neighbouring branch of a self-overlapping layout.
+            let v_pen = ((dv - 15.0).max(0.0) * 0.8).powi(2);
+            let y_pen = ((cy - y).abs() - 3.0).max(0.0) * 6.0;
+            v_pen + y_pen * y_pen
+        })
+    }
+
+    fn project_scored(
+        &self,
+        x: f32,
+        z: f32,
+        penalty: impl Fn(f32, f32) -> f32,
+    ) -> Option<(usize, f32, f32, Vec3)> {
         let n = self.ribbon.len();
         if n < 2 {
             return None;
         }
         let seg_count = if self.is_circuit { n } else { n - 1 };
-        let eval_seg = |i: usize, best_d2: &mut f32, best: &mut (usize, f32, f32, Vec3)| {
+        let eval_seg = |i: usize, best_d2: &mut f32, best_raw: &mut f32, best: &mut (usize, f32, f32, Vec3)| {
             let j = (i + 1) % n;
             let a = self.ribbon[i];
             let b = self.ribbon[j];
@@ -1144,13 +1182,18 @@ impl Runway {
             let dx = x - cx;
             let dz = z - cz;
             let d2 = dx * dx + dz * dz;
-            if d2 < *best_d2 {
-                *best_d2 = d2;
-                let mut dv = b.v_coord - a.v_coord;
-                if dv < 0.0 && self.is_circuit {
-                    dv += self.track_length;
-                }
-                let v = (a.v_coord + dv * t).rem_euclid(self.track_length.max(1.0));
+            if d2 >= *best_d2 {
+                return;
+            }
+            let mut dv = b.v_coord - a.v_coord;
+            if dv < 0.0 && self.is_circuit {
+                dv += self.track_length;
+            }
+            let v = (a.v_coord + dv * t).rem_euclid(self.track_length.max(1.0));
+            let score = d2 + penalty(v, cy);
+            if score < *best_d2 {
+                *best_d2 = score;
+                *best_raw = d2;
                 let len = denom.sqrt();
                 let rx = -abz / len;
                 let rz = abx / len;
@@ -1160,6 +1203,7 @@ impl Runway {
         };
 
         let mut best_d2 = f32::INFINITY;
+        let mut best_raw = f32::INFINITY;
         let mut best = (0usize, 0.0f32, 0.0f32, self.ribbon[0].center);
 
         if !self.ribbon_grid.is_empty() && seg_count > 64 {
@@ -1168,19 +1212,21 @@ impl Runway {
                 for dx in -1..=1 {
                     if let Some(list) = self.ribbon_grid.get(&(cx + dx, cz + dz)) {
                         for &idx in list {
-                            eval_seg(idx as usize, &mut best_d2, &mut best);
+                            eval_seg(idx as usize, &mut best_d2, &mut best_raw, &mut best);
                         }
                     }
                 }
             }
             // Guaranteed globally exact whenever closest segment is within one cell radius (64 m).
-            if best_d2 <= RIBBON_CELL_SIZE * RIBBON_CELL_SIZE {
+            if best_raw <= RIBBON_CELL_SIZE * RIBBON_CELL_SIZE {
                 return Some(best);
             }
+            best_d2 = f32::INFINITY;
+            best_raw = f32::INFINITY;
         }
 
         for i in 0..seg_count {
-            eval_seg(i, &mut best_d2, &mut best);
+            eval_seg(i, &mut best_d2, &mut best_raw, &mut best);
         }
         Some(best)
     }

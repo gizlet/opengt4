@@ -18,7 +18,14 @@ fn packed_courses_collision_and_unstick_torture() {
     let reader = PackV2Reader::open(Path::new(&pack_dir))
         .expect("open pack")
         .expect("expected og4-v2 pack");
-    let courses = reader.list_courses();
+    let mut courses = reader.list_courses();
+    // Optional comma-separated course filter for targeted re-runs (`OPENGT4_TORTURE_ONLY=a,b`).
+    if let Ok(only) = std::env::var("OPENGT4_TORTURE_ONLY") {
+        let keep: Vec<&str> = only.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if !keep.is_empty() {
+            courses.retain(|c| keep.contains(&c.as_str()));
+        }
+    }
     assert!(!courses.is_empty(), "no packed courses in {pack_dir}");
 
     let dt = 1.0 / 60.0;
@@ -101,6 +108,12 @@ fn packed_courses_collision_and_unstick_torture() {
                     .or_else(|| sess.runway.sample_ground(p[0], p[2] - 0.35, p[1] + 1.5))
                     .is_some();
                 if !has_ground {
+                    if std::env::var("OPENGT4_TORTURE_TRACE").is_ok() && f % 30 == 0 {
+                        eprintln!(
+                            "  [offg {cid}] f={f} racer={ri} pos=({:.1},{:.1},{:.1}) v={:.0} prog={:.0} spd={:.1} wedge={:.2}",
+                            p[0], p[1], p[2], r.v_coord, r.total_progress, r.state.speed_mps, r.state.wedge_timer
+                        );
+                    }
                     if ri == 0 {
                         player_off_ground += 1;
                     } else {
@@ -189,8 +202,13 @@ fn packed_courses_collision_and_unstick_torture() {
         let mut cruise_stuck = 0usize;
         let mut cruise_max_stuck = 0usize;
         let mut cruise_off_ground = 0usize;
+        let p2p_finish = (!clean.runway.is_circuit).then(|| clean.runway.track_length * 0.80);
         for f in 0..5400usize {
             clean.update(dt, DriveInput::default());
+            // Point-to-point stages end at the finish barrier: stop the cruise check there.
+            if p2p_finish.is_some_and(|fin| clean.racers[0].total_progress >= fin) {
+                break;
+            }
             let st = &clean.racers[0].state;
             if f > 90 && st.speed_mps < 2.5 {
                 cruise_stuck += 1;
@@ -200,11 +218,27 @@ fn packed_courses_collision_and_unstick_torture() {
             }
             if clean.runway.sample_ground(st.pos[0], st.pos[2], st.pos[1] + 1.5).is_none() {
                 cruise_off_ground += 1;
+                if std::env::var("OPENGT4_TORTURE_TRACE").is_ok() && cruise_off_ground % 20 == 1 {
+                    let below = clean.runway.sample_ground(st.pos[0], st.pos[2], st.pos[1] + 40.0);
+                    eprintln!(
+                        "  [coffg {cid}] f={f} pos=({:.1},{:.2},{:.1}) v={:.0} spd={:.1} ground_above40={:?}",
+                        st.pos[0], st.pos[1], st.pos[2], clean.racers[0].v_coord, st.speed_mps,
+                        below.map(|h| h.y)
+                    );
+                }
+            }
+            if std::env::var("OPENGT4_TORTURE_TRACE").is_ok() && f % 60 == 0 {
+                let r = &clean.racers[0];
+                eprintln!(
+                    "  [trace {cid}] t={:>3}s pos=({:.0},{:.1},{:.0}) spd={:.1} v={:.0} prog={:.0} lap={} surf={:?} ww={}",
+                    f / 60, st.pos[0], st.pos[1], st.pos[2], st.speed_mps, r.v_coord, r.total_progress, r.lap, st.surface, r.wrong_way
+                );
             }
         }
         let cruise_dist = clean.racers[0].total_progress;
         eprintln!(
-            "[TORTURE {cid:14}] wall_hits={wall_hits:4} max_stuck={:.2}s@{:?} ({worst_stuck_info}) off_g=(pl:{player_off_ground},ai:{ai_off_ground}) car_ov={max_car_overlap:.3}m | cruise: dist={cruise_dist:.0}m/{:.0}m max_stuck={:.2}s off_g={cruise_off_ground}",
+            "[TORTURE {cid:14}] circuit={} wall_hits={wall_hits:4} max_stuck={:.2}s@{:?} ({worst_stuck_info}) off_g=(pl:{player_off_ground},ai:{ai_off_ground}) car_ov={max_car_overlap:.3}m | cruise: dist={cruise_dist:.0}m/{:.0}m max_stuck={:.2}s off_g={cruise_off_ground}",
+            clean.runway.is_circuit,
             max_stuck_run as f32 * dt,
             worst_stuck_pos,
             clean.runway.track_length,
@@ -223,7 +257,10 @@ fn packed_courses_collision_and_unstick_torture() {
                 "course {cid}: escaped road geometry off_g=(pl:{player_off_ground}, ai:{ai_off_ground})"
             ));
         }
-        let min_cruise_dist = (clean.runway.track_length * 0.45).min(1250.0);
+        let min_cruise_dist = match p2p_finish {
+            Some(fin) => fin.min(1250.0),
+            None => (clean.runway.track_length * 0.45).min(1250.0),
+        };
         if cruise_max_stuck >= 90 || cruise_dist <= min_cruise_dist {
             failures.push(format!(
                 "course {cid}: cruise stalled max_stuck={:.2}s dist={cruise_dist:.0}m (min={min_cruise_dist:.0}m)",

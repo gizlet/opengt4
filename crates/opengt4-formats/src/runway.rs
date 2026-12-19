@@ -105,7 +105,11 @@ pub struct RoadTri {
 pub struct WallSegment {
     pub a: [f32; 2],
     pub b: [f32; 2],
-    pub y: f32,
+    pub y_a: f32,
+    pub y_b: f32,
+    /// Authoritative unit inward normal pointing toward the drivable track surface
+    /// (`normalize(b.z - a.z, -(b.x - a.x))` from RNW4 wall loop winding).
+    pub normal: [f32; 2],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -294,12 +298,20 @@ impl Runway {
                     let ay = r_f32(data, o + 4);
                     let no = wall_verts_off + next_idx * 16;
                     let b = [r_f32(data, no), r_f32(data, no + 8)];
+                    let by = r_f32(data, no + 4);
                     let dx = b[0] - a[0];
                     let dz = b[1] - a[1];
                     let seg_len = (dx * dx + dz * dz).sqrt();
                     if seg_len > 0.1 && seg_len < 150.0 {
                         let wid = wall_segments.len() as u32;
-                        wall_segments.push(WallSegment { a, b, y: ay });
+                        let normal = [dz / seg_len, -dx / seg_len];
+                        wall_segments.push(WallSegment {
+                            a,
+                            b,
+                            y_a: ay,
+                            y_b: by,
+                            normal,
+                        });
                         let (cx0, cz0) = cell_of(a[0].min(b[0]) - 2.0, a[1].min(b[1]) - 2.0);
                         let (cx1, cz1) = cell_of(a[0].max(b[0]) + 2.0, a[1].max(b[1]) + 2.0);
                         if (cx1 - cx0) < 32 && (cz1 - cz0) < 32 {
@@ -415,6 +427,32 @@ impl Runway {
     /// Apply a course-level surface condition (`Wet`/`Dirt`/`Snow`/`Dry`).
     pub fn set_condition(&mut self, cond: TrackCondition) {
         self.condition = cond;
+    }
+
+    /// Append an oriented guardrail segment (`a -> b`, inward right normal) and register it in
+    /// the spatial wall hash grid.
+    pub fn push_wall_segment(&mut self, a: [f32; 2], b: [f32; 2], y_a: f32, y_b: f32) {
+        let dx = b[0] - a[0];
+        let dz = b[1] - a[1];
+        let seg_len = (dx * dx + dz * dz).sqrt();
+        if seg_len <= 1e-4 {
+            return;
+        }
+        let wid = self.wall_segments.len() as u32;
+        self.wall_segments.push(WallSegment {
+            a,
+            b,
+            y_a,
+            y_b,
+            normal: [dz / seg_len, -dx / seg_len],
+        });
+        let (cx0, cz0) = cell_of(a[0].min(b[0]) - 2.0, a[1].min(b[1]) - 2.0);
+        let (cx1, cz1) = cell_of(a[0].max(b[0]) + 2.0, a[1].max(b[1]) + 2.0);
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                self.wall_grid.entry((cx, cz)).or_default().push(wid);
+            }
+        }
     }
 
     fn finalize_ribbon(&mut self) {
@@ -778,50 +816,245 @@ impl Runway {
         best_below.or_else(|| best_above.map(|(_, h)| h))
     }
 
-    /// Push a horizontal circle `(x, z, radius)` outside any intersecting guardrail segment.
-    /// Returns `(push_x, push_z, normal_x, normal_z)` if a collision occurred.
+    /// Static point-vs-wall probe used by ribbon centering (symmetric distance test with
+    /// deduplicated segments and overpass-safe vertical filtering).
     pub fn resolve_walls(&self, x: f32, z: f32, y: f32, radius: f32) -> Option<([f32; 2], [f32; 2])> {
         let cell = cell_of(x, z);
-        let mut push = [0.0f32; 2];
-        let mut hit_n = [0.0f32; 2];
-        let mut hit = false;
-        let r2 = radius * radius;
-
+        let mut wids: Vec<u32> = Vec::with_capacity(32);
         for dz in -1..=1 {
             for dx in -1..=1 {
-                let Some(list) = self.wall_grid.get(&(cell.0 + dx, cell.1 + dz)) else {
-                    continue;
-                };
-                for &wid in list {
-                    let seg = self.wall_segments[wid as usize];
-                    if (seg.y - y).abs() > 8.0 {
-                        continue;
-                    }
-                    let abx = seg.b[0] - seg.a[0];
-                    let abz = seg.b[1] - seg.a[1];
-                    let denom = (abx * abx + abz * abz).max(1e-6);
-                    let t = (((x + push[0] - seg.a[0]) * abx + (z + push[1] - seg.a[1]) * abz)
-                        / denom)
-                        .clamp(0.0, 1.0);
-                    let cx = seg.a[0] + abx * t;
-                    let cz = seg.a[1] + abz * t;
-                    let px = x + push[0] - cx;
-                    let pz = z + push[1] - cz;
-                    let d2 = px * px + pz * pz;
-                    if d2 < r2 && d2 > 1e-8 {
-                        let d = d2.sqrt();
-                        let pen = radius - d;
-                        let nx = px / d;
-                        let nz = pz / d;
-                        push[0] += nx * pen;
-                        push[1] += nz * pen;
-                        hit_n = [nx, nz];
-                        hit = true;
+                if let Some(list) = self.wall_grid.get(&(cell.0 + dx, cell.1 + dz)) {
+                    wids.extend_from_slice(list);
+                }
+            }
+        }
+        if wids.is_empty() {
+            return None;
+        }
+        wids.sort_unstable();
+        wids.dedup();
+
+        let mut push = [0.0f32; 2];
+        let mut n_sum = [0.0f32; 2];
+        let mut hit = false;
+        let r2 = radius * radius;
+        for wid in wids {
+            let seg = self.wall_segments[wid as usize];
+            let abx = seg.b[0] - seg.a[0];
+            let abz = seg.b[1] - seg.a[1];
+            let denom = (abx * abx + abz * abz).max(1e-6);
+            let t = (((x + push[0] - seg.a[0]) * abx + (z + push[1] - seg.a[1]) * abz) / denom)
+                .clamp(0.0, 1.0);
+            let seg_y = seg.y_a + (seg.y_b - seg.y_a) * t;
+            if (seg_y - y).abs() > 3.2 {
+                continue;
+            }
+            let cx = seg.a[0] + abx * t;
+            let cz = seg.a[1] + abz * t;
+            let px = x + push[0] - cx;
+            let pz = z + push[1] - cz;
+            let d2 = px * px + pz * pz;
+            if d2 < r2 && d2 > 1e-8 {
+                let d = d2.sqrt();
+                let pen = radius - d;
+                let nx = px / d;
+                let nz = pz / d;
+                push[0] += nx * pen;
+                push[1] += nz * pen;
+                n_sum[0] += nx * pen;
+                n_sum[1] += nz * pen;
+                hit = true;
+            }
+        }
+        if !hit {
+            return None;
+        }
+        let nl = (n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1]).sqrt().max(1e-6);
+        Some((push, [n_sum[0] / nl, n_sum[1] / nl]))
+    }
+
+    /// Swept one-sided oriented guardrail collision solver for moving vehicle body spheres:
+    /// - Deduplicates wall segments across grid cells so multi-cell barriers are never double-pushed.
+    /// - Uses interpolated segment elevation (`±3.2 m` window) so overpasses never block lower decks.
+    /// - Runs earliest-hit swept segment crossing CCD (`(prev -> cur)` crossing `a -> b` from the
+    ///   drivable side) so high-speed impacts or multi-car shoves can never tunnel through a wall.
+    /// - Iterates 3 one-sided Gauss-Seidel passes pushing strictly onto the authoritative inward
+    ///   `seg.normal` side and returns the weighted average normal.
+    pub fn resolve_walls_swept(
+        &self,
+        prev_x: f32,
+        prev_z: f32,
+        x: f32,
+        z: f32,
+        y: f32,
+        radius: f32,
+    ) -> Option<([f32; 2], [f32; 2])> {
+        let cell_cur = cell_of(x, z);
+        let cell_prev = cell_of(prev_x, prev_z);
+        let mut wids: Vec<u32> = Vec::with_capacity(48);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(list) = self.wall_grid.get(&(cell_cur.0 + dx, cell_cur.1 + dz)) {
+                    wids.extend_from_slice(list);
+                }
+            }
+        }
+        if cell_prev != cell_cur {
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(list) = self.wall_grid.get(&(cell_prev.0 + dx, cell_prev.1 + dz)) {
+                        wids.extend_from_slice(list);
                     }
                 }
             }
         }
-        hit.then_some((push, hit_n))
+        if wids.is_empty() {
+            return None;
+        }
+        wids.sort_unstable();
+        wids.dedup();
+
+        let mut cur_x = x;
+        let mut cur_z = z;
+        let mut n_sum = [0.0f32; 2];
+        let mut hit = false;
+
+        // 1. Earliest-hit swept crossing CCD: if `(prev -> cur)` crossed any drivable-facing wall
+        //    segment, clamp immediately back onto its drivable side before penetration iterations.
+        let mv_x = cur_x - prev_x;
+        let mv_z = cur_z - prev_z;
+        if mv_x * mv_x + mv_z * mv_z > 1e-6 {
+            let mut best_u = f32::INFINITY;
+            let mut best_seg: Option<(WallSegment, f32)> = None;
+            for &wid in &wids {
+                let seg = self.wall_segments[wid as usize];
+                let s_prev = (prev_x - seg.a[0]) * seg.normal[0] + (prev_z - seg.a[1]) * seg.normal[1];
+                if s_prev < -0.15 {
+                    continue;
+                }
+                let s_cur = (cur_x - seg.a[0]) * seg.normal[0] + (cur_z - seg.a[1]) * seg.normal[1];
+                if s_cur >= radius {
+                    continue;
+                }
+                if let Some((u, seg_t)) = segment_intersect_2d(
+                    [prev_x, prev_z],
+                    [cur_x, cur_z],
+                    seg.a,
+                    seg.b,
+                    0.06,
+                ) {
+                    let seg_y = seg.y_a + (seg.y_b - seg.y_a) * seg_t;
+                    if (seg_y - y).abs() > 3.2 {
+                        continue;
+                    }
+                    if u < best_u {
+                        best_u = u;
+                        best_seg = Some((seg, seg_t));
+                    }
+                }
+            }
+            if let Some((seg, seg_t)) = best_seg {
+                let abx = seg.b[0] - seg.a[0];
+                let abz = seg.b[1] - seg.a[1];
+                let denom = (abx * abx + abz * abz).max(1e-6);
+                let t = (((cur_x - seg.a[0]) * abx + (cur_z - seg.a[1]) * abz) / denom)
+                    .clamp(0.0, 1.0);
+                let _ = seg_t;
+                let cx = seg.a[0] + abx * t;
+                let cz = seg.a[1] + abz * t;
+                let target_x = cx + seg.normal[0] * (radius + 0.02);
+                let target_z = cz + seg.normal[1] * (radius + 0.02);
+                let moved = ((target_x - cur_x).powi(2) + (target_z - cur_z).powi(2)).sqrt().max(0.1);
+                cur_x = target_x;
+                cur_z = target_z;
+                n_sum[0] += seg.normal[0] * moved;
+                n_sum[1] += seg.normal[1] * moved;
+                hit = true;
+            }
+        }
+
+        // 2. 3-pass one-sided Gauss-Seidel solver so corners & joined segments settle cleanly
+        //    without ever pushing a vehicle out the backside of a guardrail.
+        let r2 = radius * radius;
+        for _iter in 0..3 {
+            let mut iter_hit = false;
+            for &wid in &wids {
+                let seg = self.wall_segments[wid as usize];
+                let abx = seg.b[0] - seg.a[0];
+                let abz = seg.b[1] - seg.a[1];
+                let denom = (abx * abx + abz * abz).max(1e-6);
+                let raw_t = ((cur_x - seg.a[0]) * abx + (cur_z - seg.a[1]) * abz) / denom;
+                let t = raw_t.clamp(0.0, 1.0);
+                let seg_y = seg.y_a + (seg.y_b - seg.y_a) * t;
+                if (seg_y - y).abs() > 3.2 {
+                    continue;
+                }
+                let cx = seg.a[0] + abx * t;
+                let cz = seg.a[1] + abz * t;
+                let px = cur_x - cx;
+                let pz = cur_z - cz;
+                let d2 = px * px + pz * pz;
+                if d2 >= r2 {
+                    continue;
+                }
+                let s_cur = px * seg.normal[0] + pz * seg.normal[1];
+                let s_prev =
+                    (prev_x - seg.a[0]) * seg.normal[0] + (prev_z - seg.a[1]) * seg.normal[1];
+                // Ignore unrelated back-facing walls (e.g. far side of a thin pit divider island)
+                // when the vehicle was already strictly behind that wall before this step.
+                if s_prev < -0.15 && s_cur < -0.05 {
+                    continue;
+                }
+                if raw_t > 0.0 && raw_t < 1.0 {
+                    // Interior of wall edge: push strictly along authoritative inward normal.
+                    if s_cur < radius && s_cur > -radius {
+                        let pen = radius - s_cur;
+                        cur_x += seg.normal[0] * pen;
+                        cur_z += seg.normal[1] * pen;
+                        n_sum[0] += seg.normal[0] * pen;
+                        n_sum[1] += seg.normal[1] * pen;
+                        hit = true;
+                        iter_hit = true;
+                    }
+                } else {
+                    // Wall vertex / convex corner tip: smooth radial slide on drivable side,
+                    // authoritative inward push if embedded behind vertex.
+                    let d = d2.sqrt();
+                    let (nx, nz, pen) = if d > 1e-5 && s_cur >= -0.35 * d {
+                        (px / d, pz / d, radius - d)
+                    } else if s_cur > -radius {
+                        (seg.normal[0], seg.normal[1], (radius - s_cur).max(0.0))
+                    } else {
+                        continue;
+                    };
+                    if pen > 1e-5 {
+                        cur_x += nx * pen;
+                        cur_z += nz * pen;
+                        n_sum[0] += nx * pen;
+                        n_sum[1] += nz * pen;
+                        hit = true;
+                        iter_hit = true;
+                    }
+                }
+            }
+            if !iter_hit {
+                break;
+            }
+        }
+
+        if !hit {
+            return None;
+        }
+        let nl = (n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1]).sqrt();
+        let norm = if nl > 1e-6 {
+            [n_sum[0] / nl, n_sum[1] / nl]
+        } else {
+            let px = cur_x - x;
+            let pz = cur_z - z;
+            let pl = (px * px + pz * pz).sqrt().max(1e-6);
+            [px / pl, pz / pl]
+        };
+        Some(([cur_x - x, cur_z - z], norm))
     }
 
     /// Project a world position onto the closest ribbon segment and return
@@ -1021,6 +1254,33 @@ fn barycentric_y(px: f32, pz: f32, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
     }
 }
 
+#[inline]
+fn segment_intersect_2d(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    a: [f32; 2],
+    b: [f32; 2],
+    seg_pad: f32,
+) -> Option<(f32, f32)> {
+    let rx = p1[0] - p0[0];
+    let rz = p1[1] - p0[1];
+    let sx = b[0] - a[0];
+    let sz = b[1] - a[1];
+    let denom = rx * sz - rz * sx;
+    if denom.abs() < 1e-7 {
+        return None;
+    }
+    let qpx = a[0] - p0[0];
+    let qpz = a[1] - p0[1];
+    let u = (qpx * sz - qpz * sx) / denom;
+    let t = (qpx * rz - qpz * rx) / denom;
+    if (-0.02..=1.02).contains(&u) && (-seg_pad..=(1.0 + seg_pad)).contains(&t) {
+        Some((u.clamp(0.0, 1.0), t.clamp(0.0, 1.0)))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,5 +1295,86 @@ mod tests {
         let p = rw.sample_ribbon_at(rw.track_length * 0.25).unwrap();
         let proj = rw.project_onto_ribbon(p.center[0], p.center[2]).unwrap();
         assert!((proj.1 - rw.track_length * 0.25).abs() < 5.0);
+    }
+
+    #[test]
+    fn swept_wall_prevents_tunneling_and_ignores_overpass() {
+        let mut rw = Runway::fallback_from_bounds(Aabb {
+            min: [-100.0, 0.0, -100.0],
+            max: [100.0, 10.0, 100.0],
+        });
+        // Segment along x = 5.0 from z = -20 to z = +20: right normal = (+1, 0) (wait: dz=+40, -dx=0 -> (+1,0)).
+        // Reverse order (z=+20 -> z=-20) gives right normal (-1, 0) pointing into x < 5.0!
+        let seg = WallSegment {
+            a: [5.0, 20.0],
+            b: [5.0, -20.0],
+            y_a: 0.0,
+            y_b: 0.0,
+            normal: [-1.0, 0.0],
+        };
+        // Overpass wall 6.2 m overhead directly across x = 0.0 (should NOT collide at y = 0.0).
+        let over = WallSegment {
+            a: [0.0, 20.0],
+            b: [0.0, -20.0],
+            y_a: 6.2,
+            y_b: 6.2,
+            normal: [-1.0, 0.0],
+        };
+        rw.wall_segments.push(seg);
+        rw.wall_segments.push(over);
+        for (wid, s) in rw.wall_segments.iter().enumerate() {
+            let (cx0, cz0) = cell_of(s.a[0].min(s.b[0]) - 2.0, s.a[1].min(s.b[1]) - 2.0);
+            let (cx1, cz1) = cell_of(s.a[0].max(s.b[0]) + 2.0, s.a[1].max(s.b[1]) + 2.0);
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    rw.wall_grid.entry((cx, cz)).or_default().push(wid as u32);
+                }
+            }
+        }
+        // Driving straight under 6.2 m overpass at y = 0.0 must NOT hit overpass wall.
+        assert!(rw.resolve_walls_swept(-1.0, 0.0, 1.0, 0.0, 0.0, 1.0).is_none());
+        // High-speed tunneling from x = 3.5 to x = 8.0 straight across x = 5.0 MUST snap back to x <= 4.0!
+        let (push, wn) = rw
+            .resolve_walls_swept(3.5, 0.0, 8.0, 0.0, 0.0, 1.0)
+            .expect("must catch swept crossing");
+        assert!(8.0 + push[0] <= 4.05, "tunnel escaped: final_x={}", 8.0 + push[0]);
+        assert!(wn[0] < -0.9, "normal must point inward: wn={wn:?}");
+
+        // Thin 0.05 m double-sided pit-divider wall at x = -10.0 / x = -9.95:
+        // approaching from x < -10.0 (normal (-1, 0)) must NEVER be sucked through onto x > -9.95!
+        let pit_l = WallSegment {
+            a: [-10.0, 20.0],
+            b: [-10.0, -20.0],
+            y_a: 0.0,
+            y_b: 0.0,
+            normal: [-1.0, 0.0],
+        };
+        let pit_r = WallSegment {
+            a: [-9.95, -20.0],
+            b: [-9.95, 20.0],
+            y_a: 0.0,
+            y_b: 0.0,
+            normal: [1.0, 0.0],
+        };
+        for s in [pit_l, pit_r] {
+            let wid = rw.wall_segments.len() as u32;
+            rw.wall_segments.push(s);
+            let (cx0, cz0) = cell_of(s.a[0].min(s.b[0]) - 2.0, s.a[1].min(s.b[1]) - 2.0);
+            let (cx1, cz1) = cell_of(s.a[0].max(s.b[0]) + 2.0, s.a[1].max(s.b[1]) + 2.0);
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    rw.wall_grid.entry((cx, cz)).or_default().push(wid);
+                }
+            }
+        }
+        let (push_pit, wn_pit) = rw
+            .resolve_walls_swept(-10.4, 0.0, -10.35, 0.0, 0.0, 1.0)
+            .expect("must resolve thin pit divider");
+        assert!(
+            -10.35 + push_pit[0] <= -10.95,
+            "thin pit wall teleported car to wrong side: final_x={}",
+            -10.35 + push_pit[0]
+        );
+        assert!(wn_pit[0] < -0.9, "thin pit normal wrong: {wn_pit:?}");
     }
 }

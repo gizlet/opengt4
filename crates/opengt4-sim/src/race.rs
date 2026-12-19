@@ -8,6 +8,7 @@ use opengt4_formats::runway::{Runway, SurfaceKind, TrackCondition};
 
 use crate::ghost::{GhostRecording, GhostSample, GHOST_SAMPLE_DT};
 use crate::physics::{CarSpecs, CarState, DriveInput};
+use crate::replay::{ReplayCarFrame, ReplayFrame, ReplayRecording, REPLAY_MAX_FRAMES, REPLAY_SAMPLE_DT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RaceMode {
@@ -458,6 +459,9 @@ pub struct RaceSession {
     pub active_ghost: Vec<GhostSample>,
     pub best_ghost: Option<GhostRecording>,
     ghost_accum: f32,
+    /// Multi-car 15 Hz replay buffer recorded automatically during every race.
+    pub replay: ReplayRecording,
+    replay_accum: f32,
 }
 
 impl RaceSession {
@@ -565,6 +569,8 @@ impl RaceSession {
             [track_len / 3.0, track_len * 2.0 / 3.0]
         };
 
+        let replay_car_ids: Vec<String> = racers.iter().map(|r| r.car_id.clone()).collect();
+        let replay_course_id = course_id.clone();
         Self {
             course_id,
             course_name,
@@ -605,6 +611,12 @@ impl RaceSession {
             active_ghost: Vec::with_capacity(1024),
             best_ghost: None,
             ghost_accum: 0.0,
+            replay: ReplayRecording {
+                course_id: replay_course_id,
+                car_ids: replay_car_ids,
+                frames: Vec::with_capacity(1024),
+            },
+            replay_accum: 0.0,
         }
     }
 
@@ -743,6 +755,8 @@ impl RaceSession {
         self.sector_delta_timer = 0.0;
         self.active_ghost.clear();
         self.ghost_accum = 0.0;
+        self.replay.frames.clear();
+        self.replay_accum = 0.0;
         self.camera.look_back = false;
         if self.mode == RaceMode::FreeRun {
             self.phase = RacePhase::Racing;
@@ -1193,6 +1207,35 @@ impl RaceSession {
         }
 
         self.update_particles(dt, locked);
+
+        // Record multi-car 15 Hz replay keyframes during active racing.
+        if !locked && self.replay.frames.len() < REPLAY_MAX_FRAMES {
+            self.replay_accum += dt;
+            if self.replay_accum >= REPLAY_SAMPLE_DT || self.replay.frames.is_empty() {
+                if self.replay_accum >= REPLAY_SAMPLE_DT {
+                    self.replay_accum -= REPLAY_SAMPLE_DT;
+                }
+                let cars = self
+                    .racers
+                    .iter()
+                    .map(|r| ReplayCarFrame {
+                        pos: r.state.pos,
+                        yaw: r.state.yaw,
+                        pitch: r.state.pitch_visual,
+                        roll: r.state.roll_visual,
+                        steer: r.state.steer_angle,
+                        wheel_spin: r.state.wheel_spin,
+                        rpm: r.state.rpm,
+                        speed_mps: r.state.speed_mps,
+                        gear: r.state.gear,
+                        braking: r.state.braking,
+                        afterfire: (r.state.afterfire_timer / 0.16).clamp(0.0, 1.0),
+                        lat_g: r.state.g_lat,
+                    })
+                    .collect();
+                self.replay.frames.push(ReplayFrame { t: self.race_clock, cars });
+            }
+        }
 
         let p_state = self.racers[self.player_idx].state;
         if events.player_impact > 0.08 {

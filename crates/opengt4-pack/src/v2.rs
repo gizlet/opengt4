@@ -198,6 +198,7 @@ pub fn pack_source_v2(
     let mut car_ids: BTreeMap<String, String> = BTreeMap::new(); // id -> best VFS path
     let mut course_ids: BTreeMap<String, String> = BTreeMap::new();
     let mut copy_paths: Vec<&str> = Vec::new();
+    let mut open_top_ids: Vec<&str> = Vec::new();
     let mut skipped = 0usize;
 
     let all_paths = source.list_paths();
@@ -228,6 +229,14 @@ pub fn pack_source_v2(
                         car_ids.entry(rest.to_string()).or_insert_with(|| path.clone());
                         continue;
                     }
+                } else if let Some(rest) = path.strip_prefix("car/open/") {
+                    if !rest.contains('/')
+                        && !rest.contains('.')
+                        && !rest.is_empty()
+                        && (!selective || car_filter.contains(rest))
+                    {
+                        open_top_ids.push(rest);
+                    }
                 }
                 skipped += 1;
             }
@@ -245,6 +254,9 @@ pub fn pack_source_v2(
                 skipped += 1;
             }
             "specdb" | "rtext" | "text" | "config" | "cameras" => copy_paths.push(path),
+            "character" if opts.include_ui && path == "character/driver.mdl" => {
+                copy_paths.push(path)
+            }
             "projects"
                 if (path.starts_with("projects/arcade/") || path.starts_with("projects/gtmode/"))
                     && path.ends_with("/rtext.rt2") =>
@@ -328,6 +340,16 @@ pub fn pack_source_v2(
         fs::write(&dst, &data)?;
         report.files_written += 1;
         report.output_bytes += data.len() as u64;
+    }
+    for id in &open_top_ids {
+        if car_ids.contains_key(*id) {
+            let dst = output.join("car").join("open").join(id);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&dst, &[])?;
+            report.files_written += 1;
+        }
     }
 
     // 2. Bake cars (atlas + optional QEM lod1 + normalized OEM wheels).

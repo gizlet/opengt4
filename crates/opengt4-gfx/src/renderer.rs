@@ -163,6 +163,10 @@ pub struct CarRender {
     pub afterfire: f32,
     /// When `true`, renders the vehicle as a translucent Time Trial ghost car.
     pub ghost: bool,
+    /// When `true`, draws the uploaded `character/driver.mdl` seated in the cockpit.
+    pub show_driver: bool,
+    /// Lateral-G body lean angle (radians) applied to the seated driver.
+    pub driver_lean: f32,
     pub hidden: bool,
 }
 
@@ -436,6 +440,7 @@ pub struct Renderer {
     /// Shared procedural assets.
     unit_wheel: GpuMesh,
     turntable: GpuMesh,
+    driver_mesh: Option<GpuMesh>,
     /// Shared soft radial-disc texture & batched stream buffer for shadows, brake lights, particles.
     disc_tex: TextureId,
     quad_vbo: BufferId,
@@ -715,6 +720,7 @@ impl Renderer {
             },
             unit_wheel,
             turntable,
+            driver_mesh: None,
             disc_tex,
             quad_vbo,
             quad_ebo,
@@ -918,6 +924,21 @@ impl Renderer {
             radius: course.bounds.radius().max(100.0),
         });
         (draws, vram)
+    }
+
+    pub fn upload_driver(&mut self, ms: &opengt4_formats::mdls::ModelSet) {
+        if let Some(old) = self.driver_mesh.take() {
+            old.destroy(&mut self.gpu);
+        }
+        let empty = HashSet::new();
+        let mut opts = BakeOptions::car(&empty, self.max_tex_dim.max(256));
+        opts.include_aux = true;
+        let baked = bake_model_sets(std::slice::from_ref(ms), &opts);
+        self.driver_mesh = Some(upload_baked_rgba_mesh(&mut self.gpu, &baked.mesh, &baked.textures));
+    }
+
+    pub fn has_driver(&self) -> bool {
+        self.driver_mesh.is_some()
     }
 
     pub fn upload_car(&mut self, car: &CarAsset) -> CarGpuHandle {
@@ -1446,6 +1467,7 @@ impl Renderer {
         let draw_dist = self.draw_dist.max(150.0);
         let pipes = &self.pipes;
         let turntable = &self.turntable;
+        let driver_mesh = self.driver_mesh.as_ref();
         let unit_wheel = &self.unit_wheel;
         let disc_tex = self.disc_tex;
         let quad_vbo = self.quad_vbo;
@@ -1580,6 +1602,18 @@ impl Renderer {
                     &gpu.body
                 };
                 draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, 1, false, &mut stats);
+                if inst.show_driver && (is_showroom || dist_sq <= 55.0 * 55.0) {
+                    if let Some(dm) = driver_mesh {
+                        let seat_x = (gpu.half_width * 0.36).clamp(0.24, 0.38);
+                        let seat_y = (gpu.body_min_y + body_lift + gpu.body_size[1] * 0.56).clamp(0.56, 0.88);
+                        let seat_z = gpu.body_size[2] * 0.04;
+                        let dm_mat = body_xform
+                            .mul(Mat4::translation([seat_x, seat_y, seat_z]))
+                            .mul(Mat4::rotation_y((-inst.steer_rad * 0.45).clamp(-0.35, 0.35)))
+                            .mul(Mat4::rotation_z(inst.driver_lean.clamp(-0.18, 0.18)));
+                        draw_gpu_mesh(&mut pass, pipes, dm, dm_mat, shading, None, None, 1, true, &mut stats);
+                    }
+                }
             }
 
             // Sky at z = 1.0 (LEQUAL_READ): Early-Z skips ~65% of screen pixels already covered.

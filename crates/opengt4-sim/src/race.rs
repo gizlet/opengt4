@@ -176,7 +176,7 @@ pub struct RaceEntry {
     pub is_player: bool,
 }
 
-pub const MAX_SKID_MARKS: usize = 180;
+pub const MAX_SKID_MARKS: usize = 240;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SkidMark {
@@ -209,6 +209,12 @@ pub struct SimParticle {
     pub life: f32,
     pub peak_alpha: f32,
     pub color: Vec4,
+    /// Downward gravitational acceleration (m/s^2); non-zero for metallic sparks.
+    pub gravity: f32,
+    /// Approximate road elevation beneath spawn point for crisp spark asphalt bounces.
+    pub floor_y: f32,
+    /// Render with additive glow (hot metal sparks) instead of alpha-blended smoke/spray.
+    pub additive: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -556,6 +562,13 @@ pub struct RaceSession {
     /// Multi-car 15 Hz replay buffer recorded automatically during every race.
     pub replay: ReplayRecording,
     replay_accum: f32,
+    /// Per-ribbon-point overhead roof coverage (`0.0` = open sky, `1.0` = inside tunnel),
+    /// derived purely from course world geometry.
+    pub tunnel_factors: Vec<f32>,
+    /// Smoothed tunnel coverage around the player's car (`0.0..=1.0`).
+    pub player_tunnel: f32,
+    /// Eye-adaptation exposure flash (`0.0..=0.40`) when bursting out of a tunnel into daylight.
+    pub tunnel_exposure: f32,
 }
 
 impl RaceSession {
@@ -720,7 +733,23 @@ impl RaceSession {
                 frames: Vec::with_capacity(1024),
             },
             replay_accum: 0.0,
+            tunnel_factors: Vec::new(),
+            player_tunnel: 0.0,
+            tunnel_exposure: 0.0,
         }
+    }
+
+    /// Attach geometry-detected per-ribbon tunnel factors (`0..=1`) and snap initial state.
+    pub fn set_tunnel_factors(&mut self, factors: Vec<f32>) {
+        self.tunnel_factors = factors;
+        if let Some(p) = self.racers.get(self.player_idx) {
+            if let Some((ri, _, _, _)) =
+                self.runway.project_onto_ribbon(p.state.pos[0], p.state.pos[2])
+            {
+                self.player_tunnel = self.tunnel_factors.get(ri).copied().unwrap_or(0.0);
+            }
+        }
+        self.tunnel_exposure = 0.0;
     }
 
     pub fn set_wear_fuel_enabled(&mut self, enabled: bool) {
@@ -1077,6 +1106,52 @@ impl RaceSession {
             if is_player {
                 events.player_impact = self.racers[i].state.last_impact;
                 events.player_shifted = self.racers[i].state.shifted_this_step;
+            }
+            // Wall-scrape incandescent metal spark bursts for any car scraping barriers at speed.
+            if !locked
+                && self.racers[i].state.last_impact > 0.14
+                && self.racers[i].state.speed_mps > 7.0
+                && self.particles.len() < self.max_particles.max(32)
+            {
+                let st_i = self.racers[i].state;
+                let fwd_i = st_i.forward();
+                let right_i = st_i.right();
+                let side_sign = if self.next_rand() > 0.5 { 1.0 } else { -1.0 };
+                let hw_i = self.racers[i].specs.half_track.clamp(0.7, 1.05);
+                let burst_n = (5 + (st_i.last_impact * 8.0) as usize).min(11);
+                let origin = [
+                    st_i.pos[0] + right_i[0] * (side_sign * hw_i) + fwd_i[0] * 0.4,
+                    st_i.pos[1] + 0.42,
+                    st_i.pos[2] + right_i[2] * (side_sign * hw_i) + fwd_i[2] * 0.4,
+                ];
+                let floor_y = st_i.pos[1] + 0.04;
+                for _ in 0..burst_n {
+                    let spread_x = (self.next_rand() - 0.5) * 6.5;
+                    let spread_z = (self.next_rand() - 0.5) * 6.5;
+                    let vy = 1.6 + self.next_rand() * 4.4;
+                    let life = 0.24 + self.next_rand() * 0.28;
+                    let cg = 0.70 + self.next_rand() * 0.34;
+                    let p_size = 0.10 + self.next_rand() * 0.045;
+                    self.particles.push(SimParticle {
+                        pos: origin,
+                        vel: [
+                            st_i.vel[0] * 0.42 - fwd_i[0] * 3.0 + spread_x,
+                            vy,
+                            st_i.vel[2] * 0.42 - fwd_i[2] * 3.0 + spread_z,
+                        ],
+                        size: p_size,
+                        grow: -0.14,
+                        age: 0.0,
+                        life,
+                        peak_alpha: 0.98,
+                        color: [1.65, cg, 0.22, 0.98],
+                        gravity: 16.0,
+                        floor_y,
+                        additive: true,
+                    });
+                }
+            }
+            if is_player {
                 // Optional wall-hit / corner-cut 5-second speed-cap penalty.
                 if !locked && self.penalties_enabled && self.penalty_cooldown <= 0.0 {
                     let hard_wall = self.racers[i].state.last_impact > 0.68;
@@ -1170,6 +1245,20 @@ impl RaceSession {
                 let tan = self.runway.ribbon[ri].tangent;
                 self.racers[i].wrong_way =
                     !locked && self.racers[i].state.speed_mps > 3.5 && dot(fwd, tan) < -0.35;
+                if is_player && !self.tunnel_factors.is_empty() {
+                    let target_t = self.tunnel_factors.get(ri).copied().unwrap_or(0.0);
+                    let prev_t = self.player_tunnel;
+                    let blend = 1.0 - (-dt * 4.5).exp();
+                    self.player_tunnel += (target_t - self.player_tunnel) * blend;
+                    if prev_t > 0.34 && target_t < 0.20 {
+                        let exit_delta = (prev_t - target_t).clamp(0.0, 1.0);
+                        self.tunnel_exposure = self.tunnel_exposure.max(exit_delta * 0.56).min(0.40);
+                    }
+                    self.tunnel_exposure *= (-dt * 2.1).exp();
+                    if self.tunnel_exposure < 0.004 {
+                        self.tunnel_exposure = 0.0;
+                    }
+                }
             }
 
             if !locked && !self.racers[i].finished {
@@ -1343,28 +1432,32 @@ impl RaceSession {
                         events.player_impact =
                             events.player_impact.max((-vn / 14.0).clamp(0.1, 1.0));
                     }
-                    // Spawn orange-gold metal scrape sparks on firm impacts.
-                    if -vn > 3.2 && self.particles.len() < 220 {
-                        let base_y = 0.5 * (pa[1] + pb[1]) + 0.55;
-                        for _ in 0..7 {
-                            let sx = (self.next_rand() - 0.5) * 9.0;
-                            let sy = 2.0 + self.next_rand() * 5.0;
-                            let sz = (self.next_rand() - 0.5) * 9.0;
-                            let life = 0.22 + self.next_rand() * 0.20;
-                            let cg = 0.72 + self.next_rand() * 0.24;
+                    // Spawn incandescent orange-gold metal scrape sparks on firm impacts.
+                    if -vn > 2.6 && self.particles.len() < 240 {
+                        let base_y = 0.5 * (pa[1] + pb[1]) + 0.52;
+                        let floor_y = 0.5 * (pa[1] + pb[1]) + 0.04;
+                        for _ in 0..9 {
+                            let sx = (self.next_rand() - 0.5) * 9.5;
+                            let sy = 2.2 + self.next_rand() * 5.2;
+                            let sz = (self.next_rand() - 0.5) * 9.5;
+                            let life = 0.24 + self.next_rand() * 0.24;
+                            let cg = 0.74 + self.next_rand() * 0.28;
                             self.particles.push(SimParticle {
                                 pos: [cx, base_y, cz],
                                 vel: [
-                                    sx + nx * 3.5,
+                                    sx + nx * 3.8,
                                     sy,
-                                    sz + nz * 3.5,
+                                    sz + nz * 3.8,
                                 ],
-                                size: 0.09,
+                                size: 0.11,
                                 grow: -0.14,
                                 age: 0.0,
                                 life,
-                                peak_alpha: 0.96,
-                                color: [1.0, cg, 0.18, 0.96],
+                                peak_alpha: 0.98,
+                                color: [1.75, cg, 0.24, 0.98],
+                                gravity: 16.0,
+                                floor_y,
+                                additive: true,
                             });
                         }
                     }
@@ -1462,13 +1555,22 @@ impl RaceSession {
     fn update_particles(&mut self, dt: f32, locked: bool) {
         for p in &mut self.particles {
             p.age += dt;
+            if p.gravity > 0.0 {
+                p.vel[1] -= p.gravity * dt;
+            }
             p.pos = add(p.pos, scale_v3(p.vel, dt));
-            p.size += p.grow * dt;
-            let drag = (-dt * 2.4).exp();
+            if p.gravity > 0.0 && p.pos[1] < p.floor_y {
+                p.pos[1] = p.floor_y;
+                p.vel[1] = p.vel[1].abs() * 0.42;
+                p.vel[0] *= 0.80;
+                p.vel[2] *= 0.80;
+            }
+            p.size = (p.size + p.grow * dt).max(0.025);
+            let drag = (-dt * if p.additive { 1.35 } else { 2.4 }).exp();
             p.vel[0] *= drag;
             p.vel[2] *= drag;
             let t = (p.age / p.life.max(0.01)).clamp(0.0, 1.0);
-            let fade_in = (t / 0.12).min(1.0);
+            let fade_in = if p.additive { 1.0 } else { (t / 0.12).min(1.0) };
             let fade_out = (1.0 - t) * (1.0 - t);
             p.color[3] = p.peak_alpha * fade_in * fade_out;
         }
@@ -1494,9 +1596,12 @@ impl RaceSession {
                 && st.on_ground
                 && st.surface == SurfaceKind::Asphalt
                 && st.speed_mps > 6.0
-                && (st.tire_slip > 0.24 || (st.braking && st.speed_mps > 14.0 && !st.abs_enabled));
+                && (st.tire_slip > 0.18
+                    || (st.braking
+                        && st.speed_mps > 13.0
+                        && (st.tire_slip > 0.10 || !st.abs_enabled)));
             if skid_now {
-                let y = st.pos[1] + 0.024;
+                let y = st.pos[1] + 0.032;
                 let cur_l = [
                     st.pos[0] - fwd[0] * rz - right[0] * ht,
                     y,
@@ -1510,9 +1615,9 @@ impl RaceSession {
                 if let Some([pl, pr]) = self.racers[i].prev_skid_rear {
                     let step_d = length([cur_l[0] - pl[0], 0.0, cur_l[2] - pl[2]]);
                     if (0.55..=4.5).contains(&step_d) {
-                        let hw = 0.135f32;
+                        let hw = 0.145f32;
                         let peak_alpha =
-                            (0.28 + (st.tire_slip - 0.24).max(0.14) * 0.55).clamp(0.28, 0.58);
+                            (0.36 + (st.tire_slip - 0.16).max(0.14) * 0.62).clamp(0.36, 0.68);
                         for &(a, b) in &[(pl, cur_l), (pr, cur_r)] {
                             let seg = [b[0] - a[0], 0.0, b[2] - a[2]];
                             let sl = length(seg).max(1e-3);
@@ -1530,7 +1635,7 @@ impl RaceSession {
                             self.skidmarks.push_back(SkidMark {
                                 p: quad,
                                 age: 0.0,
-                                life: 12.0,
+                                life: 18.0,
                                 peak_alpha,
                             });
                         }
@@ -1601,6 +1706,9 @@ impl RaceSession {
                         life,
                         peak_alpha,
                         color: [rgb[0], rgb[1], rgb[2], 0.0],
+                        gravity: 0.0,
+                        floor_y: st.pos[1],
+                        additive: false,
                     });
                 }
             }
@@ -1956,5 +2064,60 @@ mod tests {
             resolve_obb_2d([0.0, 0.0], 0.0, 0.9, 2.2, [1.5, 0.0], 0.0, 0.9, 2.2).expect("hit");
         assert!((n[0] - 1.0).abs() < 1e-4 && n[1].abs() < 1e-4);
         assert!((depth - 0.3).abs() < 1e-3, "depth={depth}");
+    }
+
+    #[test]
+    fn spark_gravity_bounce_and_tunnel_exposure_transition() {
+        let runway = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+            min: [-200.0, 0.0, -200.0],
+            max: [200.0, 10.0, 200.0],
+        });
+        let specs = CarSpecs::derive("car_t", runway.bounds, Default::default());
+        let mut sess = RaceSession::new(
+            "trk".into(),
+            "Track".into(),
+            runway,
+            RaceMode::FreeRun,
+            AiDifficulty::Normal,
+            3,
+            vec![RaceEntry {
+                car_id: "pl".into(),
+                display_name: "PL".into(),
+                paint_index: 0,
+                gpu_slot: 0,
+                specs,
+                is_player: true,
+            }],
+            true,
+            true,
+            true,
+            true,
+        );
+        let n = sess.runway.ribbon.len();
+        let mut factors = vec![0.0; n];
+        for f in factors.iter_mut().take(n / 2) {
+            *f = 1.0;
+        }
+        sess.set_tunnel_factors(factors);
+        sess.player_tunnel = 0.85;
+        sess.particles.push(SimParticle {
+            pos: [0.0, 0.35, 0.0],
+            vel: [2.0, -4.0, 0.0],
+            size: 0.11,
+            grow: -0.1,
+            age: 0.0,
+            life: 0.5,
+            peak_alpha: 1.0,
+            color: [1.6, 0.9, 0.2, 1.0],
+            gravity: 16.0,
+            floor_y: 0.05,
+            additive: true,
+        });
+        for _ in 0..10 {
+            sess.update_particles(1.0 / 60.0, false);
+        }
+        assert!(!sess.particles.is_empty());
+        assert!(sess.particles[0].pos[1] >= 0.05);
+        assert!(sess.particles[0].additive);
     }
 }

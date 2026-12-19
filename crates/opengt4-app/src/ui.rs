@@ -583,11 +583,12 @@ pub fn draw_race_hud_ex(
         }
     }
 
-    // Crisp metallic border around the live rearview mirror PIP when drawn.
+    // Crisp GT4 smoked-chrome beveled frame around the live rearview mirror PIP when drawn.
     if let Some((mx, my, mw, mh)) = extras.mirror_rect {
         let (fx, fy, fw_m, fh_m) = (mx as f32, my as f32, mw as f32, mh as f32);
-        hud.rect_outline(fx - 2.0, fy - 2.0, fw_m + 4.0, fh_m + 4.0, 2.0, [0.12, 0.16, 0.24, 0.95]);
-        hud.rect_outline(fx - 0.5, fy - 0.5, fw_m + 1.0, fh_m + 1.0, 1.0, [0.58, 0.70, 0.86, 0.78]);
+        hud.rect_outline(fx - 3.0, fy - 3.0, fw_m + 6.0, fh_m + 6.0, 2.5, [0.05, 0.07, 0.12, 0.94]);
+        hud.rect_outline(fx - 1.0, fy - 1.0, fw_m + 2.0, fh_m + 2.0, 1.2, [0.64, 0.76, 0.90, 0.84]);
+        hud.rect(fx, fy, fw_m, 2.0, [0.85, 0.92, 1.0, 0.24]);
     }
 
     if extras.hide_hud && race.phase == RacePhase::Racing {

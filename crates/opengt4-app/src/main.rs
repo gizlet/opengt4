@@ -1106,6 +1106,8 @@ fn build_race_session(
         .ok()
         .and_then(|b| parse_gtrc_track(&b).ok());
     session.set_start_cam(start_cam);
+    let tunnel_factors = renderer.compute_tunnel_factors(&session.runway.ribbon);
+    session.set_tunnel_factors(tunnel_factors);
     session.max_particles = if renderer.quality == QualityPreset::Handheld { 96 } else { 160 };
     Ok((session, handles))
 }
@@ -1450,9 +1452,7 @@ fn run_game(
         renderer.set_quality(q);
     }
     if let Some(m) = save_data.mirror {
-        if renderer.quality != QualityPreset::Handheld {
-            renderer.mirror_enabled = m;
-        }
+        renderer.mirror_enabled = m;
     }
     if let Ok(drv_bytes) = source.read_file("character/driver.mdl") {
         if let Ok(drv_ms) = mdls::parse_mdls(&drv_bytes, true) {
@@ -1714,6 +1714,12 @@ fn run_game(
             Screen::Race(sess, handles) => {
                 let (cars, parts) = collect_race_render_ex(sess, handles, Some(&catalog.open_top_cars));
                 let cur_scale = renderer.render_scale;
+                renderer.tunnel_factor = sess.player_tunnel;
+                renderer.exposure_boost = if renderer.env.sky_mode <= 1 {
+                    sess.tunnel_exposure
+                } else {
+                    sess.tunnel_exposure * 0.25
+                };
                 let mirror_drawn = prepare_mirror_pose(&mut renderer, sess);
                 let view = sess.camera.view_matrix();
                 let proj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
@@ -3244,6 +3250,12 @@ fn run_game(
             Screen::Race(sess, handles) => {
                 let (cars, parts) = collect_race_render_ex(sess, handles, Some(&catalog.open_top_cars));
                 let cur_scale = renderer.render_scale;
+                renderer.tunnel_factor = sess.player_tunnel;
+                renderer.exposure_boost = if renderer.env.sky_mode <= 1 {
+                    sess.tunnel_exposure
+                } else {
+                    sess.tunnel_exposure * 0.25
+                };
                 let mirror_drawn = prepare_mirror_pose(&mut renderer, sess);
                 let view = sess.camera.view_matrix();
                 let proj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
@@ -3308,6 +3320,8 @@ fn run_game(
             }
             Screen::Replay(rep) => {
                 renderer.mirror_pose = None;
+                renderer.tunnel_factor = 0.0;
+                renderer.exposure_boost = 0.0;
                 let frame = rep.player.recording.sample_at(rep.player.cursor_t);
                 if let Some(fr) = frame {
                     let tc = rep.player.target_car.min(fr.cars.len().saturating_sub(1));
@@ -3512,8 +3526,15 @@ fn project_sun_screen(
 }
 
 fn prepare_mirror_pose(renderer: &mut Renderer, sess: &RaceSession) -> bool {
+    let cam_wants_mirror = if renderer.quality == QualityPreset::Handheld {
+        // On handheld GPUs, auto-show the 160x48 alternating-frame rearview mirror in
+        // Bumper/Hood views (matching PS2 GT4) while keeping Chase view unobstructed & fast.
+        matches!(sess.camera.mode, RaceCameraMode::Bumper | RaceCameraMode::Hood)
+    } else {
+        true
+    };
     let show = renderer.mirror_enabled
-        && renderer.quality != QualityPreset::Handheld
+        && cam_wants_mirror
         && !sess.camera.look_back
         && sess.phase == RacePhase::Racing;
     if show {
@@ -3595,6 +3616,7 @@ fn collect_race_render_ex(
                 size: 0.0,
                 color: [0.04, 0.04, 0.05, a],
                 flat_quad: Some(sk.p),
+                additive: false,
             });
         }
     }
@@ -3604,6 +3626,7 @@ fn collect_race_render_ex(
             size: p.size,
             color: p.color,
             flat_quad: None,
+            additive: p.additive,
         });
     }
     (cars, parts)
@@ -5249,6 +5272,12 @@ fn run_p4_shot(
     sess.bspec_order = None;
     // Capture live driving VFX frame (wet spray on wet courses or tire smoke on dry).
     {
+        renderer.tunnel_factor = sess.player_tunnel;
+        renderer.exposure_boost = if renderer.env.sky_mode <= 1 {
+            sess.tunnel_exposure
+        } else {
+            sess.tunnel_exposure * 0.25
+        };
         let (rcars, parts) = collect_race_render_ex(&sess, &handles, Some(&catalog.open_top_cars));
         let rview = sess.camera.view_matrix();
         let rproj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
@@ -5264,7 +5293,42 @@ fn run_p4_shot(
         renderer.render_race_to_ppm(w, h, rview, rproj, sess.camera.eye, &rcars, &parts, false, &out, |hud| {
             draw_race_hud_ex(hud, w, h, &sess, 0, true, None, cur_scale, zh, &vfx_extras);
         })?;
-        println!("Saved {} (particles={})", out.display(), parts.len());
+        println!(
+            "Saved {} (particles={}, tunnel={:.2}, skids={})",
+            out.display(),
+            parts.len(),
+            sess.player_tunnel,
+            sess.skidmarks.len()
+        );
+    }
+    // 2b. Bumper-camera live rearview mirror capture (works on Handheld via 160x48 alternating RT).
+    {
+        let prev_mode = sess.camera.mode;
+        sess.camera.mode = RaceCameraMode::Bumper;
+        let ps = sess.player().state;
+        sess.camera.snap_to(&ps);
+        let mirror_drawn = prepare_mirror_pose(&mut renderer, &sess);
+        let (rcars, parts) = collect_race_render_ex(&sess, &handles, Some(&catalog.open_top_cars));
+        let rview = sess.camera.view_matrix();
+        let rproj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
+        let m_extras = HudExtras {
+            mirror_on: renderer.mirror_enabled,
+            mirror_rect: mirror_drawn.then(|| mirror_rect_px(w, h)),
+            sun_screen: if renderer.env.sky_mode <= 1 && renderer.env.sun_intensity > 0.1 {
+                project_sun_screen(rview, rproj, sess.camera.eye, renderer.env.sun_dir, w, h)
+            } else {
+                None
+            },
+            ..extras
+        };
+        let out = out_dir.join(format!("p4_mirror_{course_id}_{w}x{h}_{tag}.ppm"));
+        renderer.render_race_to_ppm(w, h, rview, rproj, sess.camera.eye, &rcars, &parts, false, &out, |hud| {
+            draw_race_hud_ex(hud, w, h, &sess, 0, true, None, cur_scale, zh, &m_extras);
+        })?;
+        println!("Saved {} (mirror_drawn={mirror_drawn})", out.display());
+        sess.camera.mode = prev_mode;
+        sess.camera.snap_to(&ps);
+        renderer.mirror_pose = None;
     }
 
     // 3. Interactive Pit Strategy Popup (tire compound + fuel top-up selector).

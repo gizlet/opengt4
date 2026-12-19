@@ -15,6 +15,7 @@ pub mod mdls;
 pub mod mot1;
 pub mod mpeg2;
 pub mod pss;
+pub mod rep4;
 pub mod rofs;
 pub mod runway;
 pub mod specdb;

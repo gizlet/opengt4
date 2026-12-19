@@ -8,9 +8,9 @@ use opengt4_formats::runway::{SurfaceKind, TrackCondition};
 use opengt4_formats::AssetSource;
 use opengt4_gfx::gfx::TextureId;
 use opengt4_gfx::{Hud2D, Renderer};
-use opengt4_sim::physics::CarSpecs;
+use opengt4_sim::physics::{CarSpecs, TireCompound};
 use opengt4_sim::race::{
-    format_lap_time, ordinal, AiDifficulty, RaceMode, RacePhase, RaceSession,
+    format_lap_time, ordinal, AiDifficulty, RaceMode, RacePhase, RaceSession, PIT_FUEL_FRACS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -699,8 +699,22 @@ pub fn draw_race_hud_ex(
         }
     }
 
-    // Active penalty & pit-request status pills top-center.
-    if st.penalty_timer > 0.0 && race.phase == RacePhase::Racing {
+    // Active penalty, pit-service & pit-request status pills top-center.
+    if race.pit_menu.service_timer > 0.0 && race.phase == RacePhase::Racing {
+        let py = if extras.mirror_rect.is_some() { 94.0 * s } else { 18.0 * s };
+        let pw = 216.0 * s;
+        let px = (fw - pw) * 0.5;
+        let prog = (1.0 - race.pit_menu.service_timer / 2.4).clamp(0.0, 1.0);
+        hud.rect(px, py, pw, 28.0 * s, [0.06, 0.24, 0.44, 0.92]);
+        hud.rect(px + 2.0, py + 23.0 * s, (pw - 4.0) * prog, 3.0 * s, [0.36, 0.96, 0.56, 0.98]);
+        hud.rect_outline(px, py, pw, 28.0 * s, 1.4, [0.46, 0.84, 1.0, 0.95]);
+        let txt = format!(
+            "{} {:.1}s",
+            tr(zh, "PIT SERVICE", "进站维修中"),
+            race.pit_menu.service_timer
+        );
+        hud.text_center(&txt, fw * 0.5, py + 6.0 * s, 1.45 * s, [0.94, 0.98, 1.0, 1.0]);
+    } else if st.penalty_timer > 0.0 && race.phase == RacePhase::Racing {
         let py = if extras.mirror_rect.is_some() { 94.0 * s } else { 18.0 * s };
         let pw = 176.0 * s;
         let px = (fw - pw) * 0.5;
@@ -934,6 +948,24 @@ pub fn draw_race_hud_ex(
         if (1..=3).contains(&ci) {
             hud.race_num_center(5, &ci.to_string(), lx, ly + 42.0 * s, 68.0 * s, [1.0, 0.96, 0.86, 1.0]);
         }
+        // Broadcast Starting Grid card during the pre-race grid flyover.
+        if race.countdown > 0.55 {
+            let gw = (290.0 * s).min(fw * 0.48);
+            let gh = 68.0 * s;
+            let gx = 18.0 * s;
+            let gy = (cl_y - gh - 14.0 * s).max(110.0 * s);
+            hud.rect(gx, gy, gw, gh, [0.03, 0.06, 0.12, 0.86]);
+            hud.rect(gx, gy, 5.0 * s, gh, [0.98, 0.72, 0.16, 1.0]);
+            hud.rect_outline(gx, gy, gw, gh, 1.3, [0.32, 0.58, 0.92, 0.72]);
+            let hdr = if zh {
+                format!("发车格  P{}/{}  ·  {} 圈", p.rank, race.racers.len().max(1), race.total_laps)
+            } else {
+                format!("STARTING GRID  P{}/{}  ·  {} LAPS", p.rank, race.racers.len().max(1), race.total_laps)
+            };
+            hud.text_shadow(&hud.truncate_text(&hdr, 1.24 * s, gw - 18.0 * s), gx + 12.0 * s, gy + 8.0 * s, 1.24 * s, [1.0, 0.86, 0.34, 1.0]);
+            hud.text_shadow(&hud.truncate_text(&race.course_name, 1.48 * s, gw - 18.0 * s), gx + 12.0 * s, gy + 26.0 * s, 1.48 * s, [1.0, 1.0, 1.0, 1.0]);
+            hud.text_shadow(&hud.truncate_text(&p.display_name, 1.18 * s, gw - 18.0 * s), gx + 12.0 * s, gy + 47.0 * s, 1.18 * s, [0.74, 0.86, 0.98, 0.95]);
+        }
     } else if race.banner_timer > 0.0 && !race.banner_text.is_empty() && race.phase == RacePhase::Racing {
         let (banner, col) = match race.banner_text.as_str() {
             "GO!" => (tr(zh, "GO!", "出发!").to_string(), [0.30, 0.98, 0.48, 1.0]),
@@ -972,6 +1004,11 @@ pub fn draw_race_hud_ex(
     if p.wrong_way && race.phase == RacePhase::Racing {
         hud.rect(fw * 0.5 - 150.0 * s, fh * 0.16, 300.0 * s, 44.0 * s, [0.76, 0.10, 0.10, 0.88]);
         hud.text_center(tr(zh, "WRONG WAY!", "逆行!"), fw * 0.5, fh * 0.16 + 11.0 * s, 3.0 * s, [1.0, 1.0, 1.0, 1.0]);
+    }
+
+    // Interactive GT4 Pit Stop Strategy Popup (tire compound + fuel top-up).
+    if race.pit_menu.open {
+        draw_pit_menu_overlay(hud, fw, fh, s, race, zh);
     }
 
     // Pause menu overlay.
@@ -1287,6 +1324,128 @@ fn draw_minimap(hud: &mut Hud2D, x: f32, y: f32, size: f32, race: &RaceSession) 
         pp.0 - fx * 3.4 * ms - rx * 3.6 * ms,
         pp.1 - fz * 3.4 * ms - rz * 3.6 * ms,
         [1.0, 0.22, 0.18, 1.0],
+    );
+}
+
+/// Interactive GT4-style Pit Strategy Popup overlay (tire compound & fuel top-up selector).
+fn draw_pit_menu_overlay(
+    hud: &mut Hud2D,
+    fw: f32,
+    fh: f32,
+    s: f32,
+    race: &RaceSession,
+    zh: bool,
+) {
+    hud.rect(0.0, 0.0, fw, fh, [0.02, 0.04, 0.08, 0.56]);
+    let mw = (430.0 * s).min(fw - 28.0 * s);
+    let mh = 258.0 * s;
+    let mx = (fw - mw) * 0.5;
+    let my = (fh - mh) * 0.5;
+
+    hud.rect(mx, my, mw, mh, [0.04, 0.07, 0.14, 0.96]);
+    hud.rect(mx, my, mw, 4.0 * s, [0.18, 0.68, 1.0, 1.0]);
+    hud.rect_outline(mx, my, mw, mh, 1.6, [0.36, 0.66, 0.98, 0.88]);
+
+    let title = tr(zh, "PIT STRATEGY", "进站维修策略");
+    hud.text_shadow(title, mx + 18.0 * s, my + 14.0 * s, 2.05 * s, [1.0, 0.96, 0.84, 1.0]);
+
+    let p = race.player();
+    let avg_wear = p.state.tire_wear.iter().sum::<f32>() * 25.0;
+    let cur_fuel = (p.state.fuel * 100.0).round() as u32;
+    let status = if zh {
+        format!("当前胎耗 {:.0}%  |  油量 {}%", avg_wear, cur_fuel)
+    } else {
+        format!("TIRES {:.0}%  |  FUEL {}%", avg_wear, cur_fuel)
+    };
+    hud.text_right(&status, mx + mw - 18.0 * s, my + 18.0 * s, 1.24 * s, [0.76, 0.88, 1.0, 0.94]);
+
+    let sel_tire = TireCompound::from_index(race.pit_menu.tire_idx);
+    let grip_ratio = (sel_tire.grip_mul(p.state.surface) / 1.48).clamp(0.25, 1.0);
+    let dur_ratio = (1.0 - (sel_tire.wear_rate() - 0.55) / 1.50).clamp(0.20, 1.0);
+    let fuel_idx = (race.pit_menu.fuel_idx as usize).min(3);
+    let fuel_add = PIT_FUEL_FRACS[fuel_idx];
+    let target_fuel = (p.state.fuel + fuel_add).clamp(p.state.fuel, 1.0);
+    let fuel_label = match (fuel_idx, zh) {
+        (0, false) => "NO FUEL (+0%)",
+        (0, true) => "不加油 (+0%)",
+        (1, false) => "SPLASH (+25%)",
+        (1, true) => "少量加油 (+25%)",
+        (2, false) => "HALF TANK (+50%)",
+        (2, true) => "半箱加油 (+50%)",
+        (_, false) => "FULL TANK (100%)",
+        (_, true) => "加满油箱 (100%)",
+    };
+
+    let row_y0 = my + 56.0 * s;
+    let row_h = 54.0 * s;
+    let row_gap = 10.0 * s;
+
+    // Row 0: Tire compound
+    for row in 0..3usize {
+        let ry = row_y0 + row as f32 * (row_h + row_gap);
+        let rh = if row == 2 { 40.0 * s } else { row_h };
+        let sel = race.pit_menu.row == row;
+        let bg = if row == 2 {
+            if sel { [0.14, 0.56, 0.30, 0.96] } else { [0.08, 0.24, 0.16, 0.88] }
+        } else if sel {
+            [0.14, 0.34, 0.62, 0.95]
+        } else {
+            [0.06, 0.10, 0.18, 0.86]
+        };
+        hud.rect(mx + 14.0 * s, ry, mw - 28.0 * s, rh, bg);
+        hud.rect_outline(
+            mx + 14.0 * s,
+            ry,
+            mw - 28.0 * s,
+            rh,
+            if sel { 2.0 } else { 1.1 },
+            if sel { [1.0, 0.90, 0.36, 1.0] } else { [0.28, 0.44, 0.68, 0.65] },
+        );
+        match row {
+            0 => {
+                hud.text_shadow(tr(zh, "TIRE COMPOUND", "更换轮胎配方"), mx + 24.0 * s, ry + 8.0 * s, 1.24 * s, [0.78, 0.88, 1.0, 0.94]);
+                let val = format!("< {} >", sel_tire.label(zh));
+                hud.text_right(&val, mx + mw - 24.0 * s, ry + 8.0 * s, 1.48 * s, [1.0, 0.96, 0.78, 1.0]);
+                // Grip & Durability mini-bars.
+                let bx = mx + 24.0 * s;
+                let bw = (mw - 68.0 * s) * 0.44;
+                let lbl_w = 46.0 * s;
+                hud.text_shadow(tr(zh, "GRIP", "抓地"), bx, ry + 32.0 * s, 1.05 * s, [0.76, 0.92, 0.82, 0.92]);
+                hud.rect(bx + lbl_w, ry + 34.0 * s, bw - lbl_w, 8.0 * s, [0.10, 0.14, 0.22, 0.92]);
+                hud.rect(bx + lbl_w, ry + 34.0 * s, (bw - lbl_w) * grip_ratio, 8.0 * s, [0.28, 0.92, 0.56, 0.96]);
+                let dx = bx + bw + 14.0 * s;
+                hud.text_shadow(tr(zh, "LIFE", "耐久"), dx, ry + 32.0 * s, 1.05 * s, [0.80, 0.88, 1.0, 0.92]);
+                hud.rect(dx + lbl_w, ry + 34.0 * s, bw - lbl_w, 8.0 * s, [0.10, 0.14, 0.22, 0.92]);
+                hud.rect(dx + lbl_w, ry + 34.0 * s, (bw - lbl_w) * dur_ratio, 8.0 * s, [0.26, 0.72, 1.0, 0.96]);
+            }
+            1 => {
+                hud.text_shadow(tr(zh, "FUEL TOP-UP", "进站加油量"), mx + 24.0 * s, ry + 8.0 * s, 1.24 * s, [0.78, 0.88, 1.0, 0.94]);
+                let val = format!("< {fuel_label} >");
+                hud.text_right(&val, mx + mw - 24.0 * s, ry + 8.0 * s, 1.42 * s, [1.0, 0.88, 0.34, 1.0]);
+                let fx = mx + 24.0 * s;
+                let fw_bar = mw - 48.0 * s;
+                hud.rect(fx, ry + 34.0 * s, fw_bar, 9.0 * s, [0.10, 0.14, 0.22, 0.92]);
+                hud.rect(fx, ry + 34.0 * s, fw_bar * target_fuel, 9.0 * s, [1.0, 0.76, 0.20, 0.95]);
+                hud.rect(fx, ry + 34.0 * s, fw_bar * p.state.fuel.clamp(0.0, 1.0), 9.0 * s, [0.34, 0.84, 0.98, 0.95]);
+            }
+            _ => {
+                let lbl = tr(zh, "CONFIRM PIT SERVICE  (2.4s)", "确认开始进站作业 (2.4秒)");
+                hud.text_center(lbl, mx + mw * 0.5, ry + 11.0 * s, 1.52 * s, [1.0, 1.0, 1.0, 1.0]);
+            }
+        }
+    }
+
+    let hint = tr(
+        zh,
+        "UP/DN: ROW   L/R: SET   A/ENTER: OK   B/ESC: CANCEL",
+        "上下: 切换   左右: 调整   A/回车: 确认   B/ESC: 取消",
+    );
+    hud.text_center(
+        &hud.truncate_text(hint, 1.06 * s, mw - 18.0 * s),
+        mx + mw * 0.5,
+        my + mh - 20.0 * s,
+        1.06 * s,
+        [0.74, 0.84, 0.96, 0.90],
     );
 }
 

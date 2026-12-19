@@ -2268,14 +2268,15 @@ fn run_game(
                         }
                     }
                     let mut moved = false;
-                    if g_in.up {
-                        moved = map_state.navigate_dir(&world_map, 0.0, -1.0, vw);
-                    } else if g_in.down {
-                        moved = map_state.navigate_dir(&world_map, 0.0, 1.0, vw);
-                    } else if g_in.left {
-                        moved = map_state.navigate_dir(&world_map, -1.0, 0.0, vw);
-                    } else if g_in.right {
-                        moved = map_state.navigate_dir(&world_map, 1.0, 0.0, vw);
+                    let dx_nav = (if g_in.right { 1.0f32 } else { 0.0 }) - (if g_in.left { 1.0f32 } else { 0.0 });
+                    let dy_nav = (if g_in.down { 1.0f32 } else { 0.0 }) - (if g_in.up { 1.0f32 } else { 0.0 });
+                    if dx_nav != 0.0 || dy_nav != 0.0 {
+                        moved = map_state.navigate_dir(&world_map, dx_nav, dy_nav, vw);
+                    } else if has_pad {
+                        let (ax, ay) = pad_frame.mapped.sticks[0];
+                        if ax.abs() > 0.16 || ay.abs() > 0.16 {
+                            moved = map_state.move_cursor_analog(&world_map, ax, ay, dt, vw);
+                        }
                     }
                     if moved {
                         mixer.trigger(SfxEvent::UiMove);
@@ -2665,6 +2666,9 @@ fn run_game(
                                                 } else {
                                                     format!("M{:02} P{rank} — FINISH P1 TO CLEAR", mission.number)
                                                 }
+                                            }
+                                            CareerRaceKind::TrackDay => {
+                                                if zh { "赛道日练习完成" } else { "TRACK DAY COMPLETE" }.to_string()
                                             }
                                         };
                                         save_data.career = Some(career.clone());

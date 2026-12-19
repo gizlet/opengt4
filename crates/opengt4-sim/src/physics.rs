@@ -248,6 +248,12 @@ pub struct CarSpecs {
     pub torque_curve_len: u8,
     /// True when populated from decoded `SpecDB` tables rather than geometry fallback.
     pub from_db: bool,
+    /// True when vehicle has turbocharger or supercharger (stock or tuned).
+    pub is_forced_induction: bool,
+    /// True when vehicle uses a supercharger (linear belt-driven whine vs turbo spool lag).
+    pub is_supercharged: bool,
+    /// True when equipped with a racing straight-cut transmission or race-spec drivetrain.
+    pub is_straight_cut: bool,
 }
 
 impl Default for CarSpecs {
@@ -284,6 +290,9 @@ impl Default for CarSpecs {
             torque_curve: [(0.0, 0.0); MAX_TORQUE_POINTS],
             torque_curve_len: 0,
             from_db: false,
+            is_forced_induction: false,
+            is_supercharged: false,
+            is_straight_cut: false,
         }
     }
 }
@@ -368,6 +377,13 @@ impl CarSpecs {
         s.nos_boost_n = setup.nos_boost_n.clamp(0.0, 6500.0);
         s.tire_compound = setup.tire_compound;
         s.wear_fuel_enabled = setup.wear_fuel_enabled;
+        if setup.is_turbo {
+            s.is_forced_induction = true;
+            s.is_supercharged = false;
+        }
+        if setup.power_mul > 1.32 || s.peak_power_kw > 320.0 {
+            s.is_straight_cut = true;
+        }
         s
     }
 
@@ -479,6 +495,11 @@ impl CarSpecs {
         let frontal = (sz[0].clamp(1.3, 2.2) * sz[1].clamp(0.95, 2.0) * 0.78).clamp(1.4, 3.4);
         let cd = (0.36 - tier_t * 0.06).clamp(0.28, 0.48);
         s.drag_area = (frontal * cd).clamp(0.48, 1.15);
+        let asp_up = rec.aspiration.to_ascii_uppercase();
+        s.is_supercharged = asp_up.contains("SC") || asp_up.contains("SUPER");
+        s.is_forced_induction =
+            s.is_supercharged || asp_up.contains("TURBO") || asp_up == "TB" || asp_up == "TT";
+        s.is_straight_cut = s.peak_power_kw > 340.0 && s.mass_kg < 1260.0;
         s.max_brake_n = s.mass_kg * (13.8 + tier_t * 5.2);
         s
     }
@@ -587,7 +608,10 @@ pub struct CarState {
     pub surface: SurfaceKind,
     pub on_ground: bool,
     pub braking: bool,
+    pub brake_applied: f32,
     pub throttle_applied: f32,
+    /// Inertia-lagged manifold boost pressure in bar (`-0.55..+1.35` on forced-induction cars).
+    pub boost_bar: f32,
     pub last_impact: f32,
     pub shifted_this_step: bool,
     pub off_track_timer: f32,
@@ -639,7 +663,9 @@ impl CarState {
             surface: SurfaceKind::Asphalt,
             on_ground: true,
             braking: false,
+            brake_applied: 0.0,
             throttle_applied: 0.0,
+            boost_bar: -0.45,
             last_impact: 0.0,
             shifted_this_step: false,
             off_track_timer: 0.0,
@@ -1319,7 +1345,29 @@ impl CarState {
             self.afterfire_timer = self.afterfire_timer.max(0.14);
         }
         self.braking = brake > 0.12 || input.handbrake;
+        self.brake_applied = brake.max(if input.handbrake { 0.75 } else { 0.0 }).clamp(0.0, 1.0);
         self.throttle_applied = throttle;
+        // Inertia-lagged boost pressure model (instant belt-driven response on superchargers,
+        // realistic spool build & vacuum blow-off drop on turbochargers).
+        let rpm_norm = ((self.rpm - specs.idle_rpm) / (specs.redline_rpm - specs.idle_rpm).max(1000.0)).clamp(0.0, 1.1);
+        let target_boost = if specs.is_forced_induction {
+            if specs.is_supercharged {
+                -0.30 + throttle * (0.35 + rpm_norm * 0.95)
+            } else {
+                let spool_rpm = ((rpm_norm - 0.22) / 0.58).clamp(0.0, 1.0);
+                -0.50 + throttle * (0.25 + spool_rpm * spool_rpm * 1.55)
+            }
+        } else {
+            -0.55 + throttle * 0.55
+        };
+        let spool_rate = if specs.is_supercharged {
+            16.0
+        } else if target_boost > self.boost_bar {
+            4.2
+        } else {
+            11.5
+        };
+        self.boost_bar += (target_boost - self.boost_bar) * (dt * spool_rate).min(1.0);
 
         // Per-corner tire thermal model & optional endurance wear / fuel consumption.
         let ambient = match self.surface {

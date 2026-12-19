@@ -9,9 +9,9 @@ use opengt4_formats::specdb::{
 };
 use opengt4_gfx::sdl::*;
 use opengt4_sim::career::{
-    dealership_price_cr, format_credits, resolve_part_offer, tire_price_cr, used_car_lot,
-    CareerState, PartSlot, UsedCarOffer, CHASSIS_PRICE_CR, OIL_PRICE_CR, REPAINT_PRICE_CR,
-    WASH_PRICE_CR, WING_PRICE_CR,
+    classify_course_category, dealership_price_cr, format_credits, resolve_part_offer,
+    tire_price_cr, used_car_lot, CareerState, CourseCategory, PartSlot, UsedCarOffer,
+    CHASSIS_PRICE_CR, OIL_PRICE_CR, REPAINT_PRICE_CR, WASH_PRICE_CR, WING_PRICE_CR,
 };
 use opengt4_sim::physics::{CarSpecs, TireCompound, TuningSetup};
 use opengt4_sim::race::{AiDifficulty, RaceMode};
@@ -249,6 +249,7 @@ pub enum CareerRaceKind {
     Event { event: RaceEventRecord, bspec: bool },
     License { test: LicenseTestRecord },
     Mission { mission: MissionRecord },
+    TrackDay,
 }
 
 #[derive(Debug, Clone)]
@@ -298,9 +299,11 @@ pub struct GtModeController {
     pub listening_bind: Option<usize>,
     pub toast: Option<(String, bool, f32)>,
     used_week: u32,
+    used_lot_tab: usize,
     used_cache: Vec<UsedCarOffer>,
     makers: Vec<String>,
     pub replays_cache: Vec<ReplaySummary>,
+    pub cursor_row_smooth: f32,
 }
 
 impl GtModeController {
@@ -328,9 +331,11 @@ impl GtModeController {
             listening_bind: None,
             toast: None,
             used_week,
+            used_lot_tab: 0,
             used_cache,
             makers,
             replays_cache: Vec::new(),
+            cursor_row_smooth: 0.0,
         };
         if career.garage.is_empty() {
             ctrl.set_toast("Buy your first car at Used Cars (10,000 Cr)!", false);
@@ -349,14 +354,34 @@ impl GtModeController {
                 self.toast = None;
             }
         }
+        let target = self.sel as f32;
+        if (self.cursor_row_smooth - target).abs() > 14.0 {
+            self.cursor_row_smooth = target;
+        } else {
+            let a = (1.0 - (-dt * 22.0).exp()).clamp(0.0, 1.0);
+            self.cursor_row_smooth += (target - self.cursor_row_smooth) * a;
+        }
     }
 
     pub fn refresh_used(&mut self, day: u32, db: Option<&SpecDatabase>, cars: &[String]) {
         let w = day / 7;
-        if w != self.used_week || self.used_cache.is_empty() {
+        let lot = if self.page == GtSubPage::UsedCars { self.tab % 3 } else { self.used_lot_tab };
+        if w != self.used_week || lot != self.used_lot_tab || self.used_cache.is_empty() {
             self.used_week = w;
-            self.used_cache = used_car_lot(day, db, cars);
+            self.used_lot_tab = lot;
+            self.used_cache = used_car_lot(day.saturating_add((lot as u32) * 49), db, cars);
         }
+    }
+
+    fn trackday_courses(&self, courses: &[String]) -> Vec<String> {
+        let cat = match self.tab % 5 {
+            1 => CourseCategory::Real,
+            2 => CourseCategory::City,
+            3 => CourseCategory::DirtSnow,
+            4 => CourseCategory::Wet,
+            _ => CourseCategory::All,
+        };
+        courses.iter().filter(|c| cat.matches(c)).cloned().collect()
     }
 
     pub fn refresh_replays(&mut self, dir: Option<&Path>) {
@@ -412,6 +437,8 @@ impl GtModeController {
                         }
                     }
                     GtSubPage::UsedCars => {
+                        self.used_lot_tab = self.tab % 3;
+                        self.used_cache = used_car_lot(career.day.saturating_add((self.used_lot_tab as u32) * 49), db, cars);
                         if let Some(o) = self.used_cache.first() {
                             return GtAction::PreviewCar(o.car_id.clone(), o.paint_idx as usize);
                         }
@@ -518,6 +545,10 @@ impl GtModeController {
                     let m = db.missions.get(self.sel.min(db.missions.len().saturating_sub(1)))?;
                     courses.get((m.number as usize).saturating_sub(1) % courses.len().max(1)).cloned()
                 }
+            }
+            GtSubPage::TrackDay => {
+                let list = self.trackday_courses(courses);
+                list.get(self.sel).cloned()
             }
             _ => None,
         }
@@ -689,6 +720,21 @@ impl GtModeController {
                 }
             }
             GtSubPage::UsedCars => {
+                if inp.left || inp.tab_prev {
+                    self.tab = (self.tab + 2) % 3;
+                    self.sel = 0;
+                    self.refresh_used(career.day, db, cars);
+                    if let Some(o) = self.used_cache.first() {
+                        return GtAction::PreviewCar(o.car_id.clone(), o.paint_idx as usize);
+                    }
+                } else if inp.right || inp.tab_next {
+                    self.tab = (self.tab + 1) % 3;
+                    self.sel = 0;
+                    self.refresh_used(career.day, db, cars);
+                    if let Some(o) = self.used_cache.first() {
+                        return GtAction::PreviewCar(o.car_id.clone(), o.paint_idx as usize);
+                    }
+                }
                 let n = self.used_cache.len();
                 let prev = self.sel;
                 nav_list(&mut self.sel, n, inp.up, inp.down, step);
@@ -930,6 +976,41 @@ impl GtModeController {
                     }
                 }
             }
+            GtSubPage::TrackDay => {
+                if inp.left || inp.tab_prev {
+                    self.tab = (self.tab + 4) % 5;
+                    self.sel = 0;
+                } else if inp.right || inp.tab_next {
+                    self.tab = (self.tab + 1) % 5;
+                    self.sel = 0;
+                }
+                let list = self.trackday_courses(courses);
+                nav_list(&mut self.sel, list.len(), inp.up, inp.down, step);
+                if inp.confirm {
+                    if let Some(cid) = list.get(self.sel).cloned() {
+                        let (car_id, paint_idx, tuning) = match career.active() {
+                            Some(c) => {
+                                let rec = db.and_then(|d| d.car(&c.car_id));
+                                (c.car_id.clone(), c.paint_idx as usize, c.to_tuning_setup(rec, db))
+                            }
+                            None => (cars.first().cloned().unwrap_or_default(), 0, TuningSetup::default()),
+                        };
+                        if !car_id.is_empty() {
+                            return GtAction::Launch(GtLaunchRequest {
+                                car_id,
+                                paint_idx,
+                                course_id: cid,
+                                laps: 3,
+                                mode: RaceMode::FreeRun,
+                                difficulty: AiDifficulty::Normal,
+                                bspec: false,
+                                tuning,
+                                kind: CareerRaceKind::TrackDay,
+                            });
+                        }
+                    }
+                }
+            }
             GtSubPage::ReplayTheater => {
                 nav_list(&mut self.sel, self.replays_cache.len(), inp.up, inp.down, step);
                 if inp.confirm {
@@ -1106,6 +1187,12 @@ impl GtModeController {
                 (if zh { "新车展厅" } else { "DEALERSHIP" }, if zh { "上下: 选车  左右/L1R1: 切换品牌  A: 购买  B: 返回" } else { "U/D: CAR  L/R: MAKER  SHIFT: FAST  ENTER/A: BUY  ESC: BACK" })
             }
             GtSubPage::UsedCars => {
+                let lot_tabs = if zh {
+                    vec!["80s 经典车行".into(), "90s 展厅 I".into(), "90s 展厅 II".into()]
+                } else {
+                    vec!["HISTORIC 80s".into(), "LATE 90s I".into(), "LATE 90s II".into()]
+                };
+                tabs = Some(GtTabBar { labels: lot_tabs, active: self.tab % 3 });
                 for o in &self.used_cache {
                     let rec = db.and_then(|d| d.car(&o.car_id));
                     let ps = rec.map_or(0, |r| r.peak_ps);
@@ -1341,6 +1428,65 @@ impl GtModeController {
                 }
                 (if zh { "驾照与任务" } else { "LICENSES & MISSIONS" }, if zh { "左右: 驾照/任务  A: 开始挑战  B: 返回" } else { "L/R: TAB  ENTER/A: START  ESC: BACK" })
             }
+            GtSubPage::TrackDay => {
+                let cat_tabs = if zh {
+                    vec!["全部".into(), "真实赛道".into(), "街道赛".into(), "沙雪拉力".into(), "雨战".into()]
+                } else {
+                    vec!["ALL".into(), "CIRCUITS".into(), "CITY".into(), "DIRT/SNOW".into(), "WET".into()]
+                };
+                tabs = Some(GtTabBar { labels: cat_tabs, active: self.tab % 5 });
+                let list = self.trackday_courses(courses);
+                if list.is_empty() {
+                    let mut it = GtListItem::simple(
+                        if zh { "当前分类暂无已打包赛道" } else { "No packed courses in this category" },
+                        if zh { "请按左右切换分类，或使用 opengt4 pack 打包更多赛道" } else { "Switch category tab or pack more courses via opengt4 pack" },
+                        "—",
+                    );
+                    it.enabled = false;
+                    items.push(it);
+                } else {
+                    for cid in &list {
+                        let cname = db.map_or_else(|| cid.clone(), |d| d.course_name(cid, zh).to_string());
+                        let cat = classify_course_category(cid);
+                        let mut it = GtListItem::simple(
+                            cname,
+                            cid.clone(),
+                            cat.label(zh),
+                        );
+                        it.right_color = match cat {
+                            CourseCategory::Wet => cyn,
+                            CourseCategory::DirtSnow => gld,
+                            CourseCategory::City => [0.84, 0.72, 1.0, 1.0],
+                            _ => grn,
+                        };
+                        items.push(it);
+                    }
+                }
+                detail_title = if zh { "自由练习 / 赛道日" } else { "TRACK DAY / FREE RUN" }.to_string();
+                if let Some(cid) = list.get(self.sel.min(list.len().saturating_sub(1))) {
+                    detail_lines.push((
+                        if zh { "赛道" } else { "CIRCUIT" }.into(),
+                        db.map_or_else(|| cid.clone(), |d| d.course_name(cid, zh).to_string()),
+                        wht,
+                    ));
+                    detail_lines.push((
+                        if zh { "类型" } else { "TYPE" }.into(),
+                        classify_course_category(cid).label(zh).into(),
+                        cyn,
+                    ));
+                    detail_note = if zh {
+                        "使用当前生涯主力战车与调校进入无限制自由练车与计时测试。"
+                    } else {
+                        "Drive your active career car with full tuning setup in open Free Run track sessions."
+                    }
+                    .to_string();
+                }
+                show_contour = contour;
+                (
+                    if zh { "赛道巡礼 · 自由练车" } else { "WORLD CIRCUITS · FREE RUN" },
+                    if zh { "左右: 切换分类  A: 上赛道练车  B: 返回地图" } else { "L/R: CATEGORY  ENTER/A: DRIVE  ESC: BACK" },
+                )
+            }
             GtSubPage::ReplayTheater => {
                 if self.replays_cache.is_empty() {
                     let mut it = GtListItem::simple(
@@ -1448,6 +1594,7 @@ impl GtModeController {
             tabs,
             items,
             selected: clamped_sel,
+            cursor_row_smooth: self.cursor_row_smooth,
             detail_title,
             detail_lines,
             detail_note,

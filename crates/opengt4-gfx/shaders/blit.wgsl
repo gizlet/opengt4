@@ -41,9 +41,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         col = col + bloom * bloom_k;
     }
     if (blit.params.w > 0.5) {
-        // Photographic highlight roll-off + gentle PS2 broadcast contrast & saturation lift
-        // (computed once on the final output pixel instead of per overdrawn course fragment).
-        let mapped = col / (vec3<f32>(1.0) + col * 0.14);
+        // Photographic highlight roll-off + tunnel-exit eye-adaptation exposure gain +
+        // gentle PS2 broadcast contrast & saturation lift (computed once per output pixel).
+        let exp_col = col * blit.params.w;
+        let mapped = exp_col / (vec3<f32>(1.0) + exp_col * 0.14);
         let c = clamp(mapped * 1.08, vec3<f32>(0.0), vec3<f32>(1.0));
         let scurve = c * c * (vec3<f32>(3.0) - c * 2.0);
         let contrasted = mix(c, scurve, 0.14);

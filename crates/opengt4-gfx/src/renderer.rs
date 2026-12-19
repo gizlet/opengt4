@@ -14,6 +14,7 @@ use game_kit_gfx::{
 use game_kit_host::font::FontConfig;
 use opengt4_formats::math::{normalize, Aabb, Frustum, Mat4, Vec3, Vec4};
 use opengt4_formats::mdls::{CarAsset, CourseAsset, CourseEnv, SceneMesh, WheelPlacement};
+use opengt4_formats::runway::RibbonPoint;
 use opengt4_pack::bake::{
     bake_model_sets, bake_normalized_wheel, BakeOptions, BakedMesh, BakedTexture, BakedVertex,
 };
@@ -179,6 +180,8 @@ pub struct ParticleRender {
     /// When `Some`, emitted as a flat world-space quad (e.g. asphalt skidmark) instead of a
     /// camera-facing soft-disc billboard.
     pub flat_quad: Option<[Vec3; 4]>,
+    /// When `true`, renders in the additive glow batch (incandescent wall/car sparks).
+    pub additive: bool,
 }
 
 struct GpuDraw {
@@ -268,6 +271,7 @@ struct CourseGpu {
     sky_radius: f32,
     horizon: Option<GpuMesh>,
     vls_coords: Vec<[f32; 2]>,
+    roof_tris: Vec<([f32; 2], [f32; 2], [f32; 2], f32)>,
     radius: f32,
 }
 
@@ -459,7 +463,9 @@ pub struct Renderer {
     scale_rt: Option<(RenderTargetId, u32, u32)>,
     bloom_rt_a: Option<(RenderTargetId, u32, u32)>,
     bloom_rt_b: Option<(RenderTargetId, u32, u32)>,
-    mirror_rt: Option<RenderTargetId>,
+    mirror_rt: Option<(RenderTargetId, u32, u32)>,
+    mirror_frame_idx: u32,
+    mirror_valid: bool,
     /// Legacy single-scene viewer mesh.
     viewer_scene: Option<(GpuMesh, bool, f32)>,
     /// Active race world.
@@ -478,6 +484,10 @@ pub struct Renderer {
     pub mirror_enabled: bool,
     /// Optional rear-facing mirror camera `(eye, back_dir)` set per frame while racing.
     pub mirror_pose: Option<(Vec3, Vec3)>,
+    /// Live smoothed overhead tunnel coverage (`0.0..=1.0`) around the player car.
+    pub tunnel_factor: f32,
+    /// Live eye-adaptation exposure boost (`0.0..=0.45`) when bursting out of a tunnel.
+    pub exposure_boost: f32,
 }
 
 impl Renderer {
@@ -795,6 +805,8 @@ impl Renderer {
             bloom_rt_a: None,
             bloom_rt_b: None,
             mirror_rt: None,
+            mirror_frame_idx: 0,
+            mirror_valid: false,
             viewer_scene: None,
             course: None,
             cars: Vec::new(),
@@ -806,12 +818,15 @@ impl Renderer {
             draw_dist: default_draw_dist,
             env: EnvironmentStyle::default(),
             quality: default_quality,
-            mirror_enabled: !is_gles,
+            mirror_enabled: true,
             mirror_pose: None,
+            tunnel_factor: 0.0,
+            exposure_boost: 0.0,
         })
     }
 
-    /// Apply a visual quality preset, updating draw distance and default mirror state.
+    /// Apply a visual quality preset, updating draw distance while keeping alternating-frame
+    /// bumper/hood mirror available on Handheld.
     pub fn set_quality(&mut self, q: QualityPreset) {
         self.quality = q;
         self.draw_dist = match q {
@@ -819,26 +834,29 @@ impl Renderer {
             QualityPreset::Balanced => 860.0,
             QualityPreset::High => 1100.0,
         };
-        if q == QualityPreset::Handheld {
-            self.mirror_enabled = false;
-        }
     }
 
-    fn ensure_mirror_rt(&mut self) -> Option<RenderTargetId> {
-        if let Some(id) = self.mirror_rt {
-            return Some(id);
+    fn ensure_mirror_rt(&mut self, mw: u32, mh: u32) -> Option<RenderTargetId> {
+        if let Some((id, cw, ch)) = self.mirror_rt {
+            if cw == mw && ch == mh {
+                return Some(id);
+            }
+            self.gpu.destroy_render_target(id);
+            self.mirror_rt = None;
+            self.mirror_valid = false;
         }
         let id = self
             .gpu
             .create_render_target(&RenderTargetDesc {
-                width: 224,
-                height: 64,
+                width: mw,
+                height: mh,
                 with_depth: true,
                 sampler: SamplerDesc::linear_clamp(),
                 label: "mirror_rt",
             })
             .ok()?;
-        self.mirror_rt = Some(id);
+        self.mirror_rt = Some((id, mw, mh));
+        self.mirror_valid = false;
         Some(id)
     }
 
@@ -921,6 +939,72 @@ impl Renderer {
             }
         }
         self.env = EnvironmentStyle::default();
+        self.mirror_valid = false;
+        self.tunnel_factor = 0.0;
+        self.exposure_boost = 0.0;
+    }
+
+    /// Compute per-ribbon-point overhead roof/tunnel coverage (`0.0..=1.0`) purely from the
+    /// active course's opaque ceiling triangles, smoothed over adjacent ribbon points.
+    pub fn compute_tunnel_factors(&self, ribbon: &[RibbonPoint]) -> Vec<f32> {
+        let n = ribbon.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let Some(course) = &self.course else {
+            return vec![0.0; n];
+        };
+        if course.roof_tris.is_empty() {
+            return vec![0.0; n];
+        }
+        let mut raw = vec![0u8; n];
+        for (i, rp) in ribbon.iter().enumerate() {
+            let px = rp.center[0];
+            let py = rp.center[1];
+            let pz = rp.center[2];
+            let y_lo = py + 2.8;
+            let y_hi = py + 18.0;
+            for &(a, b, c, ty) in &course.roof_tris {
+                if ty < y_lo || ty > y_hi {
+                    continue;
+                }
+                let min_x = a[0].min(b[0]).min(c[0]) - 1.2;
+                let max_x = a[0].max(b[0]).max(c[0]) + 1.2;
+                if px < min_x || px > max_x {
+                    continue;
+                }
+                let min_z = a[1].min(b[1]).min(c[1]) - 1.2;
+                let max_z = a[1].max(b[1]).max(c[1]) + 1.2;
+                if pz < min_z || pz > max_z {
+                    continue;
+                }
+                if point_in_tri_xz([px, pz], a, b, c) {
+                    raw[i] = 1;
+                    break;
+                }
+            }
+        }
+        // Distinguish real tunnels (>= 2 adjacent covered ribbon samples) from brief overhead gantries.
+        let mut base = vec![0.0f32; n];
+        for i in 0..n {
+            if raw[i] == 0 {
+                continue;
+            }
+            let prev = raw[(i + n - 1) % n];
+            let next = raw[(i + 1) % n];
+            base[i] = if prev != 0 || next != 0 { 1.0 } else { 0.30 };
+        }
+        // Two 3-point cyclic smoothing passes for gradual entry/exit transitions.
+        let mut cur = base;
+        for _ in 0..2 {
+            let mut nxt = vec![0.0f32; n];
+            for i in 0..n {
+                nxt[i] = (cur[(i + n - 1) % n] * 0.25 + cur[i] * 0.50 + cur[(i + 1) % n] * 0.25)
+                    .clamp(0.0, 1.0);
+            }
+            cur = nxt;
+        }
+        cur
     }
 
     pub fn clear_cars(&mut self) {
@@ -1008,12 +1092,14 @@ impl Renderer {
         let vram = world.vram_tex_bytes
             + sky.as_ref().map_or(0, |s| s.vram_tex_bytes)
             + horizon.as_ref().map_or(0, |h| h.vram_tex_bytes);
+        let roof_tris = extract_roof_tris(&baked.mesh);
         self.course = Some(CourseGpu {
             world,
             sky,
             sky_radius,
             horizon,
             vls_coords,
+            roof_tris,
             radius: course.bounds.radius().max(100.0),
         });
         (draws, vram)
@@ -1061,12 +1147,14 @@ impl Renderer {
         let vram = world.vram_tex_bytes
             + sky.as_ref().map_or(0, |s| s.vram_tex_bytes)
             + horizon.as_ref().map_or(0, |h| h.vram_tex_bytes);
+        let roof_tris = extract_roof_tris(&course.world);
         self.course = Some(CourseGpu {
             world,
             sky,
             sky_radius,
             horizon,
             vls_coords: course.vls_coords.clone(),
+            roof_tris,
             radius: course.bounds.radius().max(100.0),
         });
         (draws, vram)
@@ -1408,12 +1496,13 @@ impl Renderer {
         let is_gles = self.gpu.caps().is_gles;
         let low_q = is_gles || self.quality == QualityPreset::Handheld;
         let flip_v = !self.gpu.caps().origin_top_left;
+        let (mirror_w, mirror_h) = if low_q { (160u32, 48u32) } else { (224u32, 64u32) };
         let mirror_tex = if !is_showroom
             && self.mirror_enabled
-            && self.quality != QualityPreset::Handheld
             && self.mirror_pose.is_some()
         {
-            self.ensure_mirror_rt().map(|rt| (rt, self.gpu.render_target_texture(rt)))
+            self.ensure_mirror_rt(mirror_w, mirror_h)
+                .map(|rt| (rt, self.gpu.render_target_texture(rt)))
         } else {
             None
         };
@@ -1461,7 +1550,21 @@ impl Renderer {
             visible_idx.push((ci, dx * dx + dy * dy + dz * dz));
         }
 
-        let env = self.env;
+        let tf = if is_showroom { 0.0 } else { self.tunnel_factor.clamp(0.0, 1.0) };
+        let mut env = self.env;
+        if tf > 0.01 {
+            // Smooth overhead tunnel shading: dim outdoor skylight/sun and shift ambient fog
+            // toward warm sodium-vapor tunnel tones while car headlights illuminate the tarmac.
+            env.course_gain *= 1.0 - 0.42 * tf;
+            env.sun_intensity *= 1.0 - 0.88 * tf;
+            env.shadow_floor *= 1.0 - 0.65 * tf;
+            let mix_t = 0.55 * tf;
+            env.fog_color = [
+                env.fog_color[0] + (0.18 - env.fog_color[0]) * mix_t,
+                env.fog_color[1] + (0.14 - env.fog_color[1]) * mix_t,
+                env.fog_color[2] + (0.10 - env.fog_color[2]) * mix_t,
+            ];
+        }
         // Batch all shadows, lamp glows, headlight pools, and particles into ONE stream VBO
         // upload before starting the render pass (turns ~100+ draw/UBO pairs into at most 3).
         self.quad_verts.clear();
@@ -1538,7 +1641,7 @@ impl Renderer {
             }
         }
         let mut brake_quads = 0u32;
-        let low_light = !is_showroom && env.sky_mode != 0;
+        let low_light = !is_showroom && (env.sky_mode != 0 || tf > 0.12);
         for &(ci, dist_sq) in &visible_idx {
             let inst = &cars[ci];
             if inst.ghost {
@@ -1690,10 +1793,17 @@ impl Renderer {
             if low_light && dist_sq <= 70.0 * 70.0 {
                 let front_z = gpu.rear_z_edge - gpu.body_size[2].max(3.2);
                 let sm = inst.shadow_matrix;
-                let (near_col, far_col) = match env.sky_mode {
-                    2 => ([1.15, 1.08, 0.90, 0.42], Some([0.85, 0.80, 0.68, 0.22])),
-                    1 => ([1.00, 0.92, 0.78, 0.18], Some([0.80, 0.74, 0.62, 0.09])),
-                    _ => ([0.90, 0.92, 0.96, 0.10], None),
+                let (near_col, far_col) = if env.sky_mode == 2 || tf > 0.35 {
+                    let boost = if env.sky_mode == 2 { 1.0 } else { (0.55 + tf * 0.55).min(1.05) };
+                    (
+                        [1.18 * boost, 1.10 * boost, 0.90 * boost, 0.42 * boost],
+                        Some([0.88 * boost, 0.82 * boost, 0.68 * boost, 0.22 * boost]),
+                    )
+                } else if env.sky_mode == 1 {
+                    ([1.00, 0.92, 0.78, 0.18], Some([0.80, 0.74, 0.62, 0.09]))
+                } else {
+                    let k = (0.14 + tf * 0.45).min(0.42);
+                    ([1.05, 1.00, 0.88, k], None)
                 };
                 if push_quad(
                     sm.transform_point([-1.05, 0.045, front_z + 0.1]),
@@ -1717,12 +1827,47 @@ impl Renderer {
                 }
             }
         }
+        // Emit incandescent additive particles (wall/car metal scrape sparks) right into the
+        // additive `brake_quads` batch so they glow with Bloom at zero extra draw calls.
+        if !particles.is_empty() {
+            let right = [view.0[0], view.0[4], view.0[8]];
+            let up = [view.0[1], view.0[5], view.0[9]];
+            for p in particles {
+                if !p.additive || p.flat_quad.is_some() || p.color[3] <= 0.005 {
+                    continue;
+                }
+                let dx = p.pos[0] - eye[0];
+                let dy = p.pos[1] - eye[1];
+                let dz = p.pos[2] - eye[2];
+                if dx * dx + dy * dy + dz * dz > max_part_dist_sq {
+                    continue;
+                }
+                let hs = p.size * 0.5;
+                let rx = right[0] * hs;
+                let ry = right[1] * hs;
+                let rz = right[2] * hs;
+                let ux = up[0] * hs;
+                let uy = up[1] * hs;
+                let uz = up[2] * hs;
+                let c = p.pos;
+                if !push_quad(
+                    [c[0] - rx - ux, c[1] - ry - uy, c[2] - rz - uz],
+                    [c[0] + rx - ux, c[1] + ry - uy, c[2] + rz - uz],
+                    [c[0] + rx + ux, c[1] + ry + uy, c[2] + rz + uz],
+                    [c[0] - rx + ux, c[1] - ry + uy, c[2] - rz + uz],
+                    p.color,
+                ) {
+                    break;
+                }
+                brake_quads += 1;
+            }
+        }
         let mut part_quads = 0u32;
         if !particles.is_empty() {
             let right = [view.0[0], view.0[4], view.0[8]];
             let up = [view.0[1], view.0[5], view.0[9]];
             for p in particles {
-                if p.flat_quad.is_some() || p.color[3] <= 0.005 {
+                if p.additive || p.flat_quad.is_some() || p.color[3] <= 0.005 {
                     continue;
                 }
                 let dx = p.pos[0] - eye[0];
@@ -2105,41 +2250,58 @@ impl Renderer {
             );
         }
 
-        // Render optional compact live rearview mirror pass (Balanced/High only).
+        // Render compact live rearview mirror pass (every 2nd frame at 160x48 on Handheld/GLES
+        // for ~0.4 ms amortized cost; every frame at 224x64 on Balanced/High).
         if let (Some((mrt, _)), Some((m_eye, m_fwd))) = (mirror_tex, self.mirror_pose) {
-            let m_tgt = [m_eye[0] + m_fwd[0] * 25.0, m_eye[1] + m_fwd[1] * 25.0, m_eye[2] + m_fwd[2] * 25.0];
-            let m_view = Mat4::look_at(m_eye, m_tgt, [0.0, 1.0, 0.0]);
-            let m_far = (self.draw_dist * 0.42).clamp(160.0, 380.0);
-            let m_proj = Mat4::perspective(46.0f32.to_radians(), 224.0 / 64.0, 0.6, m_far);
-            let m_vp = m_proj.mul(m_view);
-            let m_frustum = Frustum::from_view_proj(m_vp);
-            let mut m_wframe = make_frame_uniforms(m_vp, m_eye, true, true, (m_far * 0.30, m_far * 0.95), ShadingMode::Textured, env);
-            let m_cframe = make_frame_uniforms(m_vp, m_eye, false, true, (m_far * 0.30, m_far * 0.95), ShadingMode::Textured, env);
-            let pipes = &self.pipes;
-            let mut mpass = self.gpu.begin_pass(Some(mrt), PassAction::clear([env.fog_color[0], env.fog_color[1], env.fog_color[2], 1.0]));
-            if let Some(course) = &self.course {
-                let vls_pair = nearest_vls_pair(&course.vls_coords, m_eye[0], m_eye[2], 220.0, true);
-                mpass.set_uniform(0, &m_wframe);
-                draw_course_fast(&mut mpass, pipes, &course.world, &mut m_wframe, &m_frustum, vls_pair, m_eye, true, m_far, 1, &mut stats);
-            }
-            mpass.set_uniform(0, &m_cframe);
-            for inst in cars {
-                if inst.hidden || inst.ghost {
-                    continue;
+            let refresh_mirror = !low_q || !self.mirror_valid || (self.mirror_frame_idx & 1) == 0;
+            self.mirror_frame_idx = self.mirror_frame_idx.wrapping_add(1);
+            if refresh_mirror {
+                self.mirror_valid = true;
+                let m_tgt = [m_eye[0] + m_fwd[0] * 25.0, m_eye[1] + m_fwd[1] * 25.0, m_eye[2] + m_fwd[2] * 25.0];
+                let m_view = Mat4::look_at(m_eye, m_tgt, [0.0, 1.0, 0.0]);
+                let m_far = if low_q { 155.0 } else { (self.draw_dist * 0.42).clamp(160.0, 380.0) };
+                let m_proj = Mat4::perspective(46.0f32.to_radians(), mirror_w as f32 / mirror_h as f32, 0.6, m_far);
+                let m_vp = m_proj.mul(m_view);
+                let m_frustum = Frustum::from_view_proj(m_vp);
+                let mut m_wframe = make_frame_uniforms(m_vp, m_eye, true, true, (m_far * 0.30, m_far * 0.95), ShadingMode::Textured, env);
+                let m_cframe = make_frame_uniforms(m_vp, m_eye, false, true, (m_far * 0.30, m_far * 0.95), ShadingMode::Textured, env);
+                let clear_rgb = if low_q {
+                    [
+                        env.sky_bottom[0] * 0.55 + env.fog_color[0] * 0.45,
+                        env.sky_bottom[1] * 0.55 + env.fog_color[1] * 0.45,
+                        env.sky_bottom[2] * 0.55 + env.fog_color[2] * 0.45,
+                    ]
+                } else {
+                    env.fog_color
+                };
+                let pipes = &self.pipes;
+                let mut mpass = self.gpu.begin_pass(Some(mrt), PassAction::clear([clear_rgb[0], clear_rgb[1], clear_rgb[2], 1.0]));
+                if let Some(course) = &self.course {
+                    let vls_pair = nearest_vls_pair(&course.vls_coords, m_eye[0], m_eye[2], 220.0, true);
+                    mpass.set_uniform(0, &m_wframe);
+                    draw_course_fast(&mut mpass, pipes, &course.world, &mut m_wframe, &m_frustum, vls_pair, m_eye, true, m_far, 1, &mut stats);
                 }
-                let Some(Some(gpu)) = self.cars.get(inst.handle.0) else { continue };
-                let c = inst.body_matrix.transform_point([0.0, 0.7, 0.0]);
-                let d2 = (c[0] - m_eye[0]).powi(2) + (c[1] - m_eye[1]).powi(2) + (c[2] - m_eye[2]).powi(2);
-                if d2 < 2.5 || d2 > m_far * m_far || !m_frustum.intersects_sphere(c, 3.4) {
-                    continue;
+                mpass.set_uniform(0, &m_cframe);
+                for inst in cars {
+                    if inst.hidden || inst.ghost {
+                        continue;
+                    }
+                    let Some(Some(gpu)) = self.cars.get(inst.handle.0) else { continue };
+                    let c = inst.body_matrix.transform_point([0.0, 0.7, 0.0]);
+                    let d2 = (c[0] - m_eye[0]).powi(2) + (c[1] - m_eye[1]).powi(2) + (c[2] - m_eye[2]).powi(2);
+                    if d2 < 2.5 || d2 > m_far * m_far || !m_frustum.intersects_sphere(c, 3.4) {
+                        continue;
+                    }
+                    let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
+                    let bx = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
+                    let bm = gpu.body_lod1.as_ref().unwrap_or(&gpu.body);
+                    let m_env = pipes.env_maps[(env.sky_mode as usize).min(3)];
+                    draw_gpu_mesh_fast(&mut mpass, pipes, bm, bx, false, m_env, &mut stats);
                 }
-                let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
-                let bx = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
-                let bm = gpu.body_lod1.as_ref().unwrap_or(&gpu.body);
-                let m_env = pipes.env_maps[(env.sky_mode as usize).min(3)];
-                draw_gpu_mesh_fast(&mut mpass, pipes, bm, bx, false, m_env, &mut stats);
+                if !low_q {
+                    draw_sky(&mut mpass, pipes, m_view, m_proj, true, false, env, true, &mut stats);
+                }
             }
-            draw_sky(&mut mpass, pipes, m_view, m_proj, true, false, env, true, &mut stats);
         }
 
         let mirror_rect = mirror_rect_px(width, height);
@@ -2240,21 +2402,27 @@ impl Renderer {
                 .gpu
                 .begin_pass(target, PassAction::clear([0.0, 0.0, 0.0, 1.0]));
             out_pass.set_pipeline(self.pipes.blit);
+            let exp_boost = if is_showroom { 0.0 } else { self.exposure_boost.clamp(0.0, 0.45) };
             let bloom_strength = if bloom_tex.is_none() {
                 0.0
             } else if is_showroom {
                 0.56
             } else if env.sky_mode == 2 {
-                0.66
+                0.66 + exp_boost * 0.35
             } else if env.sky_mode == 1 {
-                0.52
+                0.52 + exp_boost * 0.45
             } else {
-                0.38
+                0.38 + exp_boost * 0.52
             };
             out_pass.set_uniform(
                 0,
                 &BlitUniforms {
-                    params: [flip_f, 0.0, bloom_strength, if want_bloom { 1.0 } else { 0.0 }],
+                    params: [
+                        flip_f,
+                        0.0,
+                        bloom_strength,
+                        if want_bloom { 1.0 + exp_boost } else { 0.0 },
+                    ],
                 },
             );
             out_pass.set_bindings(&Bindings {
@@ -2889,6 +3057,61 @@ fn draw_gpu_mesh_ghost(
         stats.draw_calls += 1;
         stats.triangles += d.index_count / 3;
     }
+}
+
+/// Extract compact XZ ceiling/roof triangles from an opaque baked course mesh for automatic
+/// geometry-driven tunnel detection (`compute_tunnel_factors`).
+fn extract_roof_tris(mesh: &BakedMesh) -> Vec<([f32; 2], [f32; 2], [f32; 2], f32)> {
+    let mut out = Vec::new();
+    for d in &mesh.draws {
+        if d.alpha_mode != 0 {
+            continue;
+        }
+        let start = d.index_offset as usize;
+        let end = (start + d.index_count as usize).min(mesh.indices.len());
+        for tri in mesh.indices[start..end].chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= mesh.vertices.len() || i1 >= mesh.vertices.len() || i2 >= mesh.vertices.len() {
+                continue;
+            }
+            let p0 = mesh.vertices[i0].pos;
+            let p1 = mesh.vertices[i1].pos;
+            let p2 = mesh.vertices[i2].pos;
+            let min_x = p0[0].min(p1[0]).min(p2[0]);
+            let max_x = p0[0].max(p1[0]).max(p2[0]);
+            let min_z = p0[2].min(p1[2]).min(p2[2]);
+            let max_z = p0[2].max(p1[2]).max(p2[2]);
+            if (max_x - min_x) > 48.0 || (max_z - min_z) > 48.0 {
+                continue;
+            }
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let nx = e1[1] * e2[2] - e1[2] * e2[1];
+            let ny = e1[2] * e2[0] - e1[0] * e2[2];
+            let nz = e1[0] * e2[1] - e1[1] * e2[0];
+            let len2 = nx * nx + ny * ny + nz * nz;
+            if len2 < 0.04 {
+                continue;
+            }
+            // Keep mostly horizontal or downward-facing overhead roof surfaces.
+            if (ny * ny) / len2 < 0.25 {
+                continue;
+            }
+            let avg_y = (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0);
+            out.push(([p0[0], p0[2]], [p1[0], p1[2]], [p2[0], p2[2]], avg_y));
+        }
+    }
+    out
+}
+
+#[inline]
+fn point_in_tri_xz(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+    let c1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let c2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
+    let c3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
+    let has_neg = (c1 < 0.0) || (c2 < 0.0) || (c3 < 0.0);
+    let has_pos = (c1 > 0.0) || (c2 > 0.0) || (c3 > 0.0);
+    !(has_neg && has_pos)
 }
 
 /// Top-center rearview mirror rectangle `(x, y, w, h)` in pixels.

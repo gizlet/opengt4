@@ -57,9 +57,10 @@ use crate::race_hud::RaceHudArt;
 use crate::save::SaveData;
 use crate::ui::{
     draw_bspec_hud, draw_intro_screen, draw_perf_overlay, draw_prize_reveal_screen, draw_race_hud,
-    draw_race_hud_ex, draw_replay_hud, draw_showroom_ui, draw_title_screen, step_render_scale,
-    HudExtras, PerfOverlay, PrizeRevealUiState, ScreenFade, ShowroomUiState, TitleUiState, UiArt,
-    UiLang, UiSprite, PAUSE_ITEM_COUNT, SHOWROOM_ROWS, TITLE_ITEM_COUNT,
+    draw_race_hud_ex, draw_replay_hud, draw_showroom_ui, draw_showroom_ui_with_art,
+    draw_title_screen, step_render_scale, HudExtras, PerfOverlay, PrizeRevealUiState, ScreenFade,
+    ShowroomUiState, TitleUiState, UiArt, UiLang, UiSprite, PAUSE_ITEM_COUNT, SHOWROOM_ROWS,
+    TITLE_ITEM_COUNT,
 };
 use crate::world_map::{
     draw_authentic_world_map, logical_view_width, WorldMapData, WorldMapHeader, WorldMapState,
@@ -3156,10 +3157,11 @@ fn run_game(
                         course_contour: (!contour_pts.is_empty()).then_some(contour_pts.as_slice()),
                     };
                     last_frame_stats = renderer.render_race_frame(dw, dh, view, proj, eye, &cars, &[], true, |hud| {
-                        draw_showroom_ui(hud, dw, dh, &ui_st);
+                        draw_showroom_ui_with_art(hud, dw, dh, &ui_st, Some(&ui_art));
                         if let Some(p) = &perf_opt {
                             draw_perf_overlay(hud, dw, dh, p);
                         }
+                        screen_fade.draw(hud, dw, dh);
                     });
                 }
             }
@@ -4780,6 +4782,47 @@ fn run_gtmode_shot(
             draw_title_screen(hud, w, h, &ui_art, &tst);
         })?;
         println!("Saved {}", out_title.display());
+
+        let sr_course = catalog.courses.first().cloned().unwrap_or_default();
+        let sr_course_nm = course_display_name(specdb, &sr_course, zh);
+        let sr_eng = specdb.and_then(|db| db.format_engine_summary(&cid));
+        let sr_ui = ShowroomUiState {
+            zh,
+            selected_row: 2,
+            mode: RaceMode::ArcadeRace,
+            car_id: &cid,
+            car_name: car_display_name(specdb, &cid, zh, false),
+            car_short_name: car_display_name(specdb, &cid, zh, true),
+            car_index: car_idx,
+            car_count: catalog.cars.len(),
+            paint_index: 0,
+            paint_count: sr_car.paint_count(),
+            paint_name: specdb.and_then(|db| db.paint_name(&cid, 0, zh)),
+            paint_rgb: sr_car.paint_preview_rgb(),
+            course_name: &sr_course_nm,
+            course_index: 0,
+            course_count: catalog.courses.len(),
+            course_best_lap: None,
+            laps: 3,
+            auto_tx: true,
+            difficulty: AiDifficulty::Normal,
+            abs_enabled: true,
+            tcs_enabled: true,
+            specs: sr_specs,
+            engine_summary: sr_eng.as_deref(),
+            disc_serial: &disc_serial,
+            status_msg: None,
+            muted: false,
+            gtmode_selected: false,
+            car_filter_label: "ALL",
+            course_filter_label: "ALL",
+            course_contour: None,
+        };
+        let out_sr = out_dir.join(format!("00_showroom_{w}x{h}_{tag}.ppm"));
+        renderer.render_race_to_ppm(w, h, view, proj, eye, &cars, &[], true, &out_sr, |hud| {
+            draw_showroom_ui_with_art(hud, w, h, &sr_ui, Some(&ui_art));
+        })?;
+        println!("Saved {}", out_sr.display());
 
         let new_career = CareerState::default();
         let vw = logical_view_width(w, h);

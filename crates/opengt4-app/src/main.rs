@@ -3244,10 +3244,7 @@ fn run_game(
                 let mirror_drawn = prepare_mirror_pose(&mut renderer, sess);
                 let view = sess.camera.view_matrix();
                 let proj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
-                let sun_screen = if renderer.quality != QualityPreset::Handheld
-                    && renderer.env.sky_mode <= 1
-                    && renderer.env.sun_intensity > 0.1
-                {
+                let sun_screen = if renderer.env.sky_mode <= 1 && renderer.env.sun_intensity > 0.1 {
                     project_sun_screen(view, proj, sess.camera.eye, renderer.env.sun_dir, dw, dh)
                 } else {
                     None
@@ -5235,9 +5232,17 @@ fn run_p4_shot(
         let (rcars, parts) = collect_race_render_ex(&sess, &handles, Some(&catalog.open_top_cars));
         let rview = sess.camera.view_matrix();
         let rproj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
+        let vfx_extras = HudExtras {
+            sun_screen: if renderer.env.sky_mode <= 1 && renderer.env.sun_intensity > 0.1 {
+                project_sun_screen(rview, rproj, sess.camera.eye, renderer.env.sun_dir, w, h)
+            } else {
+                None
+            },
+            ..extras
+        };
         let out = out_dir.join(format!("p4_vfx_{course_id}_{w}x{h}_{tag}.ppm"));
         renderer.render_race_to_ppm(w, h, rview, rproj, sess.camera.eye, &rcars, &parts, false, &out, |hud| {
-            draw_race_hud_ex(hud, w, h, &sess, 0, true, None, cur_scale, zh, &extras);
+            draw_race_hud_ex(hud, w, h, &sess, 0, true, None, cur_scale, zh, &vfx_extras);
         })?;
         println!("Saved {} (particles={})", out.display(), parts.len());
     }

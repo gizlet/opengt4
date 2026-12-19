@@ -1184,6 +1184,67 @@ impl Renderer {
         stats
     }
 
+    /// Render a pure 2D UI frame (`Hud2D` only, skipping 3D geometry & shadows) so
+    /// full-screen opaque menus like the GT World Map run at a locked 60 FPS on handhelds.
+    pub fn render_ui_frame<F>(&mut self, width: i32, height: i32, draw_hud: F) -> FrameStats
+    where
+        F: FnOnce(&mut Hud2D),
+    {
+        self.gpu.resize(width.max(1) as u32, height.max(1) as u32);
+        self.hud.clear();
+        draw_hud(&mut self.hud);
+        let hud_verts = self.hud.upload(&mut self.gpu);
+        let mut stats = FrameStats::default();
+        {
+            let mut pass = self
+                .gpu
+                .begin_pass(None, PassAction::clear([0.0, 0.0, 0.0, 1.0]));
+            self.hud.draw(&mut pass, hud_verts, width, height);
+            if hud_verts > 0 {
+                stats.draw_calls += 1;
+                stats.triangles += hud_verts / 3;
+            }
+        }
+        self.gpu.commit();
+        self.last_stats = stats;
+        stats
+    }
+
+    /// Render a pure 2D UI frame offscreen and save as binary PPM.
+    pub fn render_ui_to_ppm<F>(
+        &mut self,
+        width: i32,
+        height: i32,
+        out_path: &Path,
+        draw_hud: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&mut Hud2D),
+    {
+        let w = width.max(1) as u32;
+        let h = height.max(1) as u32;
+        let target = self.gpu.create_render_target(&RenderTargetDesc {
+            width: w,
+            height: h,
+            with_depth: true,
+            sampler: SamplerDesc::linear_clamp(),
+            label: "ui_ppm",
+        })?;
+        self.hud.clear();
+        draw_hud(&mut self.hud);
+        let hud_verts = self.hud.upload(&mut self.gpu);
+        {
+            let mut pass = self
+                .gpu
+                .begin_pass(Some(target), PassAction::clear([0.0, 0.0, 0.0, 1.0]));
+            self.hud.draw(&mut pass, hud_verts, width, height);
+        }
+        self.gpu.commit();
+        let res = self.gpu.save_target_ppm(target, w, h, out_path);
+        self.gpu.destroy_render_target(target);
+        res
+    }
+
     fn ensure_scale_rt(&mut self, rw: u32, rh: u32) -> Option<RenderTargetId> {
         if let Some((id, cw, ch)) = self.scale_rt {
             if cw == rw && ch == rh {

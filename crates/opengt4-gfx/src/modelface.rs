@@ -63,9 +63,28 @@ pub fn bake_model_face(
     let mv = mul4(view, model);
 
     // PS2 `ModelFace` `view_angle` (e.g. `7.3`) frames each map building and its
-    // ground shadow cleanly inside its `.mproject` geometry rectangle without
-    // clipping tall icons (`license.mdl`) or wide stadiums (`extreme_hall_L.mdl`).
-    let half_fov = (spec.view_angle * 0.78).clamp(1.8, 42.0).to_radians();
+    // ground shadow cleanly; widen slightly for wide opaque flag-carpet halls
+    // (`±1.91` non-shadow shapes) so their corners never clip the icon border.
+    let max_opaque_xz = model_set
+        .shapes
+        .iter()
+        .filter(|sh| {
+            sh.format != 0x4080
+                && sh.bounds.min[0].is_finite()
+                && sh.bounds.max[0].is_finite()
+                && sh.bounds.min[2].is_finite()
+                && sh.bounds.max[2].is_finite()
+        })
+        .map(|sh| {
+            sh.bounds.min[0]
+                .abs()
+                .max(sh.bounds.max[0].abs())
+                .max(sh.bounds.min[2].abs())
+                .max(sh.bounds.max[2].abs())
+        })
+        .fold(0.0f32, f32::max);
+    let fov_mul = if max_opaque_xz > 1.55 { 1.04 } else { 0.78 };
+    let half_fov = (spec.view_angle * fov_mul).clamp(1.8, 42.0).to_radians();
     let fy = 1.0 / half_fov.tan();
     let aspect = (sw as f32 / sh.max(1) as f32).max(0.1);
     let fx = fy / aspect;

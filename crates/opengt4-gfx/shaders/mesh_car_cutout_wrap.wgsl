@@ -20,6 +20,8 @@ struct DrawUniforms {
 @group(0) @binding(1) var<uniform> draw: DrawUniforms;
 @group(1) @binding(0) var u_tex: texture_2d<f32>;
 @group(1) @binding(1) var u_smp: sampler;
+@group(1) @binding(2) var u_env_tex: texture_2d<f32>;
+@group(1) @binding(3) var u_env_smp: sampler;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -48,7 +50,12 @@ fn vs_main(in: VsIn) -> VsOut {
 
     let to_eye = frame.eye_pos.xyz - wp.xyz;
     let dist = max(length(to_eye), 0.0001);
-    let vdir = to_eye / dist;
+    var vdir = to_eye / dist;
+    var wn = nmat * in.normal.xyz;
+    if (draw.flags.w != 0) {
+        wn.y = -wn.y;
+        vdir.y = -vdir.y;
+    }
     var fog = 0.0;
     if ((frame.params.y != 0 || frame.params.w != 0) && frame.fog_range.y > frame.fog_range.x) {
         let max_fog = select(0.55, frame.fog_range.z, frame.fog_range.z > 0.0);
@@ -61,7 +68,7 @@ fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
     out.clip_pos = clip;
     out.view_dir_fog = vec4<f32>(vdir, fog);
-    out.normal_spec = vec4<f32>(nmat * in.normal.xyz, max(in.normal.w, 0.0));
+    out.normal_spec = vec4<f32>(wn, max(in.normal.w, 0.0));
     out.uv = in.uv;
     out.color = col;
     out.uv_rect = in.uv_rect;
@@ -159,43 +166,16 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
             let omv = 1.0 - max(dot(n, v), 0.0);
             let fresnel = omv * omv * omv;
             let rv = reflect(-v, n);
-            let ry = rv.y;
-            var env_refl: vec3<f32>;
-            if (!is_outdoor) {
-                // Showroom studio: dark floor bounce, LED cyan rim, and twin overhead softbox strips.
-                let hemi_r = smoothstep(-0.18, 0.45, ry);
-                let base_r = mix(vec3<f32>(0.08, 0.10, 0.14), vec3<f32>(0.38, 0.44, 0.54), hemi_r);
-                let strip_a = smoothstep(0.50, 0.78, ry) * (1.0 - smoothstep(0.18, 0.52, abs(rv.x - 0.22)));
-                let strip_b = smoothstep(0.28, 0.52, ry) * (1.0 - smoothstep(0.14, 0.38, abs(rv.x + 0.48)));
-                let rim_led = (1.0 - smoothstep(0.0, 0.12, abs(ry + 0.08))) * 0.42;
-                env_refl = base_r
-                    + vec3<f32>(0.92, 0.96, 1.0) * (strip_a * 0.75 + strip_b * 0.45)
-                    + vec3<f32>(0.22, 0.62, 0.95) * rim_led;
-            } else if (env_mode == 2) {
-                // Night: deep asphalt ground bounce, indigo sky, warm passing streetlight streaks.
-                let hemi_r = smoothstep(-0.08, 0.22, ry);
-                let base_r = mix(vec3<f32>(0.04, 0.045, 0.07), vec3<f32>(0.22, 0.28, 0.44), hemi_r);
-                let horiz = 1.0 - smoothstep(0.0, 0.16, abs(ry - 0.04));
-                let lamp_band = 1.0 - smoothstep(0.0, 0.14, abs(ry - 0.28));
-                let pulse = max(sin(rv.x * 16.0 + rv.z * 11.0), 0.0);
-                let streak = lamp_band * pulse * pulse * pulse * 0.72;
-                env_refl = base_r + vec3<f32>(0.36, 0.26, 0.16) * (horiz * horiz) + vec3<f32>(1.0, 0.80, 0.52) * streak;
-            } else {
-                // Outdoor day/dusk/wet: crisp horizon line dividing dark road & bright sky + sun clearcoat.
-                let gnd_r = select(vec3<f32>(0.14, 0.14, 0.16), vec3<f32>(0.18, 0.20, 0.22), env_mode == 3);
-                let top_r = mix(vec3<f32>(0.68, 0.80, 0.96), frame.fog_color.rgb * 1.18, 0.45);
-                let hemi_r = smoothstep(-0.06, 0.14, ry);
-                let horiz = 1.0 - smoothstep(0.0, 0.15, abs(ry - 0.03));
-                let h_col = select(vec3<f32>(0.34, 0.38, 0.44), vec3<f32>(0.58, 0.30, 0.18), env_mode == 1);
-                let rl = max(dot(rv, l), 0.0);
-                let rl4 = rl * rl * rl * rl;
-                let sun_glint = rl4 * rl4 * rl4 * rl4 * select(0.55, 0.0, env_mode == 3);
-                env_refl = mix(gnd_r, top_r, hemi_r) + h_col * (horiz * horiz) + sun_col * sun_glint;
-            }
+            let p = rv.x / (abs(rv.x) + abs(rv.z) + 0.0001);
+            let env_u = select(0.75 - p * 0.25, 0.25 + p * 0.25, rv.z >= 0.0);
+            let env_v = clamp(0.5 - rv.y * 0.48, 0.02, 0.98);
+            let env_refl = textureSample(u_env_tex, u_env_smp, vec2<f32>(env_u, env_v)).rgb;
+            let coat = smoothstep(0.14, 0.85, spec_lum);
+            let refl_gain = (0.14 + fresnel * 0.78) * (0.04 + coat * 0.96);
             lit = lit
-                + base * spec_lum * ndh8 * 0.18
-                + spec_rgb * ndh64 * 0.95
-                + env_refl * (0.06 + fresnel * 0.48) * spec_lum;
+                + base * spec_lum * ndh8 * 0.24
+                + spec_rgb * ndh64 * 1.32
+                + env_refl * refl_gain;
         }
         lit = lit + draw.emissive.rgb;
         if (is_course || is_outdoor) {
@@ -204,5 +184,9 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
         }
     }
 
-    return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(out_alpha, 0.0, 1.0));
+    let clamped = clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0));
+    let luma = dot(clamped, vec3<f32>(0.299, 0.587, 0.114));
+    let sat = select(1.06, 1.0, unlit);
+    let graded = clamp(mix(vec3<f32>(luma), clamped, sat), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(graded, clamp(out_alpha, 0.0, 1.0));
 }

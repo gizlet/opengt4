@@ -48,16 +48,16 @@ fn cloud_noise(p: vec2<f32>) -> f32 {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mode = i32(sky.top.w + 0.5);
 
-    // Showroom studio backdrop: deep slate-navy infinity cove rising out of the turntable floor.
+    // Showroom studio backdrop: sleek auto-show cyclorama with soft overhead studio spotlight.
     if (mode == 4) {
         let uv = in.ndc * 0.5 + vec2<f32>(0.5);
-        let wall_t = smoothstep(0.56, 0.96, uv.y);
+        let wall_t = smoothstep(0.48, 0.96, uv.y);
         var col = mix(sky.bottom.rgb, sky.top.rgb, wall_t);
-        let d_spot = (uv - vec2<f32>(0.60, 0.72)) * vec2<f32>(1.10, 1.85);
-        let spot = clamp(1.0 - dot(d_spot, d_spot) * 1.15, 0.0, 1.0);
-        let cove = smoothstep(0.58, 0.74, uv.y);
-        col = col + vec3<f32>(0.10, 0.16, 0.26) * (spot * spot * cove);
-        let vig = clamp(1.0 - dot(in.ndc * vec2<f32>(0.58, 0.45), in.ndc * vec2<f32>(0.58, 0.45)) * 0.36, 0.62, 1.0);
+        let d_spot = (uv - vec2<f32>(0.56, 0.70)) * vec2<f32>(1.05, 1.75);
+        let spot = clamp(1.0 - dot(d_spot, d_spot) * 1.05, 0.0, 1.0);
+        let cove = smoothstep(0.50, 0.72, uv.y);
+        col = col + vec3<f32>(0.16, 0.24, 0.38) * (spot * spot * cove);
+        let vig = clamp(1.0 - dot(in.ndc * vec2<f32>(0.55, 0.44), in.ndc * vec2<f32>(0.55, 0.44)) * 0.34, 0.64, 1.0);
         return vec4<f32>(clamp(col * vig, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 

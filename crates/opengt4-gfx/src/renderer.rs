@@ -22,9 +22,9 @@ use opengt4_pack::v2::{BakedCarAsset, BakedCourseAsset, PackV2Reader, TexKeyRef}
 
 use crate::hud2d::Hud2D;
 use crate::shader::{
-    BlitUniforms, DrawUniforms, FrameUniforms, SkyUniforms, BLIT, MESH, MESH_COURSE,
-    MESH_COURSE_BLEND, MESH_COURSE_BLEND_WRAP, MESH_COURSE_WRAP, MESH_CUTOUT, MESH_CUTOUT_WRAP,
-    MESH_WRAP, SKY,
+    BlitUniforms, DrawUniforms, FrameUniforms, SkyUniforms, BLIT, MESH, MESH_CAR_CUTOUT,
+    MESH_CAR_CUTOUT_WRAP, MESH_COURSE, MESH_COURSE_BLEND, MESH_COURSE_BLEND_WRAP, MESH_COURSE_WRAP,
+    MESH_CUTOUT, MESH_CUTOUT_WRAP, MESH_WRAP, SKY,
 };
 
 /// Compact 32-byte GPU vertex for all fast implicit-LOD draws (clamped atlases, standalone
@@ -221,6 +221,10 @@ struct Pipelines {
     mesh_opaque_wrap: PipelineId,
     mesh_opaque_2s: PipelineId,
     mesh_opaque_2s_wrap: PipelineId,
+    mesh_cutout: PipelineId,
+    mesh_cutout_wrap: PipelineId,
+    mesh_cutout_2s: PipelineId,
+    mesh_cutout_2s_wrap: PipelineId,
     mesh_blend: PipelineId,
     mesh_blend_wrap: PipelineId,
     mesh_additive: PipelineId,
@@ -407,6 +411,8 @@ impl Renderer {
     pub fn new_with_font(mut gpu: GfxDevice, font_cfg: &FontConfig) -> Result<Self, String> {
         let mesh_shader = gpu.create_shader(&MESH)?;
         let mesh_wrap_shader = gpu.create_shader(&MESH_WRAP)?;
+        let mesh_cutout_shader = gpu.create_shader(&MESH_CAR_CUTOUT)?;
+        let mesh_cutout_wrap_shader = gpu.create_shader(&MESH_CAR_CUTOUT_WRAP)?;
         let course_shader = gpu.create_shader(&MESH_COURSE)?;
         let course_wrap_shader = gpu.create_shader(&MESH_COURSE_WRAP)?;
         let cutout_shader = gpu.create_shader(&MESH_CUTOUT)?;
@@ -529,6 +535,30 @@ impl Renderer {
             label: "mesh_opaque_2s_wrap",
             ..base_mesh
         })?;
+        let mesh_cutout = gpu.create_pipeline(&PipelineDesc {
+            shader: mesh_cutout_shader,
+            label: "mesh_cutout",
+            ..base_mesh
+        })?;
+        let mesh_cutout_wrap = gpu.create_pipeline(&PipelineDesc {
+            shader: mesh_cutout_wrap_shader,
+            vertex_buffers: &mesh_wrap_layout,
+            label: "mesh_cutout_wrap",
+            ..base_mesh
+        })?;
+        let mesh_cutout_2s = gpu.create_pipeline(&PipelineDesc {
+            shader: mesh_cutout_shader,
+            cull: CullMode::None,
+            label: "mesh_cutout_2s",
+            ..base_mesh
+        })?;
+        let mesh_cutout_2s_wrap = gpu.create_pipeline(&PipelineDesc {
+            shader: mesh_cutout_wrap_shader,
+            vertex_buffers: &mesh_wrap_layout,
+            cull: CullMode::None,
+            label: "mesh_cutout_2s_wrap",
+            ..base_mesh
+        })?;
         let mesh_blend = gpu.create_pipeline(&PipelineDesc {
             cull: CullMode::None,
             depth: DepthState::LEQUAL_READ,
@@ -610,6 +640,10 @@ impl Renderer {
                 mesh_opaque_wrap,
                 mesh_opaque_2s,
                 mesh_opaque_2s_wrap,
+                mesh_cutout,
+                mesh_cutout_wrap,
+                mesh_cutout_2s,
+                mesh_cutout_2s_wrap,
                 mesh_blend,
                 mesh_blend_wrap,
                 mesh_additive,
@@ -887,6 +921,7 @@ impl Renderer {
         let shading = self.shading;
         let env = self.env;
         let pipes = &self.pipes;
+        let is_gles = self.gpu.caps().is_gles;
         let viewer_scene = &self.viewer_scene;
         let mut stats = FrameStats::default();
         let mut pass = self
@@ -899,12 +934,12 @@ impl Renderer {
             pass.set_uniform(0, &frame);
             stats.ubo_uploads += 1;
             draw_gpu_mesh(&mut pass, pipes, mesh, Mat4::IDENTITY, shading, frustum.as_ref(), None, 1, !*is_c, &mut stats);
-            draw_sky(&mut pass, pipes, view, proj, is_course, false, env, &mut stats);
+            draw_sky(&mut pass, pipes, view, proj, is_course, false, env, is_gles, &mut stats);
             pass.set_uniform(0, &frame);
             stats.ubo_uploads += 1;
             draw_gpu_mesh(&mut pass, pipes, mesh, Mat4::IDENTITY, shading, frustum.as_ref(), None, 2, true, &mut stats);
         } else {
-            draw_sky(&mut pass, pipes, Mat4::IDENTITY, Mat4::IDENTITY, is_course, false, env, &mut stats);
+            draw_sky(&mut pass, pipes, Mat4::IDENTITY, Mat4::IDENTITY, is_course, false, env, is_gles, &mut stats);
         }
     }
 
@@ -1370,7 +1405,7 @@ impl Renderer {
             }
 
             // Sky at z = 1.0 (LEQUAL_READ): Early-Z skips ~65% of screen pixels already covered.
-            draw_sky(&mut pass, pipes, view, proj, !is_showroom, is_showroom, env, &mut stats);
+            draw_sky(&mut pass, pipes, view, proj, !is_showroom, is_showroom, env, is_gles, &mut stats);
 
             // Pass B: alpha-blended course decals, shadows, car glass, brake lights, particles.
             if !is_showroom {
@@ -1601,13 +1636,14 @@ fn draw_sky(
     is_outdoor_sky: bool,
     is_showroom: bool,
     env: EnvironmentStyle,
+    is_gles: bool,
     stats: &mut FrameStats,
 ) {
     let tan_x = 1.0 / proj.0[0].abs().max(0.05);
     let tan_y = 1.0 / proj.0[5].abs().max(0.05);
     let cam_right = [view.0[0] * tan_x, view.0[4] * tan_x, view.0[8] * tan_x, 0.0];
     let cam_up = [view.0[1] * tan_y, view.0[5] * tan_y, view.0[9] * tan_y, 0.0];
-    let cam_fwd = [-view.0[2], -view.0[6], -view.0[10], 0.0];
+    let cam_fwd = [-view.0[2], -view.0[6], -view.0[10], if is_gles { 1.0 } else { 0.0 }];
     let u = if is_outdoor_sky {
         let sun = normalize(env.sun_dir);
         SkyUniforms {
@@ -1817,6 +1853,13 @@ fn draw_gpu_mesh(
             pipes.mesh_wire
         } else if d.alpha_mode == 2 {
             if use_wrap { pipes.mesh_blend_wrap } else { pipes.mesh_blend }
+        } else if d.alpha_mode == 1 {
+            match (two_sided, use_wrap) {
+                (true, true) => pipes.mesh_cutout_2s_wrap,
+                (true, false) => pipes.mesh_cutout_2s,
+                (false, true) => pipes.mesh_cutout_wrap,
+                (false, false) => pipes.mesh_cutout,
+            }
         } else if two_sided {
             if use_wrap { pipes.mesh_opaque_2s_wrap } else { pipes.mesh_opaque_2s }
         } else if use_wrap {

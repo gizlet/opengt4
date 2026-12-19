@@ -41,6 +41,9 @@ pub struct EngineAudioState {
 pub struct AudioMixer {
     pub muted: bool,
     pub bgm_enabled: bool,
+    pub bgm_volume: f32,
+    bgm_fade: f32,
+    bgm_fade_step: f32,
     phase: f64,
     noise_state: u32,
     lp_tire: f32,
@@ -64,6 +67,9 @@ impl AudioMixer {
         Self {
             muted: false,
             bgm_enabled: true,
+            bgm_volume: 0.26,
+            bgm_fade: 1.0,
+            bgm_fade_step: 0.0,
             phase: 0.0,
             noise_state: 0x1234_5678,
             lp_tire: 0.0,
@@ -79,6 +85,23 @@ impl AudioMixer {
 
     pub fn set_bgm_stream(&mut self, stream: Option<AdsStream>) {
         self.bgm = stream;
+        self.bgm_fade = 1.0;
+        self.bgm_fade_step = 0.0;
+    }
+
+    pub fn set_bgm_stream_fade(&mut self, stream: Option<AdsStream>, fade_sec: f32) {
+        self.bgm = stream;
+        if fade_sec > 0.005 {
+            self.bgm_fade = 0.0;
+            self.bgm_fade_step = 1.0 / (fade_sec * SAMPLE_RATE as f32);
+        } else {
+            self.bgm_fade = 1.0;
+            self.bgm_fade_step = 0.0;
+        }
+    }
+
+    pub fn is_bgm_finished(&self) -> bool {
+        self.bgm.as_ref().is_some_and(|b| b.finished)
     }
 
     pub fn has_bgm(&self) -> bool {
@@ -225,12 +248,16 @@ impl AudioMixer {
                 t.remaining -= 1;
             }
 
-            // Optional streaming `.ads` BGM (chunk-decoded on demand, looping).
+            // Optional streaming `.ads` BGM (chunk-decoded on demand, with smooth fade-in).
             if self.bgm_enabled {
                 if let Some(bgm) = &mut self.bgm {
+                    if self.bgm_fade < 1.0 && self.bgm_fade_step > 0.0 {
+                        self.bgm_fade = (self.bgm_fade + self.bgm_fade_step).min(1.0);
+                    }
+                    let g = self.bgm_volume.clamp(0.0, 1.0) * self.bgm_fade;
                     let [bl, br] = bgm.next_stereo_frame(SAMPLE_RATE);
-                    l += bl * 0.22;
-                    r += br * 0.22;
+                    l += bl * g;
+                    r += br * g;
                 }
             }
 

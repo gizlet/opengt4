@@ -199,7 +199,13 @@ pub fn pack_source_v2(
     let mut copy_paths: Vec<&str> = Vec::new();
     let mut skipped = 0usize;
 
-    for path in source.list_paths() {
+    let all_paths = source.list_paths();
+    let all_refs: Vec<&str> = all_paths.iter().map(String::as_str).collect();
+    let bgm_selected: HashSet<&str> = crate::select_bgm_paths(source, &all_refs, opts)
+        .into_iter()
+        .collect();
+
+    for path in all_paths {
         let top = path.split('/').next().unwrap_or("");
         match top {
             "car" => {
@@ -238,10 +244,13 @@ pub fn pack_source_v2(
                 skipped += 1;
             }
             "specdb" | "rtext" | "text" | "config" | "cameras" => copy_paths.push(path),
-            "projects" if path.starts_with("projects/arcade/") && path.ends_with("/rtext.rt2") => {
+            "projects"
+                if (path.starts_with("projects/arcade/") || path.starts_with("projects/gtmode/"))
+                    && path.ends_with("/rtext.rt2") =>
+            {
                 copy_paths.push(path)
             }
-            "bgm" | "music" if opts.include_bgm => copy_paths.push(path),
+            "bgm" | "music" if bgm_selected.contains(path.as_str()) => copy_paths.push(path),
             _ => skipped += 1,
         }
     }

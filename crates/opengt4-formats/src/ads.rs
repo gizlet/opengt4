@@ -297,7 +297,7 @@ pub fn decode_ads(data: &[u8], max_seconds: Option<f32>) -> Result<DecodedAudio>
     })
 }
 
-fn decode_vag_block(blk: &[u8], s1: &mut f64, s2: &mut f64, out: &mut Vec<i16>) -> bool {
+pub fn decode_vag_block(blk: &[u8], s1: &mut f64, s2: &mut f64, out: &mut Vec<i16>) -> bool {
     let shift = (blk[0] & 0x0F).min(12) as i32;
     let predict = ((blk[0] >> 4) & 0x0F).min(4) as usize;
     let flags = blk[1];

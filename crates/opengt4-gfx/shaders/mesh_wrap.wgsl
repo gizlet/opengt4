@@ -68,7 +68,7 @@ fn vs_main(in: VsIn) -> VsOut {
 }
 
 // Note: NO `discard` in this shader so Mali/PowerVR GPUs keep hardware Early-Z / HSR enabled
-// for all opaque car & showroom geometry. Cutout foliage uses `mesh_cutout.wgsl`.
+// for all opaque car & showroom geometry. Cutout car parts use `mesh_car_cutout_wrap.wgsl`.
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     // Compute derivatives & wrapped atlas sample in uniform control flow.
@@ -98,9 +98,6 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     var base = vec3<f32>(0.80, 0.82, 0.86);
     var out_alpha = 1.0;
     if (mode == 0) {
-        if (alpha_mode == 1 && use_tex && tex.a < 0.20) {
-            discard;
-        }
         base = in.color.rgb * draw.diffuse.rgb;
         if (use_tex) {
             base = base * tex.rgb;

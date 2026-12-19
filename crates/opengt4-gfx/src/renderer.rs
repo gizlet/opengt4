@@ -70,6 +70,56 @@ fn align16(px: u32) -> u32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityPreset {
+    Handheld,
+    Balanced,
+    High,
+}
+
+impl QualityPreset {
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "handheld" | "low" => Some(Self::Handheld),
+            "balanced" | "medium" | "ps2" => Some(Self::Balanced),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Handheld => "handheld",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+        }
+    }
+
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::Handheld, false) => "HANDHELD",
+            (Self::Handheld, true) => "掌机流畅",
+            (Self::Balanced, false) => "BALANCED",
+            (Self::Balanced, true) => "均衡",
+            (Self::High, false) => "HIGH",
+            (Self::High, true) => "高画质",
+        }
+    }
+
+    pub fn step(self, delta: isize) -> Self {
+        let idx = match self {
+            Self::Handheld => 0isize,
+            Self::Balanced => 1,
+            Self::High => 2,
+        };
+        match (idx + delta).rem_euclid(3) {
+            0 => Self::Handheld,
+            1 => Self::Balanced,
+            _ => Self::High,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadingMode {
     Textured,
     Clay,
@@ -180,6 +230,7 @@ struct CarGpu {
     body_min_y: f32,
     rear_z_edge: f32,
     rear_y_mid: f32,
+    rear_x_half: f32,
     half_width: f32,
 }
 
@@ -392,6 +443,7 @@ pub struct Renderer {
     quad_verts: Vec<GpuVertex>,
     /// Optional 16px-aligned offscreen render target used when `render_scale < 1.0`.
     scale_rt: Option<(RenderTargetId, u32, u32)>,
+    mirror_rt: Option<RenderTargetId>,
     /// Legacy single-scene viewer mesh.
     viewer_scene: Option<(GpuMesh, bool, f32)>,
     /// Active race world.
@@ -406,6 +458,10 @@ pub struct Renderer {
     /// Far draw distance (meters) used to align fog fade with the race camera far plane.
     pub draw_dist: f32,
     pub env: EnvironmentStyle,
+    pub quality: QualityPreset,
+    pub mirror_enabled: bool,
+    /// Optional rear-facing mirror camera `(eye, back_dir)` set per frame while racing.
+    pub mirror_pose: Option<(Vec3, Vec3)>,
 }
 
 impl Renderer {
@@ -628,7 +684,9 @@ impl Renderer {
             data: Some(slice_as_bytes(&quad_idx)),
             label: "quad_stream_ibo",
         })?;
-        let default_draw_dist = if gpu.caps().is_gles { 450.0 } else { 950.0 };
+        let is_gles = gpu.caps().is_gles;
+        let default_draw_dist = if is_gles { 450.0 } else { 1050.0 };
+        let default_quality = if is_gles { QualityPreset::Handheld } else { QualityPreset::High };
 
         Ok(Self {
             gpu,
@@ -662,6 +720,7 @@ impl Renderer {
             quad_ebo,
             quad_verts: Vec::with_capacity(MAX_BATCH_QUADS * 4),
             scale_rt: None,
+            mirror_rt: None,
             viewer_scene: None,
             course: None,
             cars: Vec::new(),
@@ -672,7 +731,41 @@ impl Renderer {
             max_tex_dim: 0,
             draw_dist: default_draw_dist,
             env: EnvironmentStyle::default(),
+            quality: default_quality,
+            mirror_enabled: !is_gles,
+            mirror_pose: None,
         })
+    }
+
+    /// Apply a visual quality preset, updating draw distance and default mirror state.
+    pub fn set_quality(&mut self, q: QualityPreset) {
+        self.quality = q;
+        self.draw_dist = match q {
+            QualityPreset::Handheld => 450.0,
+            QualityPreset::Balanced => 760.0,
+            QualityPreset::High => 1050.0,
+        };
+        if q == QualityPreset::Handheld {
+            self.mirror_enabled = false;
+        }
+    }
+
+    fn ensure_mirror_rt(&mut self) -> Option<RenderTargetId> {
+        if let Some(id) = self.mirror_rt {
+            return Some(id);
+        }
+        let id = self
+            .gpu
+            .create_render_target(&RenderTargetDesc {
+                width: 224,
+                height: 64,
+                with_depth: true,
+                sampler: SamplerDesc::linear_clamp(),
+                label: "mirror_rt",
+            })
+            .ok()?;
+        self.mirror_rt = Some(id);
+        Some(id)
     }
 
     pub fn backend_label(&self) -> &'static str {
@@ -832,6 +925,7 @@ impl Renderer {
         let opts = BakeOptions::car(&skip, self.max_tex_dim);
         let baked = bake_model_sets(std::slice::from_ref(&car.body), &opts);
         let body = upload_baked_rgba_mesh(&mut self.gpu, &baked.mesh, &baked.textures);
+        let (lamp_y, lamp_x) = detect_rear_taillamp(&baked.mesh, car.bounds);
         let wheel_front = car
             .wheel_front
             .as_ref()
@@ -842,7 +936,7 @@ impl Renderer {
             .as_ref()
             .and_then(|w| bake_normalized_wheel(w, self.max_tex_dim))
             .map(|wb| upload_baked_rgba_mesh(&mut self.gpu, &wb.mesh, &wb.textures));
-        self.insert_car_gpu(body, None, wheel_front, wheel_rear, car.bounds, car.wheels)
+        self.insert_car_gpu(body, None, wheel_front, wheel_rear, car.bounds, car.wheels, lamp_y, lamp_x)
     }
 
     pub fn upload_baked_car(
@@ -873,9 +967,11 @@ impl Renderer {
         };
         let wheel_front = upload_wh(&mut self.gpu, &car.wheel_front);
         let wheel_rear = upload_wh(&mut self.gpu, &car.wheel_rear);
-        self.insert_car_gpu(body, body_lod1, wheel_front, wheel_rear, car.bounds, car.wheels)
+        let (lamp_y, lamp_x) = detect_rear_taillamp(&paint.body, car.bounds);
+        self.insert_car_gpu(body, body_lod1, wheel_front, wheel_rear, car.bounds, car.wheels, lamp_y, lamp_x)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_car_gpu(
         &mut self,
         body: GpuMesh,
@@ -884,6 +980,8 @@ impl Renderer {
         wheel_rear: Option<GpuMesh>,
         bounds: Aabb,
         wheels: WheelPlacement,
+        rear_y_mid: f32,
+        rear_x_half: f32,
     ) -> CarGpuHandle {
         let sz = bounds.size();
         let gpu = CarGpu {
@@ -895,7 +993,8 @@ impl Renderer {
             body_size: sz,
             body_min_y: bounds.min[1],
             rear_z_edge: bounds.max[2],
-            rear_y_mid: (bounds.min[1] + sz[1] * 0.56).clamp(0.50, 0.90),
+            rear_y_mid,
+            rear_x_half,
             half_width: (sz[0] * 0.5).clamp(0.65, 1.15),
         };
         for (idx, slot) in self.cars.iter_mut().enumerate() {
@@ -1046,7 +1145,17 @@ impl Renderer {
         };
         let used_scale_rt = scene_target.is_some() && scene_target != target;
         let is_gles = self.gpu.caps().is_gles;
+        let low_q = is_gles || self.quality == QualityPreset::Handheld;
         let flip_v = !self.gpu.caps().origin_top_left;
+        let mirror_tex = if !is_showroom
+            && self.mirror_enabled
+            && self.quality != QualityPreset::Handheld
+            && self.mirror_pose.is_some()
+        {
+            self.ensure_mirror_rt().map(|rt| (rt, self.gpu.render_target_texture(rt)))
+        } else {
+            None
+        };
         let scale_tex = if used_scale_rt {
             scene_target.map(|rt| self.gpu.render_target_texture(rt))
         } else {
@@ -1062,11 +1171,11 @@ impl Renderer {
 
         let vp = proj.mul(view);
         let frustum = Frustum::from_view_proj(vp);
-        let max_wheel_dist_sq = if is_gles { 40.0 * 40.0 } else { 85.0 * 85.0 };
-        let simple_wheel_dist_sq = if is_gles { 11.0 * 11.0 } else { 42.0 * 42.0 };
-        let lod_dist_sq = if is_gles { 11.0 * 11.0 } else { 40.0 * 40.0 };
-        let max_shadow_dist_sq = if is_gles { 48.0 * 48.0 } else { 80.0 * 80.0 };
-        let max_part_dist_sq = if is_gles { 65.0 * 65.0 } else { 220.0 * 220.0 };
+        let max_wheel_dist_sq = if low_q { 40.0 * 40.0 } else { 95.0 * 95.0 };
+        let simple_wheel_dist_sq = if low_q { 11.0 * 11.0 } else { 45.0 * 45.0 };
+        let lod_dist_sq = if low_q { 11.0 * 11.0 } else { 48.0 * 48.0 };
+        let max_shadow_dist_sq = if low_q { 48.0 * 48.0 } else { 90.0 * 90.0 };
+        let max_part_dist_sq = if low_q { 65.0 * 65.0 } else { 240.0 * 240.0 };
 
         // Pre-filter visible cars against the world-space frustum before building batched quads.
         let mut visible_idx: Vec<(usize, f32)> = Vec::with_capacity(cars.len());
@@ -1133,15 +1242,29 @@ impl Renderer {
                 continue;
             }
             let inst = &cars[ci];
+            if inst.ghost {
+                continue;
+            }
             let gpu = self.cars[inst.handle.0].as_ref().unwrap();
             let hx = gpu.body_size[0].max(1.5) * 0.61;
             let hz = gpu.body_size[2].max(3.2) * 0.55;
             let m = inst.shadow_matrix;
+            // Subtle directional sun offset in world XZ on sunlit outdoor courses.
+            let (sox, soz) = if !is_showroom && env.sky_mode <= 1 && env.sun_intensity > 0.1 {
+                let k = if env.sky_mode == 1 { 0.48 } else { 0.28 };
+                (-env.sun_dir[0] * k, -env.sun_dir[2] * k)
+            } else {
+                (0.0, 0.0)
+            };
+            let pt = |x: f32, y: f32, z: f32| {
+                let p = m.transform_point([x, y, z]);
+                [p[0] + sox, p[1], p[2] + soz]
+            };
             if push_quad(
-                m.transform_point([-hx, 0.03, -hz]),
-                m.transform_point([hx, 0.03, -hz]),
-                m.transform_point([hx, 0.03, hz]),
-                m.transform_point([-hx, 0.03, hz]),
+                pt(-hx, 0.03, -hz),
+                pt(hx, 0.03, -hz),
+                pt(hx, 0.03, hz),
+                pt(-hx, 0.03, hz),
                 [0.0, 0.0, 0.0, 0.72],
             ) {
                 shadow_quads += 1;
@@ -1151,13 +1274,16 @@ impl Renderer {
         let low_light = !is_showroom && env.sky_mode != 0;
         for &(ci, dist_sq) in &visible_idx {
             let inst = &cars[ci];
+            if inst.ghost {
+                continue;
+            }
             let near_lamps = is_showroom || dist_sq <= 90.0 * 90.0;
-            if (!inst.braking && !low_light) || !near_lamps {
+            if (!inst.braking && !inst.reversing && inst.afterfire <= 0.01 && !low_light) || !near_lamps {
                 continue;
             }
             let gpu = self.cars[inst.handle.0].as_ref().unwrap();
             let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
-            let bx = gpu.half_width * 0.62;
+            let bx = gpu.rear_x_half;
             let by = gpu.rear_y_mid + body_lift;
             let bz = gpu.rear_z_edge + 0.03;
             let m = inst.body_matrix;
@@ -1200,6 +1326,50 @@ impl Renderer {
                     ) {
                         brake_quads += 1;
                     }
+                }
+            }
+
+            // Crisp warm-white reverse backup lamps inboard of taillights.
+            if inst.reversing {
+                let rx = bx * 0.66;
+                for &side in &[-rx, rx] {
+                    if push_quad(
+                        m.transform_point([side - 0.12, by - 0.055, bz + 0.008]),
+                        m.transform_point([side + 0.12, by - 0.055, bz + 0.008]),
+                        m.transform_point([side + 0.12, by + 0.055, bz + 0.008]),
+                        m.transform_point([side - 0.12, by + 0.055, bz + 0.008]),
+                        [1.85, 1.80, 1.65, 0.90],
+                    ) {
+                        brake_quads += 1;
+                    }
+                }
+            }
+
+            // Exhaust afterfire flame burst on high-RPM downshift / throttle lift.
+            if inst.afterfire > 0.01 {
+                let af = inst.afterfire.clamp(0.0, 1.0);
+                let ex_y = (gpu.body_min_y + body_lift + 0.18).clamp(0.16, 0.42);
+                let ex_x = gpu.half_width * 0.48;
+                let ex_z = bz + 0.05;
+                let r_out = 0.24 * (0.65 + 0.55 * af);
+                let r_in = r_out * 0.48;
+                if push_quad(
+                    m.transform_point([-ex_x - r_out, ex_y - r_out * 0.8, ex_z]),
+                    m.transform_point([-ex_x + r_out, ex_y - r_out * 0.8, ex_z]),
+                    m.transform_point([-ex_x + r_out, ex_y + r_out * 0.8, ex_z]),
+                    m.transform_point([-ex_x - r_out, ex_y + r_out * 0.8, ex_z]),
+                    [1.90, 0.78, 0.16, 0.85 * af],
+                ) {
+                    brake_quads += 1;
+                }
+                if push_quad(
+                    m.transform_point([-ex_x - r_in, ex_y - r_in, ex_z + 0.02]),
+                    m.transform_point([-ex_x + r_in, ex_y - r_in, ex_z + 0.02]),
+                    m.transform_point([-ex_x + r_in, ex_y + r_in, ex_z + 0.02]),
+                    m.transform_point([-ex_x - r_in, ex_y + r_in, ex_z + 0.02]),
+                    [1.45, 1.75, 2.00, 0.92 * af],
+                ) {
+                    brake_quads += 1;
                 }
             }
 
@@ -1282,7 +1452,7 @@ impl Renderer {
         let quad_ebo = self.quad_ebo;
         let course_opt = &self.course;
         let car_list = &self.cars;
-        let hud = &self.hud;
+        let _hud = &self.hud;
 
         let visible_cars: Vec<(usize, &CarGpu, f32)> = visible_idx
             .into_iter()
@@ -1413,7 +1583,7 @@ impl Renderer {
             }
 
             // Sky at z = 1.0 (LEQUAL_READ): Early-Z skips ~65% of screen pixels already covered.
-            draw_sky(&mut pass, pipes, view, proj, !is_showroom, is_showroom, env, is_gles, &mut stats);
+            draw_sky(&mut pass, pipes, view, proj, !is_showroom, is_showroom, env, low_q, &mut stats);
 
             // Pass B: alpha-blended course decals, shadows, car glass, brake lights, particles.
             if !is_showroom {
@@ -1508,17 +1678,57 @@ impl Renderer {
                 part_quads,
                 &mut stats,
             );
-
-            if !used_scale_rt {
-                hud.draw(&mut pass, hud_verts, width, height);
-                if hud_verts > 0 {
-                    stats.draw_calls += 1;
-                    stats.triangles += hud_verts / 3;
-                }
-            }
         }
 
-        if let Some(stex) = scale_tex {
+        // Render optional compact live rearview mirror pass (Balanced/High only).
+        if let (Some((mrt, _)), Some((m_eye, m_fwd))) = (mirror_tex, self.mirror_pose) {
+            let m_tgt = [m_eye[0] + m_fwd[0] * 25.0, m_eye[1] + m_fwd[1] * 25.0, m_eye[2] + m_fwd[2] * 25.0];
+            let m_view = Mat4::look_at(m_eye, m_tgt, [0.0, 1.0, 0.0]);
+            let m_far = (self.draw_dist * 0.42).clamp(160.0, 380.0);
+            let m_proj = Mat4::perspective(46.0f32.to_radians(), 224.0 / 64.0, 0.6, m_far);
+            let m_vp = m_proj.mul(m_view);
+            let m_frustum = Frustum::from_view_proj(m_vp);
+            let mut m_wframe = make_frame_uniforms(m_vp, m_eye, true, true, (m_far * 0.30, m_far * 0.95), ShadingMode::Textured, env);
+            let m_cframe = make_frame_uniforms(m_vp, m_eye, false, true, (m_far * 0.30, m_far * 0.95), ShadingMode::Textured, env);
+            let pipes = &self.pipes;
+            let mut mpass = self.gpu.begin_pass(Some(mrt), PassAction::clear([env.fog_color[0], env.fog_color[1], env.fog_color[2], 1.0]));
+            if let Some(course) = &self.course {
+                let vls_pair = nearest_vls_pair(&course.vls_coords, m_eye[0], m_eye[2], 220.0, true);
+                mpass.set_uniform(0, &m_wframe);
+                draw_course_fast(&mut mpass, pipes, &course.world, &mut m_wframe, &m_frustum, vls_pair, m_eye, true, m_far, 1, &mut stats);
+            }
+            mpass.set_uniform(0, &m_cframe);
+            for inst in cars {
+                if inst.hidden || inst.ghost {
+                    continue;
+                }
+                let Some(Some(gpu)) = self.cars.get(inst.handle.0) else { continue };
+                let c = inst.body_matrix.transform_point([0.0, 0.7, 0.0]);
+                let d2 = (c[0] - m_eye[0]).powi(2) + (c[1] - m_eye[1]).powi(2) + (c[2] - m_eye[2]).powi(2);
+                if d2 < 2.5 || d2 > m_far * m_far || !m_frustum.intersects_sphere(c, 3.4) {
+                    continue;
+                }
+                let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
+                let bx = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
+                let bm = gpu.body_lod1.as_ref().unwrap_or(&gpu.body);
+                draw_gpu_mesh(&mut mpass, pipes, bm, bx, ShadingMode::Textured, None, None, 1, false, &mut stats);
+            }
+            draw_sky(&mut mpass, pipes, m_view, m_proj, true, false, env, true, &mut stats);
+        }
+
+        let mirror_rect = mirror_rect_px(width, height);
+        if !used_scale_rt {
+            if let Some((_, mtex)) = mirror_tex {
+                let mut mblit = self.gpu.begin_pass(target, PassAction::load());
+                blit_mirror_pip(&mut mblit, &self.pipes, mtex, mirror_rect, width, height, flip_v, &mut stats);
+            }
+            let mut hpass = self.gpu.begin_pass(target, PassAction::load());
+            self.hud.draw(&mut hpass, hud_verts, width, height);
+            if hud_verts > 0 {
+                stats.draw_calls += 1;
+                stats.triangles += hud_verts / 3;
+            }
+        } else if let Some(stex) = scale_tex {
             let mut out_pass = self
                 .gpu
                 .begin_pass(target, PassAction::clear([0.0, 0.0, 0.0, 1.0]));
@@ -1536,6 +1746,9 @@ impl Renderer {
             out_pass.draw(0, 3, 1);
             stats.draw_calls += 1;
             stats.triangles += 1;
+            if let Some((_, mtex)) = mirror_tex {
+                blit_mirror_pip(&mut out_pass, &self.pipes, mtex, mirror_rect, width, height, flip_v, &mut stats);
+            }
             self.hud.draw(&mut out_pass, hud_verts, width, height);
             if hud_verts > 0 {
                 stats.draw_calls += 1;
@@ -1984,6 +2197,89 @@ fn draw_gpu_mesh_ghost(
         stats.draw_calls += 1;
         stats.triangles += d.index_count / 3;
     }
+}
+
+/// Top-center rearview mirror rectangle `(x, y, w, h)` in pixels.
+pub fn mirror_rect_px(width: i32, height: i32) -> (i32, i32, i32, i32) {
+    let mw = ((width as f32) * 0.25).round().clamp(160.0, 360.0) as i32;
+    let mh = ((mw as f32) * (64.0 / 224.0)).round().clamp(44.0, 102.0) as i32;
+    let mx = (width - mw) / 2;
+    let my = ((height as f32) * 0.025).round().max(10.0) as i32;
+    (mx, my, mw, mh)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_mirror_pip(
+    pass: &mut Pass<'_>,
+    pipes: &Pipelines,
+    mtex: TextureId,
+    rect: (i32, i32, i32, i32),
+    out_w: i32,
+    out_h: i32,
+    flip_v: bool,
+    stats: &mut FrameStats,
+) {
+    let (mx, my, mw, mh) = rect;
+    pass.set_viewport(mx, my, mw, mh);
+    pass.set_pipeline(pipes.blit);
+    pass.set_uniform(
+        0,
+        &BlitUniforms {
+            params: [if flip_v { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
+        },
+    );
+    pass.set_bindings(&Bindings {
+        textures: &[mtex],
+        ..Default::default()
+    });
+    pass.draw(0, 3, 1);
+    pass.set_viewport(0, 0, out_w, out_h);
+    stats.draw_calls += 1;
+    stats.triangles += 1;
+}
+
+/// Estimate `(rear_y_mid, rear_x_half)` of a car's taillamps by inspecting vertices in the
+/// rear 10% of the body for red-dominant tint or translucent lamp glass, with height-aware
+/// fallback for roadsters & low-slung classics.
+fn detect_rear_taillamp(mesh: &BakedMesh, bounds: Aabb) -> (f32, f32) {
+    let sz = bounds.size();
+    let hw = (sz[0] * 0.5).clamp(0.65, 1.15);
+    let h = sz[1].max(0.75);
+    let z_cut = bounds.max[2] - (sz[2].max(2.5) * 0.10);
+    let y_lo = bounds.min[1] + h * 0.24;
+    let y_hi = bounds.min[1] + h * 0.80;
+    let mut sum_y = 0.0f64;
+    let mut sum_x = 0.0f64;
+    let mut sum_w = 0.0f64;
+    for d in &mesh.draws {
+        let start = d.index_offset as usize;
+        let end = (start + d.index_count as usize).min(mesh.indices.len());
+        let w_base = if d.alpha_mode == 2 { 2.0 } else { 1.0 };
+        for &idx in &mesh.indices[start..end] {
+            let Some(v) = mesh.vertices.get(idx as usize) else { continue };
+            let r = v.color[0] as u16;
+            let g = v.color[1] as u16;
+            let b = v.color[2] as u16;
+            if r < 72 || r * 2 <= g * 3 || r * 2 <= b * 3 {
+                continue;
+            }
+            let ax = v.pos[0].abs();
+            if v.pos[2] >= z_cut && v.pos[1] >= y_lo && v.pos[1] <= y_hi && ax > hw * 0.28 {
+                sum_y += v.pos[1] as f64 * w_base;
+                sum_x += ax as f64 * w_base;
+                sum_w += w_base;
+            }
+        }
+    }
+    if sum_w >= 12.0 {
+        let y = ((sum_y / sum_w) as f32).clamp(bounds.min[1] + h * 0.28, bounds.min[1] + h * 0.78);
+        let x = ((sum_x / sum_w) as f32).clamp(hw * 0.42, hw * 0.82);
+        return (y, x);
+    }
+    // Low-slung open-top/classic cars (height < 1.15 m) place lamps closer to 44% height.
+    let frac = if h < 1.16 { 0.46 } else { 0.56 };
+    let y = (bounds.min[1] + h * frac).clamp(0.42, 0.90);
+    (y, hw * 0.62)
 }
 
 impl Drop for Renderer {

@@ -490,6 +490,10 @@ impl RaceSession {
         for (i, entry) in entries.into_iter().enumerate() {
             let slot = runway.grid[i % grid_len];
             let mut state = CarState::spawn(slot.pos, slot.yaw, auto_tx || !entry.is_player);
+            if let Some(hit) = runway.sample_ground(slot.pos[0], slot.pos[2], slot.pos[1]) {
+                state.surface = hit.surface;
+                state.ground_normal = hit.normal;
+            }
             if entry.is_player {
                 state.abs_enabled = abs_enabled;
                 state.tcs_enabled = tcs_enabled;
@@ -1142,6 +1146,31 @@ impl RaceSession {
                     if self.racers[a].is_player || self.racers[b].is_player {
                         events.player_impact =
                             events.player_impact.max((-vn / 14.0).clamp(0.1, 1.0));
+                    }
+                    // Spawn orange-gold metal scrape sparks on firm impacts.
+                    if -vn > 3.2 && self.particles.len() < 220 {
+                        let base_y = 0.5 * (pa[1] + pb[1]) + 0.55;
+                        for _ in 0..7 {
+                            let sx = (self.next_rand() - 0.5) * 9.0;
+                            let sy = 2.0 + self.next_rand() * 5.0;
+                            let sz = (self.next_rand() - 0.5) * 9.0;
+                            let life = 0.22 + self.next_rand() * 0.20;
+                            let cg = 0.72 + self.next_rand() * 0.24;
+                            self.particles.push(SimParticle {
+                                pos: [cx, base_y, cz],
+                                vel: [
+                                    sx + nx * 3.5,
+                                    sy,
+                                    sz + nz * 3.5,
+                                ],
+                                size: 0.09,
+                                grow: -0.14,
+                                age: 0.0,
+                                life,
+                                peak_alpha: 0.96,
+                                color: [1.0, cg, 0.18, 0.96],
+                            });
+                        }
                     }
                 }
             }

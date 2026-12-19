@@ -29,6 +29,8 @@ pub struct SaveData {
     pub tcs_enabled: Option<bool>,
     pub muted: Option<bool>,
     pub camera_mode: Option<String>,
+    pub quality: Option<String>,
+    pub mirror: Option<bool>,
     pub best_laps: BTreeMap<String, BestLapRecord>,
 }
 
@@ -44,6 +46,8 @@ impl Default for SaveData {
             tcs_enabled: None,
             muted: None,
             camera_mode: None,
+            quality: None,
+            mirror: None,
             best_laps: BTreeMap::new(),
         }
     }
@@ -150,6 +154,12 @@ impl SaveData {
         if let Some(ref s) = self.camera_mode {
             let _ = writeln!(out, "  \"camera_mode\": \"{}\",", escape_str(s));
         }
+        if let Some(ref s) = self.quality {
+            let _ = writeln!(out, "  \"quality\": \"{}\",", escape_str(s));
+        }
+        if let Some(b) = self.mirror {
+            let _ = writeln!(out, "  \"mirror\": {b},");
+        }
         out.push_str("  \"best_laps\": {");
         let finite_laps: Vec<(&String, &BestLapRecord)> = self
             .best_laps
@@ -214,6 +224,12 @@ impl SaveData {
         }
         if let Some(JsonVal::Str(s)) = map.get("camera_mode") {
             data.camera_mode = Some(s.clone());
+        }
+        if let Some(JsonVal::Str(s)) = map.get("quality") {
+            data.quality = Some(s.clone());
+        }
+        if let Some(JsonVal::Bool(b)) = map.get("mirror") {
+            data.mirror = Some(*b);
         }
         if let Some(JsonVal::Obj(laps)) = map.get("best_laps") {
             for (cid, val) in laps {
@@ -451,6 +467,8 @@ mod tests {
             tcs_enabled: Some(false),
             muted: Some(true),
             camera_mode: Some("hood".to_string()),
+            quality: Some("balanced".to_string()),
+            mirror: Some(true),
             best_laps: BTreeMap::new(),
         };
         assert!(s.record_best_lap("track_a", 64.2185, "car_01"));

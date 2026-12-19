@@ -3,7 +3,7 @@
 
 use std::env;
 
-use opengt4_formats::runway::SurfaceKind;
+use opengt4_formats::runway::{SurfaceKind, TrackCondition};
 use opengt4_gfx::Hud2D;
 use opengt4_sim::physics::CarSpecs;
 use opengt4_sim::race::{
@@ -94,7 +94,7 @@ pub struct ShowroomUiState<'a> {
 }
 
 pub const SHOWROOM_ROWS: usize = 9;
-pub const PAUSE_ITEM_COUNT: usize = 11;
+pub const PAUSE_ITEM_COUNT: usize = 13;
 
 #[inline]
 fn tr<'a>(zh: bool, en: &'a str, cn: &'a str) -> &'a str {
@@ -443,6 +443,15 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
     hud.text_center(&hint, fw * 0.5, fh - 24.0 * s, 1.4 * s, [0.74, 0.80, 0.88, 0.92]);
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HudExtras<'a> {
+    pub quality_label: &'a str,
+    pub mirror_on: bool,
+    pub mirror_rect: Option<(i32, i32, i32, i32)>,
+    pub sun_screen: Option<[f32; 3]>,
+    pub hide_hud: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_race_hud(
     hud: &mut Hud2D,
@@ -455,11 +464,67 @@ pub fn draw_race_hud(
     render_scale: f32,
     zh: bool,
 ) {
+    draw_race_hud_ex(hud, w, h, race, pause_sel, muted, bgm_label, render_scale, zh, &HudExtras::default());
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_race_hud_ex(
+    hud: &mut Hud2D,
+    w: i32,
+    h: i32,
+    race: &RaceSession,
+    pause_sel: usize,
+    muted: bool,
+    bgm_label: Option<&str>,
+    render_scale: f32,
+    zh: bool,
+    extras: &HudExtras<'_>,
+) {
     let fw = w as f32;
     let fh = h as f32;
     let s = (fh / 720.0).clamp(0.60, 1.5);
     let p = race.player();
     let st = p.state;
+
+    // Subtle rain streaks on wet circuits (drawn behind HUD cards).
+    if race.runway.condition == TrackCondition::Wet && race.phase != RacePhase::Paused {
+        let spd = st.speed_mps.clamp(0.0, 75.0);
+        let t = race.race_clock;
+        for k in 0..34u32 {
+            let kf = k as f32;
+            let sx = ((kf * 137.5 + t * (90.0 + (k % 5) as f32 * 28.0)).rem_euclid(fw + 40.0)) - 20.0;
+            let sy = ((kf * 89.3 + t * (620.0 + (k % 7) as f32 * 95.0)).rem_euclid(fh + 60.0)) - 30.0;
+            let len = (18.0 + spd * 0.25 + (k % 3) as f32 * 8.0) * s;
+            let dx = -len * (0.14 + (k % 4) as f32 * 0.03);
+            hud.line(sx, sy, sx + dx, sy + len, 1.2 * s, [0.78, 0.86, 0.96, 0.20]);
+        }
+    }
+
+    // Subtle sun glare / lens flare when looking toward the sun.
+    if let Some([sx, sy, intensity]) = extras.sun_screen {
+        if intensity > 0.05 && race.phase != RacePhase::Paused {
+            let a = intensity.clamp(0.0, 1.0);
+            hud.circle(sx, sy, 92.0 * s, 28, [1.0, 0.92, 0.72, 0.14 * a]);
+            hud.circle(sx, sy, 42.0 * s, 20, [1.0, 0.96, 0.84, 0.24 * a]);
+            let cx0 = fw * 0.5;
+            let cy0 = fh * 0.5;
+            let vx = cx0 - sx;
+            let vy = cy0 - sy;
+            hud.circle(cx0 + vx * 0.28, cy0 + vy * 0.28, 22.0 * s, 16, [0.72, 0.88, 1.0, 0.10 * a]);
+            hud.circle(cx0 + vx * 0.62, cy0 + vy * 0.62, 14.0 * s, 14, [1.0, 0.78, 0.48, 0.12 * a]);
+        }
+    }
+
+    // Crisp metallic border around the live rearview mirror PIP when drawn.
+    if let Some((mx, my, mw, mh)) = extras.mirror_rect {
+        let (fx, fy, fw_m, fh_m) = (mx as f32, my as f32, mw as f32, mh as f32);
+        hud.rect_outline(fx - 2.0, fy - 2.0, fw_m + 4.0, fh_m + 4.0, 2.0, [0.12, 0.16, 0.24, 0.95]);
+        hud.rect_outline(fx - 0.5, fy - 0.5, fw_m + 1.0, fh_m + 1.0, 1.0, [0.58, 0.70, 0.86, 0.78]);
+    }
+
+    if extras.hide_hud && race.phase == RacePhase::Racing {
+        return;
+    }
 
     // Top-left: Position + Lap + Course.
     let tl_x = 22.0 * s;
@@ -581,6 +646,28 @@ pub fn draw_race_hud(
         }
     }
 
+    // Sector split delta toast below the lap timer card.
+    if race.sector_delta_timer > 0.0 && race.phase != RacePhase::Paused {
+        if let Some(sd) = race.last_sector_delta {
+            let s_num = race.current_sector.max(1);
+            let faster = sd <= 0.0;
+            let (col, bg) = if faster {
+                ([0.36, 0.96, 0.54, 1.0], [0.05, 0.20, 0.11, 0.84])
+            } else {
+                ([1.0, 0.44, 0.36, 1.0], [0.24, 0.07, 0.07, 0.84])
+            };
+            let txt = format!("S{s_num} {:+.3}s", sd);
+            let ts = 1.45 * s;
+            let bw = (hud.text_width(&txt, ts) + 20.0 * s).min(tr_w);
+            let bx = tr_x + tr_w - bw;
+            let bh = 23.0 * s;
+            hud.rect(bx, sub_y, bw, bh, bg);
+            hud.rect(bx + bw - 3.5 * s, sub_y, 3.5 * s, bh, col);
+            hud.text_right(&txt, bx + bw - 10.0 * s, sub_y + 5.5 * s, ts, col);
+            sub_y += bh + 5.0 * s;
+        }
+    }
+
     if let Some(track) = bgm_label {
         if !muted {
             hud.text_right(track, fw - 24.0 * s, sub_y, 1.2 * s, [0.80, 0.86, 0.94, 0.72]);
@@ -614,6 +701,55 @@ pub fn draw_race_hud(
 
     draw_assist_pill(hud, 144.0 * s, pill_y, 50.0 * s, pill_h, s, "TCS", st.tcs_enabled, st.tcs_active);
     draw_assist_pill(hud, 200.0 * s, pill_y, 50.0 * s, pill_h, s, "ABS", st.abs_enabled, st.abs_active);
+
+    // Compact 4-tire temp/wear & fuel widget above bottom-left surface pill (when wear enabled).
+    if race.wear_fuel_enabled {
+        let wx = 22.0 * s;
+        let wy = pill_y - 54.0 * s;
+        hud.rect(wx, wy, 72.0 * s, 46.0 * s, [0.04, 0.06, 0.11, 0.72]);
+        let offsets = [(8.0, 6.0), (28.0, 6.0), (8.0, 25.0), (28.0, 25.0)];
+        for (c, &(ox, oy)) in offsets.iter().enumerate() {
+            let tc = st.tire_temp_c[c];
+            let col = if tc < 55.0 {
+                [0.34, 0.70, 1.0, 0.95]
+            } else if tc < 98.0 {
+                [0.32, 0.90, 0.48, 0.95]
+            } else if tc < 116.0 {
+                [1.0, 0.72, 0.18, 0.95]
+            } else {
+                [1.0, 0.24, 0.20, 0.98]
+            };
+            let tw = 12.0 * s;
+            let th = 15.0 * s;
+            let fill = th * st.tire_wear[c].clamp(0.0, 1.0);
+            hud.rect(wx + ox * s, wy + oy * s, tw, th, [0.14, 0.18, 0.24, 0.9]);
+            hud.rect(wx + ox * s, wy + oy * s + (th - fill), tw, fill, col);
+        }
+        let fx = wx + 50.0 * s;
+        let fy = wy + 6.0 * s;
+        let fh_b = 34.0 * s;
+        let ffill = fh_b * st.fuel.clamp(0.0, 1.0);
+        let fcol = if st.fuel < 0.18 { [1.0, 0.26, 0.20, 0.98] } else { [1.0, 0.78, 0.22, 0.95] };
+        hud.rect(fx, fy, 10.0 * s, fh_b, [0.14, 0.18, 0.24, 0.9]);
+        hud.rect(fx, fy + (fh_b - ffill), 10.0 * s, ffill, fcol);
+    }
+
+    // Active penalty & pit-request status pills top-center.
+    if st.penalty_timer > 0.0 && race.phase == RacePhase::Racing {
+        let py = if extras.mirror_rect.is_some() { 94.0 * s } else { 22.0 * s };
+        let pw = 176.0 * s;
+        let px = (fw - pw) * 0.5;
+        hud.rect(px, py, pw, 28.0 * s, [0.62, 0.10, 0.08, 0.90]);
+        hud.rect_outline(px, py, pw, 28.0 * s, 1.4, [1.0, 0.42, 0.28, 0.95]);
+        let txt = format!("{} {:.1}s", tr(zh, "PENALTY", "罚时"), st.penalty_timer);
+        hud.text_center(&txt, fw * 0.5, py + 7.0 * s, 1.55 * s, [1.0, 0.94, 0.88, 1.0]);
+    } else if race.pit_requested && race.phase == RacePhase::Racing {
+        let py = if extras.mirror_rect.is_some() { 94.0 * s } else { 22.0 * s };
+        let pw = 128.0 * s;
+        let px = (fw - pw) * 0.5;
+        hud.rect(px, py, pw, 24.0 * s, [0.06, 0.26, 0.50, 0.88]);
+        hud.text_center(tr(zh, "PIT IN", "准备进站"), fw * 0.5, py + 6.0 * s, 1.4 * s, [0.76, 0.94, 1.0, 1.0]);
+    }
 
     let hint_raw = tr(
         zh,
@@ -787,6 +923,27 @@ pub fn draw_race_hud(
     let bh = if st.braking { bar_h * 0.92 } else { 0.0 };
     hud.rect(brk_x + 1.5, bar_y + bar_h - bh, bar_w - 3.0, bh, [0.98, 0.24, 0.20, 0.96]);
 
+    // Optional NOS bar next to brake when installed.
+    if p.specs.nos_boost_n > 1.0 {
+        let nx = brk_x - 16.0 * s;
+        hud.rect(nx, bar_y, bar_w * 0.85, bar_h, [0.04, 0.06, 0.11, 0.78]);
+        let nh = bar_h * st.nos_remaining.clamp(0.0, 1.0);
+        let nc = if st.nos_active { [0.48, 0.96, 1.0, 1.0] } else { [0.16, 0.62, 0.96, 0.92] };
+        hud.rect(nx + 1.5, bar_y + bar_h - nh, bar_w * 0.85 - 3.0, nh, nc);
+    }
+
+    // Compact G-force reticle bottom-right to the left of the pedals.
+    let gr = 20.0 * s;
+    let gx = brk_x - (if p.specs.nos_boost_n > 1.0 { 46.0 } else { 30.0 }) * s;
+    let gy = bar_y + bar_h - gr - 2.0 * s;
+    hud.circle(gx, gy, gr, 20, [0.04, 0.06, 0.11, 0.72]);
+    hud.arc_ring(gx, gy, gr - 1.0, gr, 0.0, std::f32::consts::TAU, 20, [0.36, 0.50, 0.68, 0.60]);
+    hud.line(gx - gr, gy, gx + gr, gy, 1.0, [0.36, 0.50, 0.68, 0.35]);
+    hud.line(gx, gy - gr, gx, gy + gr, 1.0, [0.36, 0.50, 0.68, 0.35]);
+    let gdx = (st.g_lat / 1.5).clamp(-1.0, 1.0) * (gr - 3.0 * s);
+    let gdy = (-st.g_long / 1.5).clamp(-1.0, 1.0) * (gr - 3.0 * s);
+    hud.circle(gx + gdx, gy + gdy, 3.6 * s, 10, [1.0, 0.78, 0.22, 0.96]);
+
     // Center: countdown lights / GO! / lap banner / wrong way.
     if race.phase == RacePhase::Countdown {
         let ci = race.countdown.ceil() as i32;
@@ -867,6 +1024,18 @@ pub fn draw_race_hud(
             (format!("{}: {}", tr(zh, "TCS", "牵引力 TCS"), if st.tcs_enabled { on } else { off }), true),
             (format!("{}: {}", tr(zh, "ABS", "防抱死 ABS"), if st.abs_enabled { on } else { off }), true),
             (format!("{}: {}%", tr(zh, "RENDER SCALE", "渲染精度"), scale_pct), true),
+            (
+                format!(
+                    "{}: {}",
+                    tr(zh, "QUALITY", "画质预设"),
+                    if extras.quality_label.is_empty() { "AUTO" } else { extras.quality_label }
+                ),
+                true,
+            ),
+            (
+                format!("{}: {}", tr(zh, "MIRROR", "后视镜"), if extras.mirror_on { on } else { off }),
+                true,
+            ),
             (format!("{}: {}", tr(zh, "LANGUAGE", "界面语言"), if zh { "中文" } else { "EN" }), true),
             (format!("{}: {}", tr(zh, "AUDIO", "音频"), if muted { tr(zh, "MUTE", "静音") } else { on }), true),
             (tr(zh, "NEXT BGM TRACK", "下一首配乐").to_string(), false),
@@ -875,8 +1044,8 @@ pub fn draw_race_hud(
         ];
         hud.rect(0.0, 0.0, fw, fh, [0.02, 0.03, 0.06, 0.62]);
         let mw = 392.0 * s;
-        let row_h = 37.0 * s;
-        let mh = 68.0 * s + PAUSE_ITEM_COUNT as f32 * row_h;
+        let row_h = 31.5 * s;
+        let mh = 64.0 * s + PAUSE_ITEM_COUNT as f32 * row_h;
         let mx = (fw - mw) * 0.5;
         let my = (fh - mh) * 0.5;
         hud.rect(mx, my, mw, mh, [0.05, 0.08, 0.14, 0.94]);
@@ -925,6 +1094,15 @@ pub fn draw_race_hud(
                 my + 52.0 * s,
                 1.55 * s,
                 [0.36, 0.98, 0.54, 1.0],
+            );
+        } else if race.mode == RaceMode::ArcadeRace && p.rank == 1 {
+            let pts = race.compute_aspec_points();
+            hud.text_center(
+                &format!("+{pts} A-SPEC PTS"),
+                fw * 0.5,
+                my + 52.0 * s,
+                1.55 * s,
+                [0.48, 0.86, 1.0, 1.0],
             );
         }
         let mut sorted: Vec<usize> = (0..race.racers.len()).collect();

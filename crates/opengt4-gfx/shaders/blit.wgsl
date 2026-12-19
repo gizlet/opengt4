@@ -1,5 +1,5 @@
 struct BlitUniforms {
-    params: vec4<f32>, // x = 1.0 to flip V (GL render targets), 0.0 otherwise (Vulkan)
+    params: vec4<f32>, // x = 1.0 flip V (GL RT), y = 1.0 flip U (rearview mirror)
 };
 
 @group(0) @binding(0) var<uniform> blit: BlitUniforms;
@@ -15,7 +15,8 @@ struct VsOut {
 fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     let x = select(-1.0, 3.0, vid == 1u);
     let y = select(-1.0, 3.0, vid == 2u);
-    let u = x * 0.5 + 0.5;
+    let u_raw = x * 0.5 + 0.5;
+    let u = select(u_raw, 1.0 - u_raw, blit.params.y > 0.5);
     let v_top_down = 0.5 - y * 0.5;
     let v = select(v_top_down, 1.0 - v_top_down, blit.params.x > 0.5);
     var out: VsOut;

@@ -9,9 +9,10 @@ use opengt4_formats::specdb::{
 };
 use opengt4_gfx::sdl::*;
 use opengt4_sim::career::{
-    classify_course_category, dealership_price_cr, format_credits, resolve_part_offer,
-    tire_price_cr, used_car_lot, CareerState, CourseCategory, PartSlot, UsedCarOffer,
-    CHASSIS_PRICE_CR, OIL_PRICE_CR, REPAINT_PRICE_CR, WASH_PRICE_CR, WING_PRICE_CR,
+    classify_course_category, dealership_price_cr, format_credits, license_test_parameters,
+    pick_license_loaner_car, resolve_part_offer, tire_price_cr, used_car_lot, CareerState,
+    CourseCategory, PartSlot, UsedCarOffer, CHASSIS_PRICE_CR, OIL_PRICE_CR, REPAINT_PRICE_CR,
+    WASH_PRICE_CR, WING_PRICE_CR,
 };
 use opengt4_sim::physics::{CarSpecs, TireCompound, TuningSetup};
 use opengt4_sim::race::{AiDifficulty, RaceMode};
@@ -538,8 +539,11 @@ impl GtModeController {
             }
             GtSubPage::Licenses => {
                 let db = db?;
-                if self.tab == 0 {
-                    let l = db.licenses.get(self.sel.min(db.licenses.len().saturating_sub(1)))?;
+                let tab_idx = self.tab % 6;
+                if tab_idx < 5 {
+                    let list: Vec<&LicenseTestRecord> =
+                        db.licenses.iter().filter(|l| l.tier == tab_idx as u8).collect();
+                    let l = list.get(self.sel.min(list.len().saturating_sub(1)))?;
                     Some(resolve_playable_course(&l.course_code, courses).0)
                 } else {
                     let m = db.missions.get(self.sel.min(db.missions.len().saturating_sub(1)))?;
@@ -922,27 +926,32 @@ impl GtModeController {
             GtSubPage::Licenses => {
                 let td = tab_delta + if inp.right { 1 } else if inp.left { -1 } else { 0 };
                 if td != 0 {
-                    self.tab = 1 - self.tab.min(1);
+                    self.tab = ((self.tab as isize + td).rem_euclid(6)) as usize;
                     self.sel = 0;
                 }
                 let Some(db) = db else { return GtAction::None };
-                if self.tab == 0 {
-                    nav_list(&mut self.sel, db.licenses.len(), inp.up, inp.down, step);
+                let tab_idx = self.tab % 6;
+                if tab_idx < 5 {
+                    let tier = tab_idx as u8;
+                    let list: Vec<&LicenseTestRecord> =
+                        db.licenses.iter().filter(|l| l.tier == tier).collect();
+                    nav_list(&mut self.sel, list.len(), inp.up, inp.down, step);
                     if inp.confirm {
-                        if let Some(test) = db.licenses.get(self.sel).cloned() {
+                        if let Some(&test) = list.get(self.sel) {
+                            let test = test.clone();
                             if courses.is_empty() { return GtAction::None; }
                             let (course_id, _) = resolve_playable_course(&test.course_code, courses);
-                            let (cid, p_idx) = career.active().map_or_else(
-                                || (cars.first().cloned().unwrap_or_default(), 0),
-                                |c| (c.car_id.clone(), c.paint_idx as usize),
-                            );
+                            let cid = pick_license_loaner_car(test.tier, test.number, cars, Some(db))
+                                .or_else(|| career.active().map(|c| c.car_id.clone()))
+                                .or_else(|| cars.first().cloned())
+                                .unwrap_or_default();
                             if cid.is_empty() { return GtAction::None; }
                             return GtAction::Launch(GtLaunchRequest {
                                 car_id: cid,
-                                paint_idx: p_idx,
+                                paint_idx: 0,
                                 course_id,
                                 laps: 1,
-                                mode: RaceMode::TimeTrial,
+                                mode: RaceMode::LicenseTest,
                                 difficulty: AiDifficulty::Normal,
                                 bspec: false,
                                 tuning: TuningSetup::default(),
@@ -1381,22 +1390,36 @@ impl GtModeController {
                 (if zh { "赛事大厅" } else { "EVENT HALL" }, if zh { "左右: 组别  A: 开赛  F/X: 切A/B-Spec  Y: 仅本包赛道" } else { "L/R: HALL  ENTER/A: RACE  F/X: A/B-SPEC  C/Y: EXACT  ESC: BACK" })
             }
             GtSubPage::Licenses => {
+                let tab_idx = self.tab % 6;
                 tabs = Some(GtTabBar {
                     labels: vec![
-                        if zh { "驾照中心 (B–S)" } else { "LICENSES (B-S)" }.into(),
-                        if zh { "驾驶任务 (34)" } else { "MISSIONS" }.into(),
+                        "B".into(),
+                        "A".into(),
+                        "IB".into(),
+                        "IA".into(),
+                        "S".into(),
+                        if zh { "任务 (34)" } else { "MISSIONS" }.into(),
                     ],
-                    active: self.tab.min(1),
+                    active: tab_idx,
                 });
                 if let Some(db) = db {
-                    if self.tab == 0 {
-                        for l in &db.licenses {
+                    if tab_idx < 5 {
+                        let tier = tab_idx as u8;
+                        let list: Vec<&LicenseTestRecord> =
+                            db.licenses.iter().filter(|l| l.tier == tier).collect();
+                        for l in &list {
                             let (play_crs, exact) = resolve_playable_course(&l.course_code, courses);
                             let crs_nm = db.course_name(&play_crs, zh);
+                            let (dist_m, rolling, _) = license_test_parameters(2400.0, l.tier, l.number);
+                            let tag = if rolling {
+                                format!("{:.0}m ROLL", dist_m)
+                            } else {
+                                format!("{:.0}m", dist_m)
+                            };
                             let mut it = GtListItem::simple(
                                 l.display_name(zh),
                                 format!("{crs_nm}{}", if exact { "" } else { " *" }),
-                                if zh { "1圈计时" } else { "1 LAP TT" },
+                                tag,
                             );
                             if let Some(&m) = career.license_medals.get(&l.code) {
                                 let (txt, col) = medal_badge(m);
@@ -1404,8 +1427,56 @@ impl GtModeController {
                             }
                             items.push(it);
                         }
-                        detail_title = if zh { "考照目标" } else { "LICENSE TEST" }.to_string();
-                        detail_note = if zh { "单圈计时挑战：完成 1 圈按成绩颁发金/银/铜牌并奖励 Cr。" } else { "1-lap standing time trial. Beat Gold/Silver/Bronze target pace for medals & Cr." }.to_string();
+                        let tlabel = LicenseTestRecord::tier_label(tier);
+                        let (brz, _slv, gld_c, tot) = career.license_tier_progress(tier, Some(db));
+                        detail_title = if zh {
+                            format!("{tlabel} 级驾照中心 ({brz}/{tot}  金:{gld_c})")
+                        } else {
+                            format!("LICENSE {tlabel} ({brz}/{tot}  GOLD:{gld_c})")
+                        };
+                        if let Some(&l) = list.get(self.sel.min(list.len().saturating_sub(1))) {
+                            let (dist_m, rolling, [tg, ts, tb]) =
+                                license_test_parameters(2400.0, l.tier, l.number);
+                            let loaner = pick_license_loaner_car(l.tier, l.number, cars, Some(db))
+                                .map(|id| car_name_short(Some(db), &id, zh))
+                                .unwrap_or_else(|| "—".into());
+                            detail_lines.push((
+                                if zh { "金牌目标" } else { "GOLD" }.into(),
+                                format!("{tg:.2}s"),
+                                gld,
+                            ));
+                            detail_lines.push((
+                                if zh { "银 / 铜" } else { "SLV / BRZ" }.into(),
+                                format!("{ts:.2}s / {tb:.2}s"),
+                                wht,
+                            ));
+                            detail_lines.push((
+                                if zh { "指定考车" } else { "LOANER" }.into(),
+                                loaner,
+                                cyn,
+                            ));
+                            detail_lines.push((
+                                if zh { "赛段 / 发车" } else { "DIST / START" }.into(),
+                                format!(
+                                    "{:.0} m  ({})",
+                                    dist_m,
+                                    if rolling {
+                                        if zh { "动态" } else { "ROLLING" }
+                                    } else if zh {
+                                        "静止"
+                                    } else {
+                                        "STANDING"
+                                    }
+                                ),
+                                wht,
+                            ));
+                            detail_note = if zh {
+                                "内置金牌幽灵车领跑！重撞护栏或驶出赛道超 1.2s 将直接判不合格。全通本级铜/银/金可获赠奖品战车！"
+                            } else {
+                                "Includes live Gold-pace Ghost! Hard wall hits or cutting off-track >1.2s = instant DQ. Clear all tests for Tier Prize Cars!"
+                            }
+                            .to_string();
+                        }
                         show_contour = contour;
                     } else {
                         for m in &db.missions {
@@ -1426,7 +1497,7 @@ impl GtModeController {
                         show_contour = contour;
                     }
                 }
-                (if zh { "驾照与任务" } else { "LICENSES & MISSIONS" }, if zh { "左右: 驾照/任务  A: 开始挑战  B: 返回" } else { "L/R: TAB  ENTER/A: START  ESC: BACK" })
+                (if zh { "驾照与任务" } else { "LICENSES & MISSIONS" }, if zh { "左右: 切换 B/A/IB/IA/S/任务  A: 开始考试  B: 返回" } else { "L/R: B/A/IB/IA/S/MISSIONS  ENTER/A: START  ESC: BACK" })
             }
             GtSubPage::TrackDay => {
                 let cat_tabs = if zh {

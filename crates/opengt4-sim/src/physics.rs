@@ -254,6 +254,8 @@ pub struct CarSpecs {
     pub is_supercharged: bool,
     /// True when equipped with a racing straight-cut transmission or race-spec drivetrain.
     pub is_straight_cut: bool,
+    /// Engine architecture for audio harmonics (`0=Inline, 1=V, 2=Boxer/Flat, 3=Rotary`).
+    pub engine_layout: u8,
 }
 
 impl Default for CarSpecs {
@@ -293,6 +295,7 @@ impl Default for CarSpecs {
             is_forced_induction: false,
             is_supercharged: false,
             is_straight_cut: false,
+            engine_layout: 0,
         }
     }
 }
@@ -401,6 +404,7 @@ impl CarSpecs {
             s.half_length = (rec.length_mm as f32 * 0.0005).clamp(1.45, 2.85);
         }
         s.cylinders = infer_cylinders(&rec.layout);
+        s.engine_layout = infer_engine_layout(&rec.layout);
 
         // Copy dyno curve (sorted & deduplicated by RPM).
         let mut pts: Vec<(f32, f32)> = rec
@@ -631,6 +635,8 @@ pub struct CarState {
     pub afterfire_timer: f32,
     /// Active speed-cap penalty seconds (wall hit / corner cut).
     pub penalty_timer: f32,
+    /// Aerodynamic slipstream tow strength (`0.0..=1.0`), reducing drag by up to 28% and downforce by 12%.
+    pub slipstream_factor: f32,
     /// 4-corner suspension compression estimate `[FL, FR, RL, RR]` (meters).
     pub susp_travel: [f32; 4],
 }
@@ -678,6 +684,7 @@ impl CarState {
             g_lat: 0.0,
             afterfire_timer: 0.0,
             penalty_timer: 0.0,
+            slipstream_factor: 0.0,
             susp_travel: [0.0; 4],
         }
     }
@@ -924,8 +931,10 @@ impl CarState {
         let wear_mul = 0.72 + 0.28 * avg_wear.clamp(0.0, 1.0);
         let temp_mul = (1.0 - ((avg_temp - 82.0).abs() / 160.0).min(0.14)).clamp(0.86, 1.02);
         let comp_mul = specs.tire_compound.grip_mul(self.surface);
-        let aero_f = 0.5 * 1.225 * specs.downforce_front * speed * speed;
-        let aero_r = 0.5 * 1.225 * specs.downforce_rear * speed * speed;
+        let slip_f = self.slipstream_factor.clamp(0.0, 1.0);
+        let aero_dirty_mul = 1.0 - 0.12 * slip_f;
+        let aero_f = 0.5 * 1.225 * specs.downforce_front * speed * speed * aero_dirty_mul;
+        let aero_r = 0.5 * 1.225 * specs.downforce_rear * speed * speed * aero_dirty_mul;
         let aero_down = aero_f + aero_r;
         let normal_load = specs.mass_kg * GRAVITY + aero_down;
         let mu = specs.grip_scale * surf_grip * comp_mul * wear_mul * temp_mul;
@@ -1016,8 +1025,9 @@ impl CarState {
             f_long -= v_fwd.signum() * specs.max_brake_n * 0.35;
         }
 
-        // Aerodynamic drag & rolling resistance + longitudinal slope gravity.
-        let f_aero = 0.5 * 1.225 * specs.drag_area * speed * speed;
+        // Aerodynamic drag (with v^2 slipstream tow reduction) & rolling resistance + slope gravity.
+        let aero_drag_mul = 1.0 - 0.28 * slip_f;
+        let f_aero = 0.5 * 1.225 * specs.drag_area * speed * speed * aero_drag_mul;
         let f_roll = specs.mass_kg * 0.15 * surf_drag;
         if speed > 0.05 {
             f_long -= (v_fwd / speed) * (f_aero + f_roll);
@@ -1540,6 +1550,28 @@ fn aligned_basis(pos: Vec3, yaw: f32, up_normal: Vec3) -> Mat4 {
     )
 }
 
+/// Classify engine architecture from `SpecDB` layout string for audio harmonics:
+/// `0 = Inline`, `1 = V / W`, `2 = Boxer / Flat`, `3 = Rotary`.
+pub fn infer_engine_layout(layout: &str) -> u8 {
+    let up = layout.to_ascii_uppercase();
+    if up.contains("ROTARY") || up.contains("WANKEL") || up.contains("RE") || up.contains("ロータリー") {
+        3
+    } else if up.contains("FLAT")
+        || up.contains("BOXER")
+        || up.contains("H4")
+        || up.contains("H6")
+        || up.contains("B4")
+        || up.contains("B6")
+        || up.contains("水平")
+    {
+        2
+    } else if up.starts_with('V') || up.contains("V6") || up.contains("V8") || up.contains("V10") || up.contains("V12") || up.contains("W12") {
+        1
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1733,5 +1765,34 @@ mod tests {
             corner_pin.speed_mps,
             corner_pin.pos
         );
+    }
+
+    #[test]
+    fn slipstream_reduces_high_speed_aero_drag() {
+        let mut rw = test_runway();
+        rw.ribbon.clear(); // Pure flat straight test plane (no oval tether).
+        let specs = CarSpecs::default();
+        let mut clean = CarState::spawn([0.0, 0.0, 0.0], 0.0, true);
+        clean.vel = [0.0, 0.0, 62.0];
+        clean.gear = 5;
+        clean.rpm = 5800.0;
+        let mut draft = clean;
+        draft.slipstream_factor = 1.0;
+
+        for _ in 0..90 {
+            clean.step(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() }, &rw, &specs, false);
+            draft.slipstream_factor = 1.0;
+            draft.step(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() }, &rw, &specs, false);
+        }
+        assert!(
+            draft.speed_mps > clean.speed_mps + 0.35,
+            "expected drafting car ({}) to pull clearly ahead of clean air ({})",
+            draft.speed_mps,
+            clean.speed_mps
+        );
+        assert_eq!(infer_engine_layout("Rotary 2-Rotor"), 3);
+        assert_eq!(infer_engine_layout("Flat-6"), 2);
+        assert_eq!(infer_engine_layout("V10"), 1);
+        assert_eq!(infer_engine_layout("Inline-4"), 0);
     }
 }

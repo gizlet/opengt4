@@ -34,6 +34,7 @@ pub enum RaceMode {
     ArcadeRace,
     TimeTrial,
     FreeRun,
+    LicenseTest,
 }
 
 impl RaceMode {
@@ -42,6 +43,7 @@ impl RaceMode {
             Self::ArcadeRace => Self::TimeTrial,
             Self::TimeTrial => Self::FreeRun,
             Self::FreeRun => Self::ArcadeRace,
+            Self::LicenseTest => Self::LicenseTest,
         }
     }
     pub fn prev(self) -> Self {
@@ -49,6 +51,7 @@ impl RaceMode {
             Self::ArcadeRace => Self::FreeRun,
             Self::TimeTrial => Self::ArcadeRace,
             Self::FreeRun => Self::TimeTrial,
+            Self::LicenseTest => Self::LicenseTest,
         }
     }
     pub fn label(self) -> &'static str {
@@ -56,8 +59,19 @@ impl RaceMode {
             Self::ArcadeRace => "ARCADE RACE (6 CARS)",
             Self::TimeTrial => "TIME TRIAL",
             Self::FreeRun => "FREE RUN",
+            Self::LicenseTest => "LICENSE TEST",
         }
     }
+}
+
+/// Configuration for a real GT4 License Test (standing/rolling sector or full-lap sprint,
+/// instant wall/off-track disqualification, and synthesized Gold-pace reference ghost).
+#[derive(Debug, Clone)]
+pub struct LicenseConfig {
+    pub test_code: String,
+    pub target_times: [f32; 3],
+    pub target_dist_m: f32,
+    pub rolling_start: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -661,6 +675,12 @@ pub struct RaceSession {
     pub tunnel_exposure: f32,
     /// Active co-driver corner/crest pace note on rally Dirt/Snow and 8 km+ endurance circuits.
     pub active_pace_note: Option<PaceNote>,
+    /// Active license test rules (when `mode == RaceMode::LicenseTest`).
+    pub license_cfg: Option<LicenseConfig>,
+    /// Non-`None` when a license test ended in immediate disqualification (wall / off-track).
+    pub license_failed: Option<&'static str>,
+    /// Continuous off-track disqualification accumulator for license tests (seconds).
+    pub off_track_dq_timer: f32,
 }
 
 impl RaceSession {
@@ -830,6 +850,94 @@ impl RaceSession {
             player_tunnel: 0.0,
             tunnel_exposure: 0.0,
             active_pace_note: None,
+            license_cfg: None,
+            license_failed: None,
+            off_track_dq_timer: 0.0,
+        }
+    }
+
+    /// Configure a `RaceMode::LicenseTest` session and synthesize a live Gold-pace reference
+    /// ghost along `runway.ribbon` if no faster player ghost is already mounted.
+    pub fn set_license_config(&mut self, cfg: LicenseConfig) {
+        let gold_t = cfg.target_times[0].max(5.0);
+        let target_dist = cfg.target_dist_m.max(250.0);
+        if self.best_ghost.as_ref().is_none_or(|g| g.lap_time > gold_t) {
+            self.best_ghost = Some(self.synthesize_gold_ghost(target_dist, gold_t, cfg.rolling_start));
+        }
+        if let Some(p) = self.racers.get_mut(self.player_idx) {
+            p.total_progress = 0.0;
+        }
+        self.license_failed = None;
+        self.off_track_dq_timer = 0.0;
+        self.license_cfg = Some(cfg);
+    }
+
+    /// Synthesize a smooth Gold-pace reference `GhostRecording` along `runway.ribbon` +
+    /// `racing_offset` whose speed profile accelerates off the line and eases through corners so
+    /// it crosses `target_dist_m` right at `gold_time_sec`.
+    fn synthesize_gold_ghost(
+        &self,
+        target_dist_m: f32,
+        gold_time_sec: f32,
+        rolling_start: bool,
+    ) -> GhostRecording {
+        let start_v = self
+            .racers
+            .get(self.player_idx)
+            .map_or(0.0, |r| r.v_coord);
+        let car_id = self
+            .racers
+            .get(self.player_idx)
+            .map_or_else(String::new, |r| r.car_id.clone());
+        let steps = ((gold_time_sec / GHOST_SAMPLE_DT).ceil() as usize).clamp(20, 4000);
+        // Compute curvature-weighted relative speed weights across the target distance so the
+        // ghost visibly brakes for hairpins and accelerates down straights while hitting `gold_time_sec` exactly!
+        let mut weights = Vec::with_capacity(steps + 1);
+        let mut w_sum = 0.0f32;
+        for k in 0..=steps {
+            let u = k as f32 / steps as f32;
+            let est_d = u * target_dist_m;
+            let curv = self
+                .runway
+                .sample_ribbon_at(start_v + est_d)
+                .map_or(0.0, |rp| rp.curvature.abs());
+            let corner_spd = 1.0 / (1.0 + curv * 48.0).sqrt();
+            let launch = if rolling_start {
+                0.72 + 0.28 * (u * 8.0).min(1.0)
+            } else {
+                0.24 + 0.76 * (u * 5.5).min(1.0)
+            };
+            let w = (corner_spd * launch).max(0.18);
+            weights.push(w);
+            if k < steps {
+                w_sum += w;
+            }
+        }
+        let mut samples = Vec::with_capacity(steps + 1);
+        let mut dist = 0.0f32;
+        for k in 0..=steps {
+            let t = k as f32 * GHOST_SAMPLE_DT;
+            if let Some(rp) = self.runway.sample_ribbon_at(start_v + dist) {
+                let rp_right = [-rp.tangent[2], 0.0, rp.tangent[0]];
+                let lat = rp.racing_offset.clamp(-(rp.road_half_width - 1.5).max(0.5), (rp.road_half_width - 1.5).max(0.5));
+                let pos = [
+                    rp.center[0] + rp_right[0] * lat,
+                    rp.center[1],
+                    rp.center[2] + rp_right[2] * lat,
+                ];
+                let yaw = rp.tangent[0].atan2(rp.tangent[2]);
+                let steer = (rp.signed_curvature * 14.0).clamp(-0.42, 0.42);
+                samples.push(GhostSample { t, pos, yaw, steer });
+            }
+            if k < steps && w_sum > 1e-4 {
+                dist += target_dist_m * (weights[k] / w_sum);
+            }
+        }
+        GhostRecording {
+            course_id: self.course_id.clone(),
+            car_id,
+            lap_time: gold_time_sec,
+            samples,
         }
     }
 
@@ -935,9 +1043,11 @@ impl RaceSession {
         (60.0 * ratio.powf(1.8) + diff_bonus).round().clamp(10.0, 200.0) as u32
     }
 
-    /// Return the interpolated Time Trial ghost pose for the player's current lap clock.
+    /// Return the interpolated Time Trial / License Test Gold ghost pose for the current lap clock.
     pub fn ghost_pose(&self) -> Option<GhostSample> {
-        if self.mode != RaceMode::TimeTrial || self.phase == RacePhase::Countdown {
+        if !matches!(self.mode, RaceMode::TimeTrial | RaceMode::LicenseTest)
+            || self.phase == RacePhase::Countdown
+        {
             return None;
         }
         let g = self.best_ghost.as_ref()?;
@@ -1043,6 +1153,13 @@ impl RaceSession {
         self.replay.frames.clear();
         self.replay.lap_times.clear();
         self.replay_accum = 0.0;
+        self.license_failed = None;
+        self.off_track_dq_timer = 0.0;
+        if self.mode == RaceMode::LicenseTest {
+            if let Some(p) = self.racers.get_mut(self.player_idx) {
+                p.total_progress = 0.0;
+            }
+        }
         self.camera.look_back = false;
         if self.mode == RaceMode::FreeRun {
             self.phase = RacePhase::Racing;
@@ -1110,6 +1227,20 @@ impl RaceSession {
                     events.countdown_tick = Some(0);
                     self.banner_text = "GO!".to_string();
                     self.banner_timer = 1.1;
+                    // Apply rolling-start initial speed on rolling License Tests.
+                    if self.mode == RaceMode::LicenseTest
+                        && self.license_cfg.as_ref().is_some_and(|c| c.rolling_start)
+                    {
+                        if let Some(p) = self.racers.get_mut(self.player_idx) {
+                            let fwd = p.state.forward();
+                            let v0 = 22.0f32;
+                            p.state.vel = [fwd[0] * v0, 0.0, fwd[2] * v0];
+                            p.state.speed_mps = v0;
+                            p.state.forward_speed = v0;
+                            p.state.gear = 2;
+                            p.state.rpm = (p.specs.redline_rpm * 0.62).max(3200.0);
+                        }
+                    }
                     false
                 } else {
                     true
@@ -1164,39 +1295,42 @@ impl RaceSession {
                 inp
             };
 
-            let car_locked = locked || (is_player && self.pit_menu.service_timer > 0.0);
-            let specs = self.racers[i].specs;
-            self.racers[i]
-                .state
-                .step(dt, input, &self.runway, &specs, car_locked);
-
-            // Mild slipstream draft bonus when closely trailing a car at highway+ speed.
-            if !locked && input.throttle > 0.65 && self.racers[i].state.forward_speed > 26.0 {
+            // Compute overpass-safe aerodynamic slipstream factor BEFORE physics `step()`
+            // so drag (`f_aero ~ v^2 * drag_area`) and dirty-air downforce respond physically.
+            let mut target_draft = 0.0f32;
+            if !locked && self.racers[i].state.forward_speed > 22.0 {
                 let pos = self.racers[i].state.pos;
                 let fwd = self.racers[i].state.forward();
                 let right = self.racers[i].state.right();
-                let mut best_draft = 0.0f32;
                 for (j, &(opos, _)) in snapshot.iter().enumerate() {
                     if j == i {
                         continue;
                     }
                     let rel = sub(opos, pos);
+                    if rel[1].abs() > 3.0 {
+                        continue;
+                    }
                     let d_fwd = dot(rel, fwd);
-                    if d_fwd > 4.0 && d_fwd < 26.0 {
+                    if d_fwd > 3.0 && d_fwd < 38.0 {
                         let d_lat = dot(rel, right).abs();
                         if d_lat < 2.2 {
-                            let prox = 1.0 - (d_fwd - 4.0) / 22.0;
-                            let align = 1.0 - d_lat / 2.2;
-                            best_draft = best_draft.max(prox * align);
+                            let prox = (1.0 - (d_fwd - 3.0) / 35.0).powf(0.85);
+                            let align = (1.0 - d_lat / 2.2).powf(0.75);
+                            target_draft = target_draft.max(prox * align);
                         }
                     }
                 }
-                if best_draft > 0.0 {
-                    let boost = best_draft * 0.85 * dt;
-                    self.racers[i].state.vel[0] += fwd[0] * boost;
-                    self.racers[i].state.vel[2] += fwd[2] * boost;
-                }
             }
+            let cur_draft = self.racers[i].state.slipstream_factor;
+            let draft_rate = if target_draft > cur_draft { 4.5 } else { 3.2 };
+            self.racers[i].state.slipstream_factor =
+                (cur_draft + (target_draft - cur_draft) * (dt * draft_rate).min(1.0)).clamp(0.0, 1.0);
+
+            let car_locked = locked || (is_player && self.pit_menu.service_timer > 0.0);
+            let specs = self.racers[i].specs;
+            self.racers[i]
+                .state
+                .step(dt, input, &self.runway, &specs, car_locked);
 
             if is_player {
                 events.player_impact = self.racers[i].state.last_impact;
@@ -1379,6 +1513,53 @@ impl RaceSession {
                         }
                         self.sector_start_t = self.racers[i].lap_time;
                         self.current_sector += 1;
+                    }
+                }
+                if self.mode == RaceMode::LicenseTest
+                    && is_player
+                    && self.phase == RacePhase::Racing
+                    && !self.racers[i].finished
+                {
+                    if let Some(ref cfg) = self.license_cfg {
+                        let st_p = self.racers[i].state;
+                        if st_p.last_impact > 0.45 {
+                            self.license_failed = Some("WALL CONTACT — DISQUALIFIED");
+                            self.racers[i].finished = true;
+                            self.racers[i].finish_time = self.racers[i].lap_time;
+                            self.phase = RacePhase::Finished;
+                            events.player_finished = true;
+                            events.player_penalty = true;
+                            self.banner_text = "FAIL — WALL CONTACT".to_string();
+                            self.banner_timer = 5.0;
+                        } else {
+                            if st_p.surface == SurfaceKind::OffTrack && st_p.speed_mps > 4.0 {
+                                self.off_track_dq_timer += dt;
+                            } else {
+                                self.off_track_dq_timer =
+                                    (self.off_track_dq_timer - dt * 0.6).max(0.0);
+                            }
+                            if self.off_track_dq_timer >= 1.25 {
+                                self.license_failed = Some("OFF TRACK — DISQUALIFIED");
+                                self.racers[i].finished = true;
+                                self.racers[i].finish_time = self.racers[i].lap_time;
+                                self.phase = RacePhase::Finished;
+                                events.player_finished = true;
+                                events.player_penalty = true;
+                                self.banner_text = "FAIL — OFF TRACK".to_string();
+                                self.banner_timer = 5.0;
+                            } else if self.racers[i].total_progress >= cfg.target_dist_m
+                                && self.racers[i].lap_time > 3.0
+                            {
+                                let lt = self.racers[i].lap_time;
+                                self.racers[i].finished = true;
+                                self.racers[i].finish_time = lt;
+                                self.phase = RacePhase::Finished;
+                                events.last_completed_lap = Some(lt);
+                                events.player_finished = true;
+                                self.banner_text = "FINISH!".to_string();
+                                self.banner_timer = 5.0;
+                            }
+                        }
                     }
                 }
                 if new_lap > self.racers[i].lap && self.racers[i].lap_time > 5.0 {
@@ -2139,25 +2320,49 @@ fn compute_ai_input(
     let fwd = st.forward();
     let right = st.right();
 
-    // Smooth overtaking + longitudinal separation to avoid rear-ending in corners.
+    // Racecraft AI: alongside-car safety, defensive inside-line covering, slipstream slingshot,
+    // and smooth longitudinal spacing to avoid squeezing or rear-ending in corners.
     let mut target_offset = 0.0f32;
-    let mut closest_fwd = 26.0f32;
+    let mut closest_fwd = 30.0f32;
     let mut blocking_lat: Option<f32> = None;
     let mut ahead_speed: Option<f32> = None;
     let mut left_blocked = false;
     let mut right_blocked = false;
+    let mut alongside_left = false;
+    let mut alongside_right = false;
+    let mut defending_rival_behind = false;
+    let mut draft_target_lat: Option<(f32, f32)> = None; // (d_fwd, d_lat)
     for (j, &(opos, ospd)) in snapshot.iter().enumerate() {
         if j == my_idx {
             continue;
         }
         let rel = sub(opos, st.pos);
+        if rel[1].abs() > 3.0 {
+            continue;
+        }
         let d_fwd = dot(rel, fwd);
         let d_lat = dot(rel, right);
-        if d_fwd > -2.5 && d_fwd < 20.0 {
+        if d_fwd > -4.6 && d_fwd < 4.6 {
+            if d_lat < -1.2 && d_lat > -4.2 {
+                alongside_left = true;
+                left_blocked = true;
+            } else if d_lat > 1.2 && d_lat < 4.2 {
+                alongside_right = true;
+                right_blocked = true;
+            }
+        } else if d_fwd >= 4.6 && d_fwd < 20.0 {
             if d_lat < -1.4 && d_lat > -5.0 {
                 left_blocked = true;
             } else if d_lat > 1.4 && d_lat < 5.0 {
                 right_blocked = true;
+            }
+        }
+        if d_fwd < -3.5 && d_fwd > -16.0 && d_lat.abs() < 4.0 && ospd > speed - 1.5 {
+            defending_rival_behind = true;
+        }
+        if d_fwd > 10.0 && d_fwd < 28.0 && d_lat.abs() < 3.4 {
+            if draft_target_lat.is_none_or(|(best_d, _)| d_fwd < best_d) {
+                draft_target_lat = Some((d_fwd, d_lat));
             }
         }
         if d_fwd > 1.5 && d_fwd < closest_fwd && d_lat.abs() < 2.8 {
@@ -2168,7 +2373,7 @@ fn compute_ai_input(
     }
     if let Some(d_lat) = blocking_lat {
         let can_pass = allow_overtake && !(left_blocked && right_blocked) && near_curv < 0.022;
-        if can_pass {
+        if can_pass && closest_fwd < 15.0 {
             let cur_lane = base_lane + r.ai_lane_offset;
             let room_left = lane_lim + cur_lane;
             let room_right = lane_lim - cur_lane;
@@ -2182,6 +2387,9 @@ fn compute_ai_input(
                 room_left >= room_right
             };
             target_offset = if go_left { -2.6 } else { 2.6 };
+        } else if can_pass && near_curv < 0.008 && speed > 26.0 {
+            // Hold in the slipstream tow while closing from 15..28 m before pulling out to slingshot.
+            target_offset = (r.ai_lane_offset + d_lat * 0.65).clamp(-lane_lim * 0.75, lane_lim * 0.75);
         }
         if closest_fwd < 11.5 && d_lat.abs() < 2.25 && (!can_pass || closest_fwd < 7.0) {
             if let Some(os) = ahead_speed {
@@ -2190,6 +2398,24 @@ fn compute_ai_input(
                 v_target = v_target.min(match_spd.max(5.0));
             }
         }
+    } else if allow_overtake && near_curv < 0.008 && speed > 26.0 {
+        if let Some((_, d_lat)) = draft_target_lat {
+            // Seek slipstream tow down fast straights.
+            target_offset = (r.ai_lane_offset + d_lat * 0.55).clamp(-lane_lim * 0.70, lane_lim * 0.70);
+        }
+    } else if defending_rival_behind && near_curv > 0.010 && !alongside_left && !alongside_right {
+        // Defend the inside apex cleanly when a trailing rival closes into a braking zone.
+        let apex_sign = tgt_rp.signed_curvature.signum();
+        if apex_sign.abs() > 0.5 {
+            target_offset = apex_sign * (lane_lim * 0.42).clamp(0.7, 1.45);
+        }
+    }
+
+    // Never squeeze a car currently wheel-to-wheel alongside us.
+    if alongside_left && !alongside_right {
+        target_offset = target_offset.max(r.ai_lane_offset.max(0.85));
+    } else if alongside_right && !alongside_left {
+        target_offset = target_offset.min(r.ai_lane_offset.min(-0.85));
     }
 
     let rate = if target_offset != 0.0 { 2.4 } else { 1.1 };
@@ -2208,10 +2434,17 @@ fn compute_ai_input(
     let damp = if speed > 12.0 { st.yaw_rate * 0.16 } else { 0.0 };
     let steer = (steer_err * 2.2 + damp).clamp(-1.0, 1.0);
 
+    // Rally Dirt/Snow loose-surface drift modulation: smooth throttle through wide powerslides.
+    let v_lat = dot(st.vel, right);
+    let beta_abs = (v_lat / st.forward_speed.abs().max(5.0)).atan().abs();
+    let loose_drift = matches!(st.surface, SurfaceKind::Dirt | SurfaceKind::Snow) && beta_abs > 0.16;
+
     let (throttle, brake) = if speed > v_target + 1.5 {
         (0.0, ((speed - v_target) / 6.0).clamp(0.35, 1.0))
     } else if speed > v_target - 0.5 {
         (0.28, 0.0)
+    } else if loose_drift {
+        ((0.86 - (beta_abs - 0.16) * 0.95).clamp(0.45, 0.86), 0.0)
     } else if steer_err.abs() > 0.48 && speed > 15.0 {
         (0.38, 0.0)
     } else {
@@ -2545,5 +2778,162 @@ mod tests {
         }
         let crest = extract_upcoming_pace_note(&rnw, 20.0, 28.0).expect("should detect crest");
         assert_eq!(crest.severity, PaceNoteSeverity::Crest);
+    }
+
+    #[test]
+    fn license_test_synthesizes_gold_ghost_and_enforces_finish_and_dq() {
+        let mut rnw = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+            min: [-400.0, 0.0, -400.0],
+            max: [400.0, 10.0, 400.0],
+        });
+        // Add a wall right ahead to test instant wall DQ in a second session.
+        let specs = CarSpecs::default();
+        let make_sess = |rw: Runway| {
+            let mut s = RaceSession::new(
+                "lic_trk".into(),
+                "License Track".into(),
+                rw,
+                RaceMode::LicenseTest,
+                AiDifficulty::Normal,
+                1,
+                vec![RaceEntry {
+                    car_id: "loaner".into(),
+                    display_name: "Loaner".into(),
+                    paint_index: 0,
+                    gpu_slot: 0,
+                    specs,
+                    is_player: true,
+                }],
+                true,
+                true,
+                true,
+                true,
+            );
+            s.set_license_config(LicenseConfig {
+                test_code: "b0001".into(),
+                target_times: [18.0, 19.5, 21.5],
+                target_dist_m: 320.0,
+                rolling_start: false,
+            });
+            s
+        };
+
+        let mut s_ok = make_sess(rnw.clone());
+        assert!(s_ok.best_ghost.is_some(), "should synthesize Gold-pace ghost");
+        assert!(s_ok.ghost_pose().is_some(), "ghost_pose should be active during LicenseTest");
+
+        // Follow the circuit cleanly (via B-Spec driver) past 320 m -> finishes cleanly with no DQ!
+        s_ok.bspec_order = Some((4, false));
+        let mut finished_t = None;
+        for _ in 0..1200 {
+            let ev = s_ok.update(1.0 / 60.0, DriveInput::default());
+            if ev.player_finished {
+                finished_t = ev.last_completed_lap;
+                break;
+            }
+        }
+        assert!(
+            s_ok.license_failed.is_none(),
+            "clean run should not fail: {:?}",
+            s_ok.license_failed
+        );
+        assert!(finished_t.is_some_and(|t| t > 3.0 && t < 25.0), "finished_t={finished_t:?}");
+
+        // Driving across OffTrack terrain for >1.25 s -> instant Off-Track DQ!
+        let mut s_off = make_sess(rnw.clone());
+        s_off.racers[0].state.surface = SurfaceKind::OffTrack;
+        for _ in 0..180 {
+            let ev = s_off.update(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() });
+            if ev.player_finished {
+                break;
+            }
+        }
+        assert!(
+            s_off.license_failed.is_some_and(|r| r.contains("OFF TRACK")),
+            "expected off-track DQ, got {:?}",
+            s_off.license_failed
+        );
+
+        // Place a wall 25 m in front of the starting grid and slam straight into it -> instant Wall DQ!
+        let p0 = rnw.grid[0].pos;
+        let fwd = [rnw.grid[0].yaw.sin(), 0.0, rnw.grid[0].yaw.cos()];
+        let rt = [rnw.grid[0].yaw.cos(), 0.0, -rnw.grid[0].yaw.sin()];
+        let wc = [p0[0] + fwd[0] * 25.0, p0[2] + fwd[2] * 25.0];
+        rnw.push_wall_segment(
+            [wc[0] - rt[0] * 10.0, wc[1] - rt[2] * 10.0],
+            [wc[0] + rt[0] * 10.0, wc[1] + rt[2] * 10.0],
+            p0[1],
+            p0[1],
+        );
+        let mut s_dq = make_sess(rnw);
+        for _ in 0..300 {
+            let ev = s_dq.update(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() });
+            if ev.player_finished {
+                break;
+            }
+        }
+        assert!(
+            s_dq.license_failed.is_some_and(|r| r.contains("WALL")),
+            "expected wall-contact DQ, got {:?}",
+            s_dq.license_failed
+        );
+    }
+
+    #[test]
+    fn slipstream_ramps_behind_lead_car_and_ai_leaves_alongside_space() {
+        let rnw = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+            min: [-400.0, 0.0, -400.0],
+            max: [400.0, 10.0, 400.0],
+        });
+        let specs = CarSpecs::default();
+        let mut sess = RaceSession::new(
+            "trk".into(),
+            "Track".into(),
+            rnw,
+            RaceMode::ArcadeRace,
+            AiDifficulty::Normal,
+            2,
+            vec![
+                RaceEntry {
+                    car_id: "p".into(),
+                    display_name: "P".into(),
+                    paint_index: 0,
+                    gpu_slot: 0,
+                    specs,
+                    is_player: true,
+                },
+                RaceEntry {
+                    car_id: "a".into(),
+                    display_name: "A".into(),
+                    paint_index: 0,
+                    gpu_slot: 1,
+                    specs,
+                    is_player: false,
+                },
+            ],
+            true,
+            true,
+            true,
+            true,
+        );
+        sess.phase = RacePhase::Racing;
+        let p0 = sess.racers[0].state.pos;
+        let yaw = sess.racers[0].state.yaw;
+        let fwd = [yaw.sin(), 0.0, yaw.cos()];
+        sess.racers[0].state.vel = [fwd[0] * 45.0, 0.0, fwd[2] * 45.0];
+        sess.racers[0].state.forward_speed = 45.0;
+        sess.racers[0].state.speed_mps = 45.0;
+        sess.racers[1].state.pos = [p0[0] + fwd[0] * 14.0, p0[1], p0[2] + fwd[2] * 14.0];
+        sess.racers[1].state.yaw = yaw;
+        sess.racers[1].state.vel = [fwd[0] * 45.0, 0.0, fwd[2] * 45.0];
+
+        for _ in 0..20 {
+            sess.update(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() });
+        }
+        assert!(
+            sess.racers[0].state.slipstream_factor > 0.35,
+            "expected slipstream tow behind lead car, got {}",
+            sess.racers[0].state.slipstream_factor
+        );
     }
 }

@@ -884,7 +884,7 @@ fn map_node_action(id: &str) -> MapNodeAction {
     match id {
         "Home" => sub(GtSubPage::Garage, None, None),
         "License" => sub(GtSubPage::Licenses, Some(0), None),
-        "Mission" => sub(GtSubPage::Licenses, Some(1), None),
+        "Mission" => sub(GtSubPage::Licenses, Some(5), None),
         "BeginnerHall" => sub(GtSubPage::EventHall, Some(EventHallKind::Beginner as usize), None),
         "ProfessionalHall" => sub(GtSubPage::EventHall, Some(EventHallKind::Professional as usize), None),
         "ExtremeHall" => sub(GtSubPage::EventHall, Some(EventHallKind::Extreme as usize), None),

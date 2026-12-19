@@ -164,6 +164,9 @@ pub struct BakeOptions<'a> {
     /// Optional secondary QEM LOD ratio (e.g. `Some(0.40)` for distant car `lod1`) sharing the
     /// exact same baked texture atlases and `uv_rect`s.
     pub secondary_lod_ratio: Option<f32>,
+    /// Optional course centerline points used for tiered distance-based LOD retention
+    /// (keeps road/curbs/barriers near-full detail while decimating distant scenery).
+    pub road_ribbon: Option<&'a [[f32; 3]]>,
 }
 
 impl<'a> BakeOptions<'a> {
@@ -180,6 +183,7 @@ impl<'a> BakeOptions<'a> {
             force_white_tile: false,
             lod_ratio: 1.0,
             secondary_lod_ratio: None,
+            road_ribbon: None,
         }
     }
 
@@ -196,6 +200,7 @@ impl<'a> BakeOptions<'a> {
             force_white_tile: false,
             lod_ratio: 1.0,
             secondary_lod_ratio: None,
+            road_ribbon: None,
         }
     }
 }
@@ -1076,7 +1081,7 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
         None
     };
 
-    let mesh = finalize_mesh_owned(subs, opts.is_course, do_chunk, opts.lod_ratio);
+    let mesh = finalize_mesh_owned(subs, opts.is_course, do_chunk, opts.lod_ratio, opts.road_ribbon);
 
     BakeOutput {
         mesh,
@@ -1368,11 +1373,49 @@ fn finalize_mesh(
     pack_batches(buckets)
 }
 
+fn tiered_course_ratio(base_ratio: f32, bounds: Aabb, ribbon: Option<&[[f32; 3]]>) -> f32 {
+    if base_ratio >= 0.98 {
+        return base_ratio;
+    }
+    let Some(pts) = ribbon else {
+        return base_ratio;
+    };
+    if pts.is_empty() || !bounds.is_valid() {
+        return base_ratio;
+    }
+    // Shortest XZ distance from `bounds` AABB to any point on the track centerline ribbon.
+    let mut min_d2 = f32::INFINITY;
+    for p in pts {
+        let cx = p[0].clamp(bounds.min[0], bounds.max[0]);
+        let cz = p[2].clamp(bounds.min[2], bounds.max[2]);
+        let dx = p[0] - cx;
+        let dz = p[2] - cz;
+        let d2 = dx * dx + dz * dz;
+        if d2 < min_d2 {
+            min_d2 = d2;
+            if d2 <= 1.0 {
+                break;
+            }
+        }
+    }
+    if min_d2 <= 36.0 * 36.0 {
+        // Tier 1: road surface, curbs, barriers, pit wall & gantries — keep crisp near-full mesh.
+        (base_ratio * 1.48).clamp(0.86, 1.0)
+    } else if min_d2 <= 115.0 * 115.0 {
+        // Tier 2: grandstands, trackside buildings & trees.
+        base_ratio.clamp(0.45, 0.95)
+    } else {
+        // Tier 3: distant background terrain & far buildings.
+        (base_ratio * 0.68).clamp(0.32, 0.56)
+    }
+}
+
 fn finalize_mesh_owned(
     subs: BTreeMap<SubKey, SubBuf>,
     is_course: bool,
     chunk_course: bool,
     ratio: f32,
+    road_ribbon: Option<&[[f32; 3]]>,
 ) -> BakedMesh {
     let mut buckets: BTreeMap<BatchKey, BatchBuf> = BTreeMap::new();
     for (skey, mut sub) in subs {
@@ -1381,12 +1424,17 @@ fn finalize_mesh_owned(
         } else {
             [0.0; 3]
         };
+        let eff_ratio = if is_course {
+            tiered_course_ratio(ratio, sub.bounds, road_ribbon)
+        } else {
+            ratio
+        };
         decimate_sub_buf(
             &mut sub.verts,
             &mut sub.indices,
             is_course,
             skey.alpha_mode,
-            ratio,
+            eff_ratio,
             origin,
         );
         append_sub_to_batch(&mut buckets, skey, sub, chunk_course);

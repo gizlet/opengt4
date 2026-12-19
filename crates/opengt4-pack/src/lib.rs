@@ -87,7 +87,7 @@ impl Default for PackOptions {
             max_texture_dim: 512,
             max_paints: 1,
             generate_lod: true,
-            course_lod_ratio: 0.35,
+            course_lod_ratio: 0.62,
         }
     }
 }

@@ -374,6 +374,7 @@ pub struct CourseAsset {
     pub name: String,
     pub world_sets: Vec<ModelSet>,
     pub sky_sets: Vec<ModelSet>,
+    pub horizon_sets: Vec<ModelSet>,
     pub env: Option<CourseEnv>,
     pub vls: Option<Vls0>,
     pub runway: Runway,
@@ -1105,7 +1106,8 @@ pub fn parse_course_asset(name: &str, data: &[u8]) -> Result<CourseAsset> {
         return Err(Error::Format("course file too small".to_string()));
     }
     let mut world_sets = Vec::new();
-    let sky_sets = Vec::new();
+    let mut sky_sets = Vec::new();
+    let mut horizon_sets = Vec::new();
     let mut bounds = Aabb::EMPTY;
 
     // Slot 1 is the primary full-detail world MDLS. (Slots 5 & 13 are low-detail
@@ -1134,8 +1136,29 @@ pub fn parse_course_asset(name: &str, data: &[u8]) -> Result<CourseAsset> {
         return Err(Error::Format("course contains no MDLS chunks".to_string()));
     }
 
-    // Leave sky_sets empty so the renderer's clean sunlit horizon gradient displays without
-    // an opaque untextured dome (PS2 slots 9/22 use runtime Env0 sky-blend shading).
+    // Slot 21: camera-centered photographic sky dome / cloud layers.
+    let off21 = r_u32(data, 21 * 4) as usize;
+    if off21 >= 0x100 && off21 + 0x50 <= data.len() && &data[off21..off21 + 4] == MDLS_MAGIC {
+        if let Ok(ms) = parse_mdls(&data[off21..], true) {
+            let sz = ms.bounds.size();
+            let has_tex = ms.texture_sets.iter().any(|ts| !ts.textures.is_empty());
+            if !ms.shapes.is_empty() && sz[0].max(sz[2]) > 2.0 && (has_tex || ms.bounds.radius() > 30.0) {
+                sky_sets.push(ms);
+            }
+        }
+    }
+
+    // Slot 22: world-space distant horizon (mountains / city skylines).
+    let off22 = r_u32(data, 22 * 4) as usize;
+    if off22 >= 0x100 && off22 + 0x50 <= data.len() && &data[off22..off22 + 4] == MDLS_MAGIC {
+        if let Ok(ms) = parse_mdls(&data[off22..], true) {
+            let sz = ms.bounds.size();
+            let has_tex = ms.texture_sets.iter().any(|ts| !ts.textures.is_empty());
+            if !ms.shapes.is_empty() && has_tex && sz[0].max(sz[2]) > 50.0 {
+                horizon_sets.push(ms);
+            }
+        }
+    }
 
     // Slot 2: Vls0 precomputed visibility list paired with slot 1 world MDLS.
     let vls = if world_sets.len() == 1 && off1 >= 0x100 {
@@ -1172,6 +1195,7 @@ pub fn parse_course_asset(name: &str, data: &[u8]) -> Result<CourseAsset> {
         name: name.to_string(),
         world_sets,
         sky_sets,
+        horizon_sets,
         env,
         vls,
         runway,

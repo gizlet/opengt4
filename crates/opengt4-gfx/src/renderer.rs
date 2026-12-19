@@ -264,6 +264,8 @@ impl CarGpu {
 struct CourseGpu {
     world: GpuMesh,
     sky: Option<GpuMesh>,
+    sky_radius: f32,
+    horizon: Option<GpuMesh>,
     vls_coords: Vec<[f32; 2]>,
     radius: f32,
 }
@@ -690,7 +692,7 @@ impl Renderer {
             label: "quad_stream_ibo",
         })?;
         let is_gles = gpu.caps().is_gles;
-        let default_draw_dist = if is_gles { 450.0 } else { 1050.0 };
+        let default_draw_dist = if is_gles { 650.0 } else { 1100.0 };
         let default_quality = if is_gles { QualityPreset::Handheld } else { QualityPreset::High };
 
         Ok(Self {
@@ -747,9 +749,9 @@ impl Renderer {
     pub fn set_quality(&mut self, q: QualityPreset) {
         self.quality = q;
         self.draw_dist = match q {
-            QualityPreset::Handheld => 450.0,
-            QualityPreset::Balanced => 760.0,
-            QualityPreset::High => 1050.0,
+            QualityPreset::Handheld => 650.0,
+            QualityPreset::Balanced => 860.0,
+            QualityPreset::High => 1100.0,
         };
         if q == QualityPreset::Handheld {
             self.mirror_enabled = false;
@@ -798,6 +800,9 @@ impl Renderer {
             if let Some(s) = &c.sky {
                 total += s.vram_tex_bytes;
             }
+            if let Some(h) = &c.horizon {
+                total += h.vram_tex_bytes;
+            }
         }
         for car in self.cars.iter().flatten() {
             total += car.vram_tex_bytes();
@@ -817,6 +822,9 @@ impl Renderer {
             c.world.destroy(&mut self.gpu);
             if let Some(s) = c.sky {
                 s.destroy(&mut self.gpu);
+            }
+            if let Some(h) = c.horizon {
+                h.destroy(&mut self.gpu);
             }
         }
         self.env = EnvironmentStyle::default();
@@ -855,6 +863,7 @@ impl Renderer {
             force_white_tile: false,
             lod_ratio: 1.0,
             secondary_lod_ratio: None,
+            road_ribbon: None,
         };
         let baked = bake_model_sets(&scene.model_sets, &opts);
         let mesh = upload_baked_rgba_mesh(&mut self.gpu, &baked.mesh, &baked.textures);
@@ -868,12 +877,26 @@ impl Renderer {
         let opts = BakeOptions::course(&empty, self.max_tex_dim, course.vls.as_ref());
         let baked = bake_model_sets(&course.world_sets, &opts);
         let world = upload_baked_rgba_mesh(&mut self.gpu, &baked.mesh, &baked.textures);
-        let sky = if !course.sky_sets.is_empty() {
+        let (sky, sky_radius) = if !course.sky_sets.is_empty() {
             let mut s_opts = BakeOptions::course(&empty, self.max_tex_dim, None);
             s_opts.unlit_all = true;
             s_opts.chunk_course = false;
             let sb = bake_model_sets(&course.sky_sets, &s_opts);
-            Some(upload_baked_rgba_mesh(&mut self.gpu, &sb.mesh, &sb.textures))
+            let rad = course
+                .sky_sets
+                .iter()
+                .map(|m| m.bounds.radius())
+                .fold(10.0f32, f32::max);
+            (Some(upload_baked_rgba_mesh(&mut self.gpu, &sb.mesh, &sb.textures)), rad)
+        } else {
+            (None, 100.0)
+        };
+        let horizon = if !course.horizon_sets.is_empty() {
+            let mut h_opts = BakeOptions::course(&empty, self.max_tex_dim, None);
+            h_opts.unlit_all = true;
+            h_opts.chunk_course = false;
+            let hb = bake_model_sets(&course.horizon_sets, &h_opts);
+            Some(upload_baked_rgba_mesh(&mut self.gpu, &hb.mesh, &hb.textures))
         } else {
             None
         };
@@ -886,11 +909,17 @@ impl Renderer {
             .as_ref()
             .map(|v| v.nodes.iter().map(|n| [n.x, n.z]).collect())
             .unwrap_or_default();
-        let draws = world.draws.len() + sky.as_ref().map_or(0, |s| s.draws.len());
-        let vram = world.vram_tex_bytes + sky.as_ref().map_or(0, |s| s.vram_tex_bytes);
+        let draws = world.draws.len()
+            + sky.as_ref().map_or(0, |s| s.draws.len())
+            + horizon.as_ref().map_or(0, |h| h.draws.len());
+        let vram = world.vram_tex_bytes
+            + sky.as_ref().map_or(0, |s| s.vram_tex_bytes)
+            + horizon.as_ref().map_or(0, |h| h.vram_tex_bytes);
         self.course = Some(CourseGpu {
             world,
             sky,
+            sky_radius,
+            horizon,
             vls_coords,
             radius: course.bounds.radius().max(100.0),
         });
@@ -903,23 +932,47 @@ impl Renderer {
         pack: &PackV2Reader,
     ) -> (usize, usize) {
         self.clear_course();
-        let (world_tex, world_grads, vram) =
+        let (world_tex, world_grads, world_vram) =
             upload_pack_textures(&mut self.gpu, &course.world_tex_keys, pack);
         let world = upload_baked_mesh_with_handles(
             &mut self.gpu,
             &course.world,
             world_tex,
             &world_grads,
-            vram,
+            world_vram,
         );
+        let (sky, sky_radius) = if let Some((sm, sk)) = &course.sky {
+            let (stex, sgrads, svram) = upload_pack_textures(&mut self.gpu, sk, pack);
+            let mut sb = Aabb::EMPTY;
+            for d in &sm.draws {
+                sb.merge(d.bounds);
+            }
+            let rad = if sb.is_valid() { sb.radius().max(5.0) } else { 100.0 };
+            (Some(upload_baked_mesh_with_handles(&mut self.gpu, sm, stex, &sgrads, svram)), rad)
+        } else {
+            (None, 100.0)
+        };
+        let horizon = if let Some((hm, hk)) = &course.horizon {
+            let (htex, hgrads, hvram) = upload_pack_textures(&mut self.gpu, hk, pack);
+            Some(upload_baked_mesh_with_handles(&mut self.gpu, hm, htex, &hgrads, hvram))
+        } else {
+            None
+        };
         self.env = course
             .env
             .map(|e| EnvironmentStyle::from_course_env(e, &course.name))
             .unwrap_or_default();
-        let draws = world.draws.len();
+        let draws = world.draws.len()
+            + sky.as_ref().map_or(0, |s| s.draws.len())
+            + horizon.as_ref().map_or(0, |h| h.draws.len());
+        let vram = world.vram_tex_bytes
+            + sky.as_ref().map_or(0, |s| s.vram_tex_bytes)
+            + horizon.as_ref().map_or(0, |h| h.vram_tex_bytes);
         self.course = Some(CourseGpu {
             world,
-            sky: None,
+            sky,
+            sky_radius,
+            horizon,
             vls_coords: course.vls_coords.clone(),
             radius: course.bounds.radius().max(100.0),
         });
@@ -1221,10 +1274,10 @@ impl Renderer {
 
         let vp = proj.mul(view);
         let frustum = Frustum::from_view_proj(vp);
-        let max_wheel_dist_sq = if low_q { 40.0 * 40.0 } else { 95.0 * 95.0 };
-        let simple_wheel_dist_sq = if low_q { 11.0 * 11.0 } else { 45.0 * 45.0 };
-        let lod_dist_sq = if low_q { 11.0 * 11.0 } else { 48.0 * 48.0 };
-        let max_shadow_dist_sq = if low_q { 48.0 * 48.0 } else { 90.0 * 90.0 };
+        let max_wheel_dist_sq = if low_q { 62.0 * 62.0 } else { 95.0 * 95.0 };
+        let simple_wheel_dist_sq = if low_q { 22.0 * 22.0 } else { 48.0 * 48.0 };
+        let lod_dist_sq = if low_q { 42.0 * 42.0 } else { 72.0 * 72.0 };
+        let max_shadow_dist_sq = if low_q { 58.0 * 58.0 } else { 95.0 * 95.0 };
         let max_part_dist_sq = if low_q { 65.0 * 65.0 } else { 240.0 * 240.0 };
 
         // Pre-filter visible cars against the world-space frustum before building batched quads.
@@ -1648,13 +1701,32 @@ impl Renderer {
             // Sky at z = 1.0 (LEQUAL_READ): Early-Z skips ~65% of screen pixels already covered.
             draw_sky(&mut pass, pipes, view, proj, !is_showroom, is_showroom, env, low_q, &mut stats);
 
-            // Pass B: alpha-blended course decals, shadows, car glass, brake lights, particles.
+            // Pass B: authentic course sky dome (slot 21) & distant horizon (slot 22) behind world,
+            // followed by alpha-blended course decals, shadows, car glass, brake lights, particles.
             if !is_showroom {
                 if let Some(course) = course_opt {
                     if let Some(sky) = &course.sky {
-                        pass.set_uniform(0, &world_frame);
+                        let vp_sky = infinity_proj(proj, 0.99999).mul(view);
+                        let mut sky_env = env;
+                        sky_env.fog_max = 0.0;
+                        let sky_frame = make_frame_uniforms(vp_sky, eye, true, false, (5000.0, 9000.0), shading, sky_env);
+                        pass.set_uniform(0, &sky_frame);
                         stats.ubo_uploads += 1;
-                        draw_gpu_mesh(&mut pass, pipes, sky, Mat4::IDENTITY, shading, None, None, 3, true, &mut stats);
+                        let dome_scale = (260.0 / course.sky_radius.max(4.0)).clamp(1.0, 40.0);
+                        let sky_model = Mat4::translation([eye[0], eye[1] * 0.15, eye[2]])
+                            .mul(Mat4::scale([dome_scale, dome_scale, dome_scale]));
+                        let sky_gain = if env.sky_mode == 0 { 1.18 } else { 1.0 };
+                        draw_sky_layer(&mut pass, pipes, sky, sky_model, shading, sky_gain, &mut stats);
+                    }
+                    if let Some(horizon) = &course.horizon {
+                        let vp_hor = infinity_proj(proj, 0.99998).mul(view);
+                        let mut hor_env = env;
+                        hor_env.fog_max = hor_env.fog_max.min(0.28);
+                        let hor_frame = make_frame_uniforms(vp_hor, eye, true, true, (1200.0, 4800.0), shading, hor_env);
+                        pass.set_uniform(0, &hor_frame);
+                        stats.ubo_uploads += 1;
+                        let hor_gain = if env.sky_mode == 0 { 1.12 } else { 1.0 };
+                        draw_sky_layer(&mut pass, pipes, horizon, Mat4::IDENTITY, shading, hor_gain, &mut stats);
                     }
                     if use_fast_course {
                         draw_course_fast(
@@ -1796,10 +1868,20 @@ impl Renderer {
                 .gpu
                 .begin_pass(target, PassAction::clear([0.0, 0.0, 0.0, 1.0]));
             out_pass.set_pipeline(self.pipes.blit);
+            let bloom_strength = match self.quality {
+                QualityPreset::Handheld => 0.12,
+                QualityPreset::Balanced => 0.16,
+                QualityPreset::High => 0.18,
+            };
+            let bloom_step = if self.quality == QualityPreset::Handheld {
+                0.0
+            } else {
+                1.6 / rw.max(1) as f32
+            };
             out_pass.set_uniform(
                 0,
                 &BlitUniforms {
-                    params: [if flip_v { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                    params: [if flip_v { 1.0 } else { 0.0 }, 0.0, bloom_strength, bloom_step],
                 },
             );
             out_pass.set_bindings(&Bindings {
@@ -2002,8 +2084,8 @@ fn draw_course_fast(
     let mut cur_tex = TextureId::INVALID;
     let mut cur_grad: Option<[u32; 2]> = None;
     let far_sq = draw_dist * draw_dist;
-    let blend_sq = (draw_dist * if is_gles { 0.25 } else { 0.72 }).powi(2);
-    let cutout_sq = (draw_dist * if is_gles { 0.48 } else { 0.85 }).powi(2);
+    let blend_sq = (draw_dist * if is_gles { 0.36 } else { 0.78 }).powi(2);
+    let cutout_sq = (draw_dist * if is_gles { 0.62 } else { 0.88 }).powi(2);
     for d in &mesh.draws {
         let is_blend = d.alpha_mode == 2;
         if (pass_mask == 1 && is_blend) || (pass_mask == 2 && !is_blend) {
@@ -2201,6 +2283,86 @@ fn draw_gpu_mesh(
             stats.ubo_uploads += 1;
             cur_ukey = Some(ukey);
         }
+        pass.draw_indexed(d.index_offset as u32, d.index_count, 1);
+        stats.draw_calls += 1;
+        stats.triangles += d.index_count / 3;
+    }
+}
+
+/// Construct a perspective projection that pins clip-space depth to `z_ndc_target`
+/// (`< 1.0`) after `mesh.wgsl`'s `clip.z = clip.z * 0.5 + clip.w * 0.5`, so sky domes and
+/// distant mountain skylines pass `LEQUAL` behind all foreground track/car pixels without
+/// far-plane clipping or extra render passes.
+fn infinity_proj(proj: Mat4, z_ndc_target: f32) -> Mat4 {
+    let mut m = proj;
+    let raw_z_k = 2.0 * z_ndc_target - 1.0;
+    m.0[10] = -raw_z_k;
+    m.0[14] = 0.0;
+    m
+}
+
+/// Draw a sky dome or distant horizon mesh with `LEQUAL_READ` (`depth_write = false`),
+/// `CullMode::None`, unlit, alpha-blending textured silhouettes cleanly against the sky.
+fn draw_sky_layer(
+    pass: &mut Pass<'_>,
+    pipes: &Pipelines,
+    mesh: &GpuMesh,
+    model: Mat4,
+    shading: ShadingMode,
+    gain: f32,
+    stats: &mut FrameStats,
+) {
+    let wire = shading == ShadingMode::Wireframe;
+    let mut cur_pipe = PipelineId::INVALID;
+    let mut cur_tex = TextureId::INVALID;
+    for d in &mesh.draws {
+        let use_wrap = !wire && d.is_wrapped && mesh.rect_vbo.is_some();
+        let pipe = if wire {
+            pipes.mesh_wire
+        } else if use_wrap {
+            pipes.mesh_blend_wrap
+        } else {
+            pipes.mesh_blend
+        };
+        let tex = if d.texture.is_valid() {
+            d.texture
+        } else {
+            pipes.white_tex
+        };
+        if pipe != cur_pipe {
+            pass.set_pipeline(pipe);
+            cur_pipe = pipe;
+            cur_tex = TextureId::INVALID;
+        }
+        if tex != cur_tex {
+            let vbs_one = [mesh.vbo];
+            let vbs_two = [mesh.vbo, mesh.rect_vbo.unwrap_or(BufferId::INVALID)];
+            pass.set_bindings(&Bindings {
+                vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
+                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                textures: &[tex],
+                ..Default::default()
+            });
+            cur_tex = tex;
+        }
+        let eff_alpha = if d.alpha_mode != 0 { 2 } else { 0 };
+        let diff = [
+            d.diffuse[0] * gain,
+            d.diffuse[1] * gain,
+            d.diffuse[2] * gain,
+            d.diffuse[3],
+        ];
+        pass.set_uniform(
+            1,
+            &DrawUniforms {
+                model: model.0,
+                diffuse: diff,
+                specular: [0.0, 0.0, 0.0, d.max_grad[1]],
+                emissive: [0.0, 0.0, 0.0, d.max_grad[0]],
+                flags: [i32::from(d.texture.is_valid()), eff_alpha, 1, 0],
+            },
+        );
+        stats.ubo_uploads += 1;
         pass.draw_indexed(d.index_offset as u32, d.index_count, 1);
         stats.draw_calls += 1;
         stats.triangles += d.index_count / 3;

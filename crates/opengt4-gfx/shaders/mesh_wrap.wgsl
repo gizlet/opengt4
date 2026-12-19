@@ -178,20 +178,20 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
                 env_refl = base_r + vec3<f32>(0.36, 0.26, 0.16) * (horiz * horiz) + vec3<f32>(1.0, 0.80, 0.52) * streak;
             } else {
                 // Outdoor day/dusk/wet: crisp horizon line dividing dark road & bright sky + sun clearcoat.
-                let gnd_r = select(vec3<f32>(0.14, 0.14, 0.16), vec3<f32>(0.18, 0.20, 0.22), env_mode == 3);
-                let top_r = mix(vec3<f32>(0.68, 0.80, 0.96), frame.fog_color.rgb * 1.18, 0.45);
-                let hemi_r = smoothstep(-0.06, 0.14, ry);
-                let horiz = 1.0 - smoothstep(0.0, 0.15, abs(ry - 0.03));
-                let h_col = select(vec3<f32>(0.34, 0.38, 0.44), vec3<f32>(0.58, 0.30, 0.18), env_mode == 1);
+                let gnd_r = select(vec3<f32>(0.12, 0.13, 0.15), vec3<f32>(0.17, 0.19, 0.21), env_mode == 3);
+                let top_r = mix(vec3<f32>(0.64, 0.78, 0.96), frame.fog_color.rgb * 1.24, 0.56);
+                let hemi_r = smoothstep(-0.05, 0.12, ry);
+                let horiz = 1.0 - smoothstep(0.0, 0.14, abs(ry - 0.03));
+                let h_col = select(frame.fog_color.rgb * 0.82, vec3<f32>(0.68, 0.34, 0.20), env_mode == 1);
                 let rl = max(dot(rv, l), 0.0);
                 let rl4 = rl * rl * rl * rl;
-                let sun_glint = rl4 * rl4 * rl4 * rl4 * select(0.55, 0.0, env_mode == 3);
+                let sun_glint = rl4 * rl4 * rl4 * rl4 * select(0.68, 0.0, env_mode == 3);
                 env_refl = mix(gnd_r, top_r, hemi_r) + h_col * (horiz * horiz) + sun_col * sun_glint;
             }
             lit = lit
-                + base * spec_lum * ndh8 * 0.18
-                + spec_rgb * ndh64 * 0.95
-                + env_refl * (0.06 + fresnel * 0.48) * spec_lum;
+                + base * spec_lum * ndh8 * 0.20
+                + spec_rgb * ndh64 * 1.05
+                + env_refl * (0.08 + fresnel * 0.56) * spec_lum;
         }
         lit = lit + draw.emissive.rgb;
         if (is_course || is_outdoor) {
@@ -200,5 +200,8 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
         }
     }
 
-    return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(out_alpha, 0.0, 1.0));
+    let clamped = clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0));
+    let luma = dot(clamped, vec3<f32>(0.299, 0.587, 0.114));
+    let graded = mix(vec3<f32>(luma), clamped, select(0.95, 1.0, unlit));
+    return vec4<f32>(graded, clamp(out_alpha, 0.0, 1.0));
 }

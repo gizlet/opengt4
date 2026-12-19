@@ -87,6 +87,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dy = clamp(dpdy(in.uv) * sz, -mg, mg);
     let tex = textureSampleGrad(u_tex, u_smp, auv, dx, dy);
     let raw = min(tex.rgb * in.lit_fog.rgb, vec3<f32>(1.0));
-    let lit = raw * (vec3<f32>(1.20) - raw * 0.20);
-    return vec4<f32>(mix(lit, frame.fog_color.rgb, in.lit_fog.w), 1.0);
+    let lit = raw * (vec3<f32>(1.18) - raw * 0.18);
+    let fogged = mix(lit, frame.fog_color.rgb, in.lit_fog.w);
+    let luma = dot(fogged, vec3<f32>(0.299, 0.587, 0.114));
+    let graded = mix(vec3<f32>(luma), fogged, 0.94);
+    return vec4<f32>(graded, 1.0);
 }

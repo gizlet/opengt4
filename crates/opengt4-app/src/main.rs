@@ -40,14 +40,14 @@ use opengt4_gfx::{
 use opengt4_pack::v2::{BakedCarAsset, PackV2Reader};
 use opengt4_pack::{self, PackFormat, PackMode, PackOptions, PackPreset};
 use opengt4_sim::career::{
-    format_credits, license_test_parameters, resolve_part_offer, used_car_lot, CareerState,
-    CourseCategory, PartSlot,
+    format_credits, license_test_archetype, license_test_parameters, resolve_part_offer,
+    used_car_lot, CareerState, CourseCategory, LicenseArchetype, PartSlot,
 };
 use opengt4_sim::ghost::GhostRecording;
 use opengt4_sim::physics::{CarSpecs, DriveInput};
 use opengt4_sim::race::{
-    AiDifficulty, LicenseConfig, RaceCameraMode, RaceEntry, RaceMode, RacePhase, RaceSession,
-    SimParticle,
+    AiDifficulty, LicenseConfig, LicenseRule, RaceCameraMode, RaceEntry, RaceMode, RacePhase,
+    RaceSession, SimParticle,
 };
 use opengt4_sim::replay::{
     compute_doppler, ReplayCamMode, ReplayPlayer, ReplayRecording, REPLAY_SPEEDS,
@@ -1071,6 +1071,8 @@ fn build_race_session(
     renderer.clear_cars();
     let total_cars = if mode == RaceMode::ArcadeRace {
         6.min(catalog.cars.len().max(1))
+    } else if mode == RaceMode::LicenseTest && laps == 2 {
+        2.min(catalog.cars.len().max(1))
     } else {
         1
     };
@@ -3147,16 +3149,27 @@ fn run_game(
                         sess.racers[pi].specs = tuned;
                         sess.bspec_order = req.bspec.then_some((3, false));
                         if let CareerRaceKind::License { ref test } = req.kind {
+                            let arch = license_test_archetype(test.tier, test.number);
                             let (dist_m, rolling, targets) = license_test_parameters(
                                 sess.runway.track_length,
                                 test.tier,
                                 test.number,
                             );
+                            let rule = match arch {
+                                LicenseArchetype::BrakingZone => LicenseRule::BrakingZone {
+                                    stop_start_m: (dist_m - 18.0).max(60.0),
+                                    stop_end_m: dist_m + 18.0,
+                                },
+                                LicenseArchetype::ConeSlalom => LicenseRule::ConeSlalom,
+                                LicenseArchetype::PaceCar => LicenseRule::PaceCar,
+                                LicenseArchetype::SectorTimeAttack => LicenseRule::SectorTimeAttack,
+                            };
                             sess.set_license_config(LicenseConfig {
                                 test_code: test.code.clone(),
                                 target_times: targets,
                                 target_dist_m: dist_m,
                                 rolling_start: rolling,
+                                rule,
                             });
                         }
                         sess.camera.mode = camera_mode;
@@ -3985,7 +3998,8 @@ fn collect_race_render_ex(
     let mut cars: Vec<CarRender> = sess
         .racers
         .iter()
-        .map(|r| CarRender {
+        .enumerate()
+        .map(|(ri, r)| CarRender {
             handle: handles[r.gpu_slot],
             body_matrix: r.state.body_matrix(),
             shadow_matrix: r.state.shadow_matrix(),
@@ -3996,7 +4010,11 @@ fn collect_race_render_ex(
             afterfire: (r.state.afterfire_timer / 0.16).clamp(0.0, 1.0),
             brake_heat: r.state.brake_heat,
             is_hero: r.is_player,
-            pace_strobe: 0.0,
+            pace_strobe: if sess.pace_car_idx == Some(ri) {
+                sess.race_clock.max(0.01)
+            } else {
+                0.0
+            },
             ghost: false,
             show_driver: is_open_top_car(&r.car_id, open_top) && !(r.is_player && hide_player),
             driver_lean: r.state.g_lat * 0.08,
@@ -4025,8 +4043,45 @@ fn collect_race_render_ex(
             });
         }
     }
-    let mut parts: Vec<ParticleRender> =
-        Vec::with_capacity(sess.skidmarks.len() + sess.particles.len());
+    let mut parts: Vec<ParticleRender> = Vec::with_capacity(
+        sess.skidmarks.len()
+            + sess.particles.len()
+            + sess.braking_box_quads.len()
+            + sess.slalom_cones.len() * 2,
+    );
+    // License Test 3D Asphalt Red/White Braking Stop Box (rendered in the batched flat-quad pass).
+    for &(q, col) in &sess.braking_box_quads {
+        let cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) * 0.25;
+        let cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) * 0.25;
+        let cz = (q[0][2] + q[1][2] + q[2][2] + q[3][2]) * 0.25;
+        parts.push(ParticleRender {
+            pos: [cx, cy, cz],
+            size: 1.0,
+            color: col,
+            flat_quad: Some(q),
+            additive: false,
+        });
+    }
+    // License Test 3D Orange/White Traffic Cones for Slalom drills (zero extra draw calls).
+    for cone in &sess.slalom_cones {
+        if cone.knocked {
+            continue;
+        }
+        parts.push(ParticleRender {
+            pos: [cone.pos[0], cone.pos[1] + 0.36, cone.pos[2]],
+            size: 0.88,
+            color: [1.0, 0.38, 0.06, 0.98],
+            flat_quad: None,
+            additive: false,
+        });
+        parts.push(ParticleRender {
+            pos: [cone.pos[0], cone.pos[1] + 0.52, cone.pos[2]],
+            size: 0.42,
+            color: [1.0, 0.98, 0.94, 0.98],
+            flat_quad: None,
+            additive: false,
+        });
+    }
     for sk in &sess.skidmarks {
         let a = sk.alpha();
         if a > 0.005 {

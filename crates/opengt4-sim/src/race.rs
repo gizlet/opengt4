@@ -64,14 +64,34 @@ impl RaceMode {
     }
 }
 
-/// Configuration for a real GT4 License Test (standing/rolling sector or full-lap sprint,
-/// instant wall/off-track disqualification, and synthesized Gold-pace reference ghost).
+/// Specific ruleset for a GT4 License Test.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LicenseRule {
+    /// Standard standing/rolling sector or full-lap sprint against Gold-pace ghost.
+    SectorTimeAttack,
+    /// Starting & Braking drill: come to a complete stop inside `[stop_start_m, stop_end_m]`.
+    BrakingZone { stop_start_m: f32, stop_end_m: f32 },
+    /// Technical Cone Slalom: weave cleanly around all traffic cones without hitting any.
+    ConeSlalom,
+    /// Guide-Lap Pace Car: follow the strobe-lit Pace Car closely without passing or hitting it.
+    PaceCar,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SlalomCone {
+    pub pos: Vec3,
+    pub knocked: bool,
+}
+
+/// Configuration for a real GT4 License Test (standing/rolling sector, braking stop box,
+/// cone slalom, or Pace Car guide lap; instant DQ and synthesized Gold-pace reference ghost).
 #[derive(Debug, Clone)]
 pub struct LicenseConfig {
     pub test_code: String,
     pub target_times: [f32; 3],
     pub target_dist_m: f32,
     pub rolling_start: bool,
+    pub rule: LicenseRule,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -681,6 +701,12 @@ pub struct RaceSession {
     pub license_failed: Option<&'static str>,
     /// Continuous off-track disqualification accumulator for license tests (seconds).
     pub off_track_dq_timer: f32,
+    /// World-space red/white asphalt quads marking the `BrakingZone` stop box.
+    pub braking_box_quads: Vec<([Vec3; 4], [f32; 4])>,
+    /// Alternating traffic cones along the track ribbon for `ConeSlalom` tests.
+    pub slalom_cones: Vec<SlalomCone>,
+    /// Index of the guide-lap Pace Car in `racers` (when `LicenseRule::PaceCar`).
+    pub pace_car_idx: Option<usize>,
 }
 
 impl RaceSession {
@@ -853,23 +879,113 @@ impl RaceSession {
             license_cfg: None,
             license_failed: None,
             off_track_dq_timer: 0.0,
+            braking_box_quads: Vec::new(),
+            slalom_cones: Vec::new(),
+            pace_car_idx: None,
         }
     }
 
-    /// Configure a `RaceMode::LicenseTest` session and synthesize a live Gold-pace reference
-    /// ghost along `runway.ribbon` if no faster player ghost is already mounted.
+    /// Configure a `RaceMode::LicenseTest` session (SectorTimeAttack, BrakingZone stop box,
+    /// ConeSlalom traffic cones, or PaceCar guide lap) and synthesize a Gold-pace ghost when applicable.
     pub fn set_license_config(&mut self, cfg: LicenseConfig) {
         let gold_t = cfg.target_times[0].max(5.0);
-        let target_dist = cfg.target_dist_m.max(250.0);
-        if self.best_ghost.as_ref().is_none_or(|g| g.lap_time > gold_t) {
+        let target_dist = cfg.target_dist_m.max(180.0);
+        if matches!(cfg.rule, LicenseRule::SectorTimeAttack | LicenseRule::ConeSlalom)
+            && self.best_ghost.as_ref().is_none_or(|g| g.lap_time > gold_t)
+        {
             self.best_ghost = Some(self.synthesize_gold_ghost(target_dist, gold_t, cfg.rolling_start));
-        }
-        if let Some(p) = self.racers.get_mut(self.player_idx) {
-            p.total_progress = 0.0;
         }
         self.license_failed = None;
         self.off_track_dq_timer = 0.0;
         self.license_cfg = Some(cfg);
+        self.setup_license_props();
+    }
+
+    /// Populate braking-box asphalt strips, slalom traffic cones, and Pace Car grid positioning
+    /// from the active `license_cfg` (called on initial setup and on every `restart()`).
+    fn setup_license_props(&mut self) {
+        self.braking_box_quads.clear();
+        self.slalom_cones.clear();
+        self.pace_car_idx = None;
+        let Some(cfg) = self.license_cfg.clone() else {
+            return;
+        };
+        if let Some(p) = self.racers.get_mut(self.player_idx) {
+            p.total_progress = 0.0;
+        }
+        let start_v = self.racers.get(self.player_idx).map_or(0.0, |r| r.v_coord);
+        match cfg.rule {
+            LicenseRule::BrakingZone { stop_start_m, stop_end_m } => {
+                // Emit entry white check line, glowing red stop-zone carpet, and red stop-end line.
+                let mut push_strip = |d0: f32, d1: f32, col: [f32; 4]| {
+                    if let (Some(r0), Some(r1)) = (
+                        self.runway.sample_ribbon_at(start_v + d0),
+                        self.runway.sample_ribbon_at(start_v + d1),
+                    ) {
+                        let hw0 = (r0.road_half_width - 0.4).clamp(2.5, 6.5);
+                        let hw1 = (r1.road_half_width - 0.4).clamp(2.5, 6.5);
+                        let rt0 = [-r0.tangent[2], 0.0, r0.tangent[0]];
+                        let rt1 = [-r1.tangent[2], 0.0, r1.tangent[0]];
+                        let p0 = [r0.center[0] - rt0[0] * hw0, r0.center[1] + 0.055, r0.center[2] - rt0[2] * hw0];
+                        let p1 = [r0.center[0] + rt0[0] * hw0, r0.center[1] + 0.055, r0.center[2] + rt0[2] * hw0];
+                        let p2 = [r1.center[0] + rt1[0] * hw1, r1.center[1] + 0.055, r1.center[2] + rt1[2] * hw1];
+                        let p3 = [r1.center[0] - rt1[0] * hw1, r1.center[1] + 0.055, r1.center[2] - rt1[2] * hw1];
+                        self.braking_box_quads.push(([p0, p1, p2, p3], col));
+                    }
+                };
+                push_strip(stop_start_m - 2.0, stop_start_m, [0.98, 0.98, 0.98, 0.90]);
+                let segs = 4;
+                let step = (stop_end_m - stop_start_m).max(8.0) / segs as f32;
+                for s in 0..segs {
+                    let a = stop_start_m + s as f32 * step;
+                    let b = a + step;
+                    push_strip(a, b, [0.92, 0.14, 0.12, 0.42]);
+                }
+                push_strip(stop_end_m, stop_end_m + 2.5, [1.0, 0.22, 0.14, 0.95]);
+            }
+            LicenseRule::ConeSlalom => {
+                let spacing = 42.0f32;
+                let mut d = 58.0f32;
+                let mut side = 1.0f32;
+                while d < cfg.target_dist_m - 28.0 {
+                    if let Some(rp) = self.runway.sample_ribbon_at(start_v + d) {
+                        let rt = [-rp.tangent[2], 0.0, rp.tangent[0]];
+                        let lat = side * (rp.road_half_width * 0.36).clamp(1.6, 2.5);
+                        let cx = rp.center[0] + rt[0] * lat;
+                        let cz = rp.center[2] + rt[2] * lat;
+                        let cy = self
+                            .runway
+                            .sample_ground(cx, cz, rp.center[1] + 1.0)
+                            .map_or(rp.center[1], |h| h.y);
+                        self.slalom_cones.push(SlalomCone {
+                            pos: [cx, cy, cz],
+                            knocked: false,
+                        });
+                    }
+                    d += spacing;
+                    side = -side;
+                }
+            }
+            LicenseRule::PaceCar => {
+                if let Some(pc_idx) = self.racers.iter().position(|r| !r.is_player) {
+                    self.pace_car_idx = Some(pc_idx);
+                    if let Some(rp) = self.runway.sample_ribbon_at(start_v + 18.0) {
+                        let yaw = rp.tangent[0].atan2(rp.tangent[2]);
+                        let pc = &mut self.racers[pc_idx];
+                        let cy = self
+                            .runway
+                            .sample_ground(rp.center[0], rp.center[2], rp.center[1] + 1.0)
+                            .map_or(rp.center[1], |h| h.y);
+                        pc.state = CarState::spawn([rp.center[0], cy, rp.center[2]], yaw, true);
+                        pc.v_coord = rp.v_coord;
+                        pc.total_progress = 18.0;
+                        pc.ai_skill = 0.93;
+                        pc.ai_lane = 0.0;
+                    }
+                }
+            }
+            LicenseRule::SectorTimeAttack => {}
+        }
     }
 
     /// Synthesize a smooth Gold-pace reference `GhostRecording` along `runway.ribbon` +
@@ -1156,9 +1272,7 @@ impl RaceSession {
         self.license_failed = None;
         self.off_track_dq_timer = 0.0;
         if self.mode == RaceMode::LicenseTest {
-            if let Some(p) = self.racers.get_mut(self.player_idx) {
-                p.total_progress = 0.0;
-            }
+            self.setup_license_props();
         }
         self.camera.look_back = false;
         if self.mode == RaceMode::FreeRun {
@@ -1408,19 +1522,26 @@ impl RaceSession {
                                 .copied()
                                 .fold(1.0f32, f32::min)
                                 < 0.25);
-                    if in_zone
-                        && self.racers[i].state.speed_mps < 24.0
-                        && (self.pit_requested || low_res)
-                    {
-                        if self.bspec_order.is_some() {
-                            self.racers[i].state.refuel_and_change_tires();
-                            self.pit_requested = false;
-                            self.pit_cooldown = 25.0;
-                            events.player_pit_stop = true;
-                            self.banner_text = "PIT STOP OK".to_string();
-                            self.banner_timer = 2.0;
-                        } else {
-                            self.open_pit_menu();
+                    if in_zone && (self.pit_requested || low_res) {
+                        // Authentic 80 km/h (22.2 m/s) pit-lane speed limiter while approaching the pit box.
+                        let pit_limit = 22.2f32;
+                        let spd = self.racers[i].state.speed_mps;
+                        if spd > pit_limit && spd < 34.0 {
+                            let s = (pit_limit / spd).max(1.0 - dt * 2.2);
+                            self.racers[i].state.vel[0] *= s;
+                            self.racers[i].state.vel[2] *= s;
+                        }
+                        if self.racers[i].state.speed_mps < 24.0 {
+                            if self.bspec_order.is_some() {
+                                self.racers[i].state.refuel_and_change_tires();
+                                self.pit_requested = false;
+                                self.pit_cooldown = 25.0;
+                                events.player_pit_stop = true;
+                                self.banner_text = "PIT STOP OK".to_string();
+                                self.banner_timer = 2.0;
+                            } else {
+                                self.open_pit_menu();
+                            }
                         }
                     }
                 }
@@ -1520,17 +1641,12 @@ impl RaceSession {
                     && self.phase == RacePhase::Racing
                     && !self.racers[i].finished
                 {
-                    if let Some(ref cfg) = self.license_cfg {
+                    if let Some(cfg) = self.license_cfg.clone() {
                         let st_p = self.racers[i].state;
+                        let prog = self.racers[i].total_progress;
+                        let mut fail_reason: Option<(&'static str, &'static str)> = None;
                         if st_p.last_impact > 0.45 {
-                            self.license_failed = Some("WALL CONTACT — DISQUALIFIED");
-                            self.racers[i].finished = true;
-                            self.racers[i].finish_time = self.racers[i].lap_time;
-                            self.phase = RacePhase::Finished;
-                            events.player_finished = true;
-                            events.player_penalty = true;
-                            self.banner_text = "FAIL — WALL CONTACT".to_string();
-                            self.banner_timer = 5.0;
+                            fail_reason = Some(("WALL CONTACT — DISQUALIFIED", "FAIL — WALL CONTACT"));
                         } else {
                             if st_p.surface == SurfaceKind::OffTrack && st_p.speed_mps > 4.0 {
                                 self.off_track_dq_timer += dt;
@@ -1539,17 +1655,64 @@ impl RaceSession {
                                     (self.off_track_dq_timer - dt * 0.6).max(0.0);
                             }
                             if self.off_track_dq_timer >= 1.25 {
-                                self.license_failed = Some("OFF TRACK — DISQUALIFIED");
-                                self.racers[i].finished = true;
-                                self.racers[i].finish_time = self.racers[i].lap_time;
-                                self.phase = RacePhase::Finished;
-                                events.player_finished = true;
-                                events.player_penalty = true;
-                                self.banner_text = "FAIL — OFF TRACK".to_string();
-                                self.banner_timer = 5.0;
-                            } else if self.racers[i].total_progress >= cfg.target_dist_m
-                                && self.racers[i].lap_time > 3.0
-                            {
+                                fail_reason = Some(("OFF TRACK — DISQUALIFIED", "FAIL — OFF TRACK"));
+                            }
+                        }
+                        // Archetype-specific checks: Cone Slalom, Braking Zone, Pace Car.
+                        if fail_reason.is_none() {
+                            match cfg.rule {
+                                LicenseRule::ConeSlalom => {
+                                    for cone in &mut self.slalom_cones {
+                                        if cone.knocked {
+                                            continue;
+                                        }
+                                        let dx = st_p.pos[0] - cone.pos[0];
+                                        let dz = st_p.pos[2] - cone.pos[2];
+                                        if dx * dx + dz * dz < 1.32 * 1.32 {
+                                            cone.knocked = true;
+                                            fail_reason = Some(("HIT CONE — DISQUALIFIED", "FAIL — HIT CONE"));
+                                            break;
+                                        }
+                                    }
+                                }
+                                LicenseRule::BrakingZone { stop_end_m, .. } => {
+                                    if prog > stop_end_m {
+                                        fail_reason = Some(("OVERSHOT STOP BOX — DISQUALIFIED", "FAIL — OVERSHOT BOX"));
+                                    }
+                                }
+                                LicenseRule::PaceCar => {
+                                    if let Some(pc_idx) = self.pace_car_idx {
+                                        if let Some(pc) = self.racers.get(pc_idx) {
+                                            if prog > pc.total_progress + 2.5 {
+                                                fail_reason = Some(("PASSED PACE CAR — DISQUALIFIED", "FAIL — PASSED PACE CAR"));
+                                            }
+                                        }
+                                    }
+                                }
+                                LicenseRule::SectorTimeAttack => {}
+                            }
+                        }
+
+                        if let Some((reason, banner)) = fail_reason {
+                            self.license_failed = Some(reason);
+                            self.racers[i].finished = true;
+                            self.racers[i].finish_time = self.racers[i].lap_time;
+                            self.phase = RacePhase::Finished;
+                            events.player_finished = true;
+                            events.player_penalty = true;
+                            self.banner_text = banner.to_string();
+                            self.banner_timer = 5.0;
+                        } else {
+                            let completed = match cfg.rule {
+                                LicenseRule::BrakingZone { stop_start_m, stop_end_m } => {
+                                    prog >= stop_start_m
+                                        && prog <= stop_end_m
+                                        && st_p.speed_mps < 0.35
+                                        && self.racers[i].lap_time > 2.5
+                                }
+                                _ => prog >= cfg.target_dist_m && self.racers[i].lap_time > 3.0,
+                            };
+                            if completed {
                                 let lt = self.racers[i].lap_time;
                                 self.racers[i].finished = true;
                                 self.racers[i].finish_time = lt;
@@ -1681,6 +1844,24 @@ impl RaceSession {
                     self.racers[b].state.pos[2] += nz * pen * wb;
                     car_pushed[a] = true;
                     car_pushed[b] = true;
+                    if self.mode == RaceMode::LicenseTest
+                        && self.phase == RacePhase::Racing
+                        && !self.racers[self.player_idx].finished
+                    {
+                        if let Some(pc) = self.pace_car_idx {
+                            if (a == self.player_idx && b == pc) || (b == self.player_idx && a == pc) {
+                                self.license_failed = Some("HIT PACE CAR — DISQUALIFIED");
+                                self.racers[self.player_idx].finished = true;
+                                self.racers[self.player_idx].finish_time =
+                                    self.racers[self.player_idx].lap_time;
+                                self.phase = RacePhase::Finished;
+                                events.player_finished = true;
+                                events.player_penalty = true;
+                                self.banner_text = "FAIL — HIT PACE CAR".to_string();
+                                self.banner_timer = 5.0;
+                            }
+                        }
+                    }
 
                     if pass_i > 0 {
                         continue;
@@ -2814,6 +2995,7 @@ mod tests {
                 target_times: [18.0, 19.5, 21.5],
                 target_dist_m: 320.0,
                 rolling_start: false,
+                rule: LicenseRule::SectorTimeAttack,
             });
             s
         };
@@ -2934,6 +3116,126 @@ mod tests {
             sess.racers[0].state.slipstream_factor > 0.35,
             "expected slipstream tow behind lead car, got {}",
             sess.racers[0].state.slipstream_factor
+        );
+    }
+
+    #[test]
+    fn gt4_license_braking_box_cone_slalom_and_pace_car_rules() {
+        let rnw = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+            min: [-400.0, 0.0, -400.0],
+            max: [400.0, 10.0, 400.0],
+        });
+        let specs = CarSpecs::default();
+        let entry = |id: &str, pl: bool, slot: usize| RaceEntry {
+            car_id: id.into(),
+            display_name: id.into(),
+            paint_index: 0,
+            gpu_slot: slot,
+            specs,
+            is_player: pl,
+        };
+
+        // 1. Braking Zone: stopping inside [120, 156] passes; overshooting > 156 triggers DQ!
+        let mut sb = RaceSession::new(
+            "trk".into(),
+            "Track".into(),
+            rnw.clone(),
+            RaceMode::LicenseTest,
+            AiDifficulty::Normal,
+            1,
+            vec![entry("pl", true, 0)],
+            true,
+            true,
+            true,
+            true,
+        );
+        sb.set_license_config(LicenseConfig {
+            test_code: "b0001".into(),
+            target_times: [12.0, 13.5, 15.0],
+            target_dist_m: 140.0,
+            rolling_start: false,
+            rule: LicenseRule::BrakingZone {
+                stop_start_m: 120.0,
+                stop_end_m: 156.0,
+            },
+        });
+        assert!(!sb.braking_box_quads.is_empty());
+        sb.racers[0].total_progress = 135.0;
+        sb.racers[0].lap_time = 6.0;
+        sb.racers[0].state.vel = [0.0; 3];
+        let ev_ok = sb.update(1.0 / 60.0, DriveInput { brake: 1.0, ..Default::default() });
+        assert!(ev_ok.player_finished && sb.license_failed.is_none(), "expected clean stop-box pass");
+
+        sb.restart(true);
+        sb.phase = RacePhase::Racing;
+        sb.racers[0].total_progress = 160.0;
+        sb.racers[0].lap_time = 6.0;
+        let ev_ov = sb.update(1.0 / 60.0, DriveInput::default());
+        assert!(
+            ev_ov.player_finished && sb.license_failed.is_some_and(|r| r.contains("OVERSHOT")),
+            "expected overshoot DQ, got {:?}",
+            sb.license_failed
+        );
+
+        // 2. Cone Slalom: hitting a cone triggers instant DQ!
+        let mut sc = RaceSession::new(
+            "trk".into(),
+            "Track".into(),
+            rnw.clone(),
+            RaceMode::LicenseTest,
+            AiDifficulty::Normal,
+            1,
+            vec![entry("pl", true, 0)],
+            true,
+            true,
+            true,
+            true,
+        );
+        sc.set_license_config(LicenseConfig {
+            test_code: "b0004".into(),
+            target_times: [16.0, 17.5, 19.0],
+            target_dist_m: 380.0,
+            rolling_start: false,
+            rule: LicenseRule::ConeSlalom,
+        });
+        assert!(sc.slalom_cones.len() >= 4);
+        let cone0 = sc.slalom_cones[0].pos;
+        sc.racers[0].state.pos = cone0;
+        let ev_cone = sc.update(1.0 / 60.0, DriveInput::default());
+        assert!(
+            ev_cone.player_finished && sc.license_failed.is_some_and(|r| r.contains("CONE")),
+            "expected cone hit DQ, got {:?}",
+            sc.license_failed
+        );
+
+        // 3. Pace Car: passing the Pace Car triggers instant DQ!
+        let mut sp = RaceSession::new(
+            "trk".into(),
+            "Track".into(),
+            rnw,
+            RaceMode::LicenseTest,
+            AiDifficulty::Normal,
+            1,
+            vec![entry("pl", true, 0), entry("pace", false, 1)],
+            true,
+            true,
+            true,
+            true,
+        );
+        sp.set_license_config(LicenseConfig {
+            test_code: "ib0008".into(),
+            target_times: [40.0, 44.0, 48.0],
+            target_dist_m: 900.0,
+            rolling_start: false,
+            rule: LicenseRule::PaceCar,
+        });
+        assert_eq!(sp.pace_car_idx, Some(1));
+        sp.racers[0].total_progress = sp.racers[1].total_progress + 8.0;
+        let ev_pass = sp.update(1.0 / 60.0, DriveInput::default());
+        assert!(
+            ev_pass.player_finished && sp.license_failed.is_some_and(|r| r.contains("PACE")),
+            "expected pass-pace-car DQ, got {:?}",
+            sp.license_failed
         );
     }
 }

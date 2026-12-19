@@ -1548,11 +1548,11 @@ impl RaceSession {
             let dust = matches!(st.surface, SurfaceKind::OffTrack | SurfaceKind::Dirt)
                 && st.speed_mps > 4.5;
             let snow = st.surface == SurfaceKind::Snow && st.speed_mps > 4.5;
-            let spray = st.surface == SurfaceKind::Wet && st.speed_mps > 10.0;
-            let lockup = st.braking && st.speed_mps > 14.0 && !st.abs_enabled;
-            let launch_spin = !locked && st.throttle_applied > 0.75 && st.speed_mps > 1.5 && st.speed_mps < 14.0 && st.tire_slip > 0.22;
+            let spray = st.surface == SurfaceKind::Wet && st.speed_mps > 8.5;
+            let lockup = st.braking && st.speed_mps > 12.0 && (!st.abs_enabled || st.tire_slip > 0.16);
+            let launch_spin = !locked && st.throttle_applied > 0.72 && st.speed_mps > 1.5 && st.speed_mps < 16.0 && st.tire_slip > 0.18;
             let smoke = st.surface == SurfaceKind::Asphalt
-                && ((st.tire_slip > 0.22 && st.speed_mps > 3.5) || lockup || launch_spin);
+                && ((st.tire_slip > 0.19 && st.speed_mps > 3.5) || lockup || launch_spin);
             let max_p = self.max_particles.max(32);
             if (dust || snow || spray || smoke) && self.particles.len() < max_p {
                 let (rgb, peak_alpha, size0, grow, carry, life_base) = if dust {
@@ -1562,11 +1562,11 @@ impl RaceSession {
                     let s_k = ((st.speed_mps - 4.5) / 36.0).clamp(0.25, 1.0);
                     ([0.94, 0.97, 1.0], 0.24 + s_k * 0.18, 0.40, 1.75, 0.38, 0.76)
                 } else if spray {
-                    let s_k = ((st.speed_mps - 10.0) / 42.0).clamp(0.22, 1.0);
-                    ([0.80, 0.87, 0.94], 0.15 + s_k * 0.20, 0.30, 2.05, 0.55, 0.62)
+                    let s_k = ((st.speed_mps - 8.5) / 38.0).clamp(0.26, 1.0);
+                    ([0.84, 0.90, 0.96], 0.22 + s_k * 0.24, 0.48, 2.45, 0.52, 0.68)
                 } else {
-                    let s_int = ((st.tire_slip - 0.18) / 0.55).clamp(0.38, 1.0);
-                    ([0.92, 0.94, 0.97], 0.22 + s_int * 0.20, 0.34, 1.65, 0.42, 0.82)
+                    let s_int = ((st.tire_slip - 0.15) / 0.50).clamp(0.42, 1.0);
+                    ([0.93, 0.95, 0.98], 0.26 + s_int * 0.24, 0.44, 2.05, 0.40, 0.86)
                 };
                 for &side in &[-ht, ht] {
                     if self.next_rand() > 0.84 {

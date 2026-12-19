@@ -1,13 +1,17 @@
+// Final scene composite: 1 scene sample + 1 L1-cached 1/8-res Bloom sample + filmic broadcast curve.
+
 struct BlitUniforms {
     // x = 1.0 flip V (GL RT), y = 1.0 flip U (rearview mirror),
-    // z = soft highlight bloom intensity (0.0 disables post grading/bloom, e.g. mirror PiP),
-    // w = diagonal bloom tap radius in UV units (~1.6 / render_w).
+    // z = additive 1/8-res bloom strength (0.0 disables bloom, e.g. mirror PiP),
+    // w = 1.0 enables smooth filmic highlight shoulder & contrast punch.
     params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> blit: BlitUniforms;
 @group(1) @binding(0) var u_tex: texture_2d<f32>;
 @group(1) @binding(1) var u_smp: sampler;
+@group(1) @binding(2) var u_bloom_tex: texture_2d<f32>;
+@group(1) @binding(3) var u_bloom_smp: sampler;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -33,18 +37,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var col = textureSample(u_tex, u_smp, in.uv).rgb;
     let bloom_k = blit.params.z;
     if (bloom_k > 0.005) {
-        let d = blit.params.w;
-        if (d > 0.0001) {
-            let s0 = textureSample(u_tex, u_smp, in.uv + vec2<f32>(d, d)).rgb;
-            let s1 = textureSample(u_tex, u_smp, in.uv + vec2<f32>(-d, d)).rgb;
-            let s2 = textureSample(u_tex, u_smp, in.uv + vec2<f32>(d, -d)).rgb;
-            let s3 = textureSample(u_tex, u_smp, in.uv + vec2<f32>(-d, -d)).rgb;
-            let avg = (s0 + s1 + s2 + s3) * 0.25;
-            let bright = max(avg - vec3<f32>(0.78), vec3<f32>(0.0));
-            col = col + bright * bloom_k;
-        }
-        // Subtle broadcast filmic S-curve: clean blacks + smooth highlight shoulder.
-        let c = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+        let bloom = textureSample(u_bloom_tex, u_bloom_smp, in.uv).rgb;
+        col = col + bloom * bloom_k;
+    }
+    if (blit.params.w > 0.5) {
+        // Photographic highlight roll-off + gentle PS2 broadcast contrast curve.
+        let mapped = col / (vec3<f32>(1.0) + col * 0.14);
+        let c = clamp(mapped * 1.08, vec3<f32>(0.0), vec3<f32>(1.0));
         let scurve = c * c * (vec3<f32>(3.0) - c * 2.0);
         col = mix(c, scurve, 0.14);
     }

@@ -22,9 +22,9 @@ use opengt4_pack::v2::{BakedCarAsset, BakedCourseAsset, PackV2Reader, TexKeyRef}
 
 use crate::hud2d::Hud2D;
 use crate::shader::{
-    BlitUniforms, DrawUniforms, FrameUniforms, SkyUniforms, BLIT, MESH, MESH_CAR_CUTOUT,
-    MESH_CAR_CUTOUT_WRAP, MESH_COURSE, MESH_COURSE_BLEND, MESH_COURSE_BLEND_WRAP, MESH_COURSE_WRAP,
-    MESH_CUTOUT, MESH_CUTOUT_WRAP, MESH_WRAP, SKY,
+    BlitUniforms, DrawUniforms, FrameUniforms, SkyUniforms, BLIT, BLOOM_BLUR, BLOOM_EXTRACT, MESH,
+    MESH_CAR_CUTOUT, MESH_CAR_CUTOUT_WRAP, MESH_COURSE, MESH_COURSE_BLEND, MESH_COURSE_BLEND_WRAP,
+    MESH_COURSE_WRAP, MESH_CUTOUT, MESH_CUTOUT_WRAP, MESH_WRAP, SKY,
 };
 
 /// Compact 32-byte GPU vertex for all fast implicit-LOD draws (clamped atlases, standalone
@@ -273,6 +273,8 @@ struct CourseGpu {
 struct Pipelines {
     sky: PipelineId,
     blit: PipelineId,
+    bloom_extract: PipelineId,
+    bloom_blur: PipelineId,
     course_opaque: PipelineId,
     course_opaque_wrap: PipelineId,
     course_cutout: PipelineId,
@@ -449,8 +451,10 @@ pub struct Renderer {
     quad_vbo: BufferId,
     quad_ebo: BufferId,
     quad_verts: Vec<GpuVertex>,
-    /// Optional 16px-aligned offscreen render target used when `render_scale < 1.0`.
+    /// Optional 16px-aligned offscreen render target used for render scaling & PS2 Bloom.
     scale_rt: Option<(RenderTargetId, u32, u32)>,
+    bloom_rt_a: Option<(RenderTargetId, u32, u32)>,
+    bloom_rt_b: Option<(RenderTargetId, u32, u32)>,
     mirror_rt: Option<RenderTargetId>,
     /// Legacy single-scene viewer mesh.
     viewer_scene: Option<(GpuMesh, bool, f32)>,
@@ -490,6 +494,8 @@ impl Renderer {
         let course_blend_wrap_shader = gpu.create_shader(&MESH_COURSE_BLEND_WRAP)?;
         let sky_shader = gpu.create_shader(&SKY)?;
         let blit_shader = gpu.create_shader(&BLIT)?;
+        let bloom_extract_shader = gpu.create_shader(&BLOOM_EXTRACT)?;
+        let bloom_blur_shader = gpu.create_shader(&BLOOM_BLUR)?;
         let base_stream = VertexBufferLayout {
             stride: std::mem::size_of::<GpuVertex>() as u32,
             step: VertexStep::PerVertex,
@@ -530,6 +536,24 @@ impl Renderer {
             depth: DepthState::DISABLED,
             has_depth_attachment: true,
             label: "blit",
+            ..Default::default()
+        })?;
+        let bloom_extract = gpu.create_pipeline(&PipelineDesc {
+            shader: bloom_extract_shader,
+            vertex_buffers: &[],
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            has_depth_attachment: false,
+            label: "bloom_extract",
+            ..Default::default()
+        })?;
+        let bloom_blur = gpu.create_pipeline(&PipelineDesc {
+            shader: bloom_blur_shader,
+            vertex_buffers: &[],
+            cull: CullMode::None,
+            depth: DepthState::DISABLED,
+            has_depth_attachment: false,
+            label: "bloom_blur",
             ..Default::default()
         })?;
         let base_mesh = PipelineDesc {
@@ -708,6 +732,8 @@ impl Renderer {
             pipes: Pipelines {
                 sky,
                 blit,
+                bloom_extract,
+                bloom_blur,
                 course_opaque,
                 course_opaque_wrap,
                 course_cutout,
@@ -737,6 +763,8 @@ impl Renderer {
             quad_ebo,
             quad_verts: Vec::with_capacity(MAX_BATCH_QUADS * 4),
             scale_rt: None,
+            bloom_rt_a: None,
+            bloom_rt_b: None,
             mirror_rt: None,
             viewer_scene: None,
             course: None,
@@ -783,6 +811,33 @@ impl Renderer {
             .ok()?;
         self.mirror_rt = Some(id);
         Some(id)
+    }
+
+    fn ensure_bloom_rts(&mut self, bw: u32, bh: u32) -> Option<(RenderTargetId, RenderTargetId)> {
+        let mut ensure_one = |slot: &mut Option<(RenderTargetId, u32, u32)>, label: &'static str| {
+            if let Some((id, cw, ch)) = *slot {
+                if cw == bw && ch == bh {
+                    return Some(id);
+                }
+                self.gpu.destroy_render_target(id);
+                *slot = None;
+            }
+            let id = self
+                .gpu
+                .create_render_target(&RenderTargetDesc {
+                    width: bw,
+                    height: bh,
+                    with_depth: false,
+                    sampler: SamplerDesc::linear_clamp(),
+                    label,
+                })
+                .ok()?;
+            *slot = Some((id, bw, bh));
+            Some(id)
+        };
+        let a = ensure_one(&mut self.bloom_rt_a, "bloom_rt_a")?;
+        let b = ensure_one(&mut self.bloom_rt_b, "bloom_rt_b")?;
+        Some((a, b))
     }
 
     pub fn backend_label(&self) -> &'static str {
@@ -1302,15 +1357,18 @@ impl Renderer {
         let scale = self.render_scale.clamp(0.5, 1.0);
         let out_w = width.max(1) as u32;
         let out_h = height.max(1) as u32;
-        let (scene_target, rw, rh) = if scale < 0.995 && !is_showroom {
-            let sw = align16(((out_w as f32) * scale).round() as u32).min(out_w);
-            let sh = align16(((out_h as f32) * scale).round() as u32).min(out_h);
-            if sw < out_w || sh < out_h {
-                if let Some(rt) = self.ensure_scale_rt(sw, sh) {
-                    (Some(rt), sw, sh)
-                } else {
-                    (target, out_w, out_h)
-                }
+        let want_bloom = self.shading == ShadingMode::Textured;
+        let (scene_target, rw, rh) = if want_bloom || (scale < 0.995 && !is_showroom) {
+            let (sw, sh) = if is_showroom || scale >= 0.995 {
+                (out_w, out_h)
+            } else {
+                (
+                    align16(((out_w as f32) * scale).round() as u32).min(out_w),
+                    align16(((out_h as f32) * scale).round() as u32).min(out_h),
+                )
+            };
+            if let Some(rt) = self.ensure_scale_rt(sw, sh) {
+                (Some(rt), sw, sh)
             } else {
                 (target, out_w, out_h)
             }
@@ -1497,6 +1555,25 @@ impl Renderer {
                             sm.transform_point([side + 0.42, 0.042, bz + 4.4]),
                             sm.transform_point([side - 0.42, 0.042, bz + 4.4]),
                             [1.45, 0.12, 0.06, ra],
+                        ) {
+                            brake_quads += 1;
+                        }
+                    }
+                }
+                // Glowing cherry-red front brake rotors tucked inside front wheels under braking.
+                if !is_showroom && dist_sq <= 38.0 * 38.0 {
+                    let wp = gpu.wheels;
+                    let r_rot = (wp.radius_front * 0.46).clamp(0.12, 0.22);
+                    for &s_dir in &[-1.0f32, 1.0f32] {
+                        let rx = s_dir * (wp.half_track - 0.02);
+                        let ry = wp.radius_front;
+                        let rz = wp.front_z;
+                        if push_quad(
+                            m.transform_point([rx, ry - r_rot, rz - r_rot]),
+                            m.transform_point([rx, ry - r_rot, rz + r_rot]),
+                            m.transform_point([rx, ry + r_rot, rz + r_rot]),
+                            m.transform_point([rx, ry + r_rot, rz - r_rot]),
+                            [1.95, 0.42, 0.08, 0.72],
                         ) {
                             brake_quads += 1;
                         }
@@ -2021,28 +2098,110 @@ impl Renderer {
                 stats.triangles += hud_verts / 3;
             }
         } else if let Some(stex) = scale_tex {
+            // True PS2 1/8-res separable Bloom (80x60 = 4,800 px at 640x480 -> ~0.25 ms on Mali-G31).
+            let flip_f = if flip_v { 1.0 } else { 0.0 };
+            let bw = (out_w / 8).clamp(64, 160);
+            let bh = (out_h / 8).clamp(48, 120);
+            let bloom_tex = if want_bloom {
+                if let Some((rt_a, rt_b)) = self.ensure_bloom_rts(bw, bh) {
+                    let tex_a = self.gpu.render_target_texture(rt_a);
+                    let tex_b = self.gpu.render_target_texture(rt_b);
+                    let thresh = if is_showroom {
+                        0.58
+                    } else if env.sky_mode == 2 {
+                        0.52
+                    } else if env.sky_mode == 1 {
+                        0.60
+                    } else {
+                        0.68
+                    };
+                    // Pass 1: 4-tap bilinear downsample + soft-knee highlight extraction -> 80x60.
+                    {
+                        let mut bp = self
+                            .gpu
+                            .begin_pass(Some(rt_a), PassAction::clear([0.0, 0.0, 0.0, 1.0]));
+                        bp.set_pipeline(self.pipes.bloom_extract);
+                        bp.set_uniform(
+                            0,
+                            &BlitUniforms {
+                                params: [flip_f, thresh, 1.0 / rw.max(1) as f32, 1.0 / rh.max(1) as f32],
+                            },
+                        );
+                        bp.set_bindings(&Bindings {
+                            textures: &[stex],
+                            ..Default::default()
+                        });
+                        bp.draw(0, 3, 1);
+                    }
+                    // Pass 2: 5-tap horizontal Gaussian blur (9-tap equivalent) -> rt_b.
+                    {
+                        let mut bp = self
+                            .gpu
+                            .begin_pass(Some(rt_b), PassAction::clear([0.0, 0.0, 0.0, 1.0]));
+                        bp.set_pipeline(self.pipes.bloom_blur);
+                        bp.set_uniform(
+                            0,
+                            &BlitUniforms {
+                                params: [flip_f, 0.0, 1.0 / bw as f32, 0.0],
+                            },
+                        );
+                        bp.set_bindings(&Bindings {
+                            textures: &[tex_a],
+                            ..Default::default()
+                        });
+                        bp.draw(0, 3, 1);
+                    }
+                    // Pass 3: 5-tap vertical Gaussian blur -> rt_a.
+                    {
+                        let mut bp = self
+                            .gpu
+                            .begin_pass(Some(rt_a), PassAction::clear([0.0, 0.0, 0.0, 1.0]));
+                        bp.set_pipeline(self.pipes.bloom_blur);
+                        bp.set_uniform(
+                            0,
+                            &BlitUniforms {
+                                params: [flip_f, 0.0, 0.0, 1.0 / bh as f32],
+                            },
+                        );
+                        bp.set_bindings(&Bindings {
+                            textures: &[tex_b],
+                            ..Default::default()
+                        });
+                        bp.draw(0, 3, 1);
+                    }
+                    stats.draw_calls += 3;
+                    stats.triangles += 3;
+                    Some(tex_a)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let mut out_pass = self
                 .gpu
                 .begin_pass(target, PassAction::clear([0.0, 0.0, 0.0, 1.0]));
             out_pass.set_pipeline(self.pipes.blit);
-            let bloom_strength = match self.quality {
-                QualityPreset::Handheld => 0.12,
-                QualityPreset::Balanced => 0.16,
-                QualityPreset::High => 0.18,
-            };
-            let bloom_step = if self.quality == QualityPreset::Handheld {
+            let bloom_strength = if bloom_tex.is_none() {
                 0.0
+            } else if is_showroom {
+                0.56
+            } else if env.sky_mode == 2 {
+                0.66
+            } else if env.sky_mode == 1 {
+                0.52
             } else {
-                1.6 / rw.max(1) as f32
+                0.38
             };
             out_pass.set_uniform(
                 0,
                 &BlitUniforms {
-                    params: [if flip_v { 1.0 } else { 0.0 }, 0.0, bloom_strength, bloom_step],
+                    params: [flip_f, 0.0, bloom_strength, if want_bloom { 1.0 } else { 0.0 }],
                 },
             );
             out_pass.set_bindings(&Bindings {
-                textures: &[stex],
+                textures: &[stex, bloom_tex.unwrap_or(self.pipes.white_tex)],
                 ..Default::default()
             });
             out_pass.draw(0, 3, 1);
@@ -2613,7 +2772,7 @@ fn blit_mirror_pip(
         },
     );
     pass.set_bindings(&Bindings {
-        textures: &[mtex],
+        textures: &[mtex, pipes.white_tex],
         ..Default::default()
     });
     pass.draw(0, 3, 1);

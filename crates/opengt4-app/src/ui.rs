@@ -539,17 +539,47 @@ pub fn draw_race_hud_ex(
     }
 
     // Subtle sun glare / lens flare when looking toward the sun.
+    // Authentic PS2 anamorphic sun glare + chromatic lens flare ghosts.
     if let Some([sx, sy, intensity]) = extras.sun_screen {
         if intensity > 0.05 && race.phase != RacePhase::Paused {
             let a = intensity.clamp(0.0, 1.0);
-            hud.circle(sx, sy, 92.0 * s, 28, [1.0, 0.92, 0.72, 0.14 * a]);
-            hud.circle(sx, sy, 42.0 * s, 20, [1.0, 0.96, 0.84, 0.24 * a]);
+            hud.circle(sx, sy, 108.0 * s, 28, [1.0, 0.90, 0.68, 0.15 * a]);
+            hud.circle(sx, sy, 48.0 * s, 20, [1.0, 0.96, 0.84, 0.26 * a]);
+            // Subtle warm horizontal anamorphic camera streak across sun center.
+            hud.rect(sx - 115.0 * s, sy - 3.5 * s, 230.0 * s, 7.0 * s, [1.0, 0.94, 0.80, 0.14 * a]);
+            hud.rect(sx - 64.0 * s, sy - 1.5 * s, 128.0 * s, 3.0 * s, [1.0, 0.98, 0.90, 0.24 * a]);
             let cx0 = fw * 0.5;
             let cy0 = fh * 0.5;
             let vx = cx0 - sx;
             let vy = cy0 - sy;
-            hud.circle(cx0 + vx * 0.28, cy0 + vy * 0.28, 22.0 * s, 16, [0.72, 0.88, 1.0, 0.10 * a]);
-            hud.circle(cx0 + vx * 0.62, cy0 + vy * 0.62, 14.0 * s, 14, [1.0, 0.78, 0.48, 0.12 * a]);
+            hud.circle(cx0 + vx * 0.26, cy0 + vy * 0.26, 24.0 * s, 6, [0.68, 0.88, 1.0, 0.12 * a]);
+            hud.circle(cx0 + vx * 0.58, cy0 + vy * 0.58, 16.0 * s, 6, [1.0, 0.78, 0.46, 0.14 * a]);
+            hud.circle(cx0 + vx * 0.88, cy0 + vy * 0.88, 10.0 * s, 6, [0.92, 0.62, 0.86, 0.11 * a]);
+        }
+    }
+
+    // Subtle peripheral radial speed-rush streaks strictly in outer screen borders above 175 km/h.
+    if race.phase == RacePhase::Racing {
+        let kmh = race.player().state.speed_kmh();
+        if kmh > 175.0 {
+            let rush = ((kmh - 175.0) / 135.0).clamp(0.0, 1.0);
+            let cx0 = fw * 0.5;
+            let cy0 = fh * 0.48;
+            let phase = (race.race_clock * 14.0).floor();
+            for k in 0..10usize {
+                let ang = (k as f32 * 0.6283 + (phase * 0.37) % 0.6283) + 0.18;
+                let (sa, ca) = ang.sin_cos();
+                let r_in = (fw.min(fh) * 0.44) + ((k % 3) as f32) * 18.0 * s;
+                let r_out = fw.max(fh) * 0.76;
+                hud.line(
+                    cx0 + ca * r_in,
+                    cy0 + sa * r_in,
+                    cx0 + ca * r_out,
+                    cy0 + sa * r_out,
+                    (1.2 + rush * 0.8) * s,
+                    [0.92, 0.96, 1.0, 0.08 * rush],
+                );
+            }
         }
     }
 

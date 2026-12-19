@@ -4026,6 +4026,9 @@ fn run_bench(
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
     load_disc_fonts_from_source(source, &mut renderer);
     let (init_dw, init_dh) = win.drawable_size();
+    if let Some(q) = cfg.quality {
+        renderer.set_quality(q);
+    }
     renderer.render_scale = cfg
         .render_scale
         .unwrap_or_else(|| default_render_scale(renderer.gpu().caps().is_gles, init_dw, init_dh));

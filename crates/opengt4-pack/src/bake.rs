@@ -19,7 +19,8 @@ const ATLAS_PAD_WRAP: u32 = 8;
 /// standalone with hardware `Wrap::Repeat` and full mipchains so fast implicit-LOD `textureSample`
 /// handles ~95% of screen pixels instead of explicit-gradient `textureSampleGrad` on TBDR GPUs.
 const WRAP_ATLAS_MAX_TRIS: usize = 800;
-const COURSE_CHUNK_SIZE: f32 = 64.0;
+const COURSE_CHUNK_COMPACT: f32 = 96.0;
+const COURSE_CHUNK_LARGE: f32 = 160.0;
 const WHITE_TILE_DIM: u32 = 16;
 
 /// CPU-side baked vertex before compact 40-byte GPU upload or `.og4msh` serialization.
@@ -316,8 +317,8 @@ fn compute_vls_tag(mask: &[u64], total_nodes: usize) -> u8 {
     if pop == 0 {
         return 253; // never visible
     }
-    if (pop as usize) * 3 >= total_nodes * 2 {
-        return 254; // wide skyline / landmark visible from most of the track
+    if (pop as usize) * 2 >= total_nodes {
+        return 254; // wide skyline / landmark visible from half or more of the track
     }
     let mut first = 0u32;
     for &w in mask {
@@ -327,11 +328,9 @@ fn compute_vls_tag(mask: &[u64], total_nodes: usize) -> u8 {
         }
         first += 64;
     }
-    // Group by 12-node visibility sector and 2 pop tiers so sparse local props stay cullable
-    // without fragmenting the course into hundreds of micro-draws.
-    let sector = (first / 12).min(100);
-    let tier = u32::from(pop > 12);
-    (sector * 2 + tier).min(252) as u8
+    // Group into coarse 24-node visibility sectors so local props stay VLS-cullable
+    // without splitting every 128 m spatial chunk into redundant micro-draws.
+    (first / 24).min(252) as u8
 }
 
 struct BatchBuf {
@@ -647,7 +646,7 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
             return;
         }
         let pad = if is_wrapped { ATLAS_PAD_WRAP } else { ATLAS_PAD_CLAMP };
-        let max_dim = if !is_wrapped && opts.is_course {
+        let max_dim = if opts.is_course {
             ATLAS_CLAMP_COURSE_DIM
         } else {
             ATLAS_MAX_DIM
@@ -1065,10 +1064,28 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
     // Pass 4: weld (and optionally QEM-decimate) per-source-texture sub-buckets, then split
     // triangles into tight spatial chunks and merge into final atlas draw calls.
     let do_chunk = opts.is_course && opts.chunk_course;
+    let course_chunk_size = if do_chunk {
+        let mut total_b = Aabb::EMPTY;
+        for s in subs.values() {
+            total_b.merge(s.bounds);
+        }
+        let span = if total_b.is_valid() {
+            (total_b.max[0] - total_b.min[0]).max(total_b.max[2] - total_b.min[2])
+        } else {
+            1000.0
+        };
+        if span < 900.0 {
+            COURSE_CHUNK_COMPACT
+        } else {
+            COURSE_CHUNK_LARGE
+        }
+    } else {
+        COURSE_CHUNK_LARGE
+    };
     let raw_tris: usize = subs.values().map(|s| s.indices.len() / 3).sum();
     let lod1 = if let Some(sec_ratio) = opts.secondary_lod_ratio {
         if raw_tris >= 300 && sec_ratio < 0.98 {
-            let built = finalize_mesh(&subs, opts.is_course, do_chunk, sec_ratio);
+            let built = finalize_mesh(&subs, opts.is_course, do_chunk, course_chunk_size, sec_ratio);
             if !built.indices.is_empty() && built.indices.len() < (raw_tris * 3 * 88) / 100 {
                 Some(built)
             } else {
@@ -1081,7 +1098,14 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
         None
     };
 
-    let mesh = finalize_mesh_owned(subs, opts.is_course, do_chunk, opts.lod_ratio, opts.road_ribbon);
+    let mesh = finalize_mesh_owned(
+        subs,
+        opts.is_course,
+        do_chunk,
+        course_chunk_size,
+        opts.lod_ratio,
+        opts.road_ribbon,
+    );
 
     BakeOutput {
         mesh,
@@ -1178,6 +1202,7 @@ fn append_sub_to_batch(
     skey: SubKey,
     sub: SubBuf,
     chunk_course: bool,
+    chunk_size: f32,
 ) {
     if sub.indices.is_empty() {
         return;
@@ -1230,10 +1255,10 @@ fn append_sub_to_batch(
         return;
     }
 
-    // Distribute individual triangles by centroid into tight `COURSE_CHUNK_SIZE` spatial cells
+    // Distribute individual triangles by centroid into tight spatial cells
     // (avoiding 200 m-wide packet AABB bloat) while deduplicating vertices inside each cell.
     let mut cell_tris: HashMap<(i16, i16), Vec<[u32; 3]>> = HashMap::new();
-    let inv_cs = 1.0 / COURSE_CHUNK_SIZE;
+    let inv_cs = 1.0 / chunk_size.max(32.0);
     for tri in sub.indices.chunks_exact(3) {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
@@ -1342,6 +1367,7 @@ fn finalize_mesh(
     subs: &BTreeMap<SubKey, SubBuf>,
     is_course: bool,
     chunk_course: bool,
+    chunk_size: f32,
     ratio: f32,
 ) -> BakedMesh {
     let mut buckets: BTreeMap<BatchKey, BatchBuf> = BTreeMap::new();
@@ -1368,6 +1394,7 @@ fn finalize_mesh(
                 vls_mask: sub.vls_mask.clone(),
             },
             chunk_course,
+            chunk_size,
         );
     }
     pack_batches(buckets)
@@ -1398,15 +1425,21 @@ fn tiered_course_ratio(base_ratio: f32, bounds: Aabb, ribbon: Option<&[[f32; 3]]
             }
         }
     }
-    if min_d2 <= 36.0 * 36.0 {
-        // Tier 1: road surface, curbs, barriers, pit wall & gantries — keep crisp near-full mesh.
-        (base_ratio * 1.48).clamp(0.86, 1.0)
-    } else if min_d2 <= 115.0 * 115.0 {
+    let span_xz = (bounds.max[0] - bounds.min[0]).max(bounds.max[2] - bounds.min[2]);
+    if span_xz > 180.0 {
+        // Course-wide meshes (road, grass, walls): QEM preserves UV/curb boundaries with zero
+        // error on flat coplanar segments while removing redundant subdivisions.
+        return (base_ratio * 1.05).clamp(0.48, 0.85);
+    }
+    if min_d2 <= 28.0 * 28.0 {
+        // Tier 1: local trackside curbs, barriers, pit wall & gantries — keep crisp near-full mesh.
+        (base_ratio * 1.32).clamp(0.74, 0.95)
+    } else if min_d2 <= 90.0 * 90.0 {
         // Tier 2: grandstands, trackside buildings & trees.
-        base_ratio.clamp(0.45, 0.95)
+        (base_ratio * 0.82).clamp(0.34, 0.68)
     } else {
         // Tier 3: distant background terrain & far buildings.
-        (base_ratio * 0.68).clamp(0.32, 0.56)
+        (base_ratio * 0.48).clamp(0.20, 0.38)
     }
 }
 
@@ -1414,6 +1447,7 @@ fn finalize_mesh_owned(
     subs: BTreeMap<SubKey, SubBuf>,
     is_course: bool,
     chunk_course: bool,
+    chunk_size: f32,
     ratio: f32,
     road_ribbon: Option<&[[f32; 3]]>,
 ) -> BakedMesh {
@@ -1437,7 +1471,7 @@ fn finalize_mesh_owned(
             eff_ratio,
             origin,
         );
-        append_sub_to_batch(&mut buckets, skey, sub, chunk_course);
+        append_sub_to_batch(&mut buckets, skey, sub, chunk_course, chunk_size);
     }
     pack_batches(buckets)
 }

@@ -655,9 +655,18 @@ impl CarState {
     }
 
     pub fn refuel_and_change_tires(&mut self) {
-        self.tire_wear = [1.0; 4];
-        self.tire_temp_c = [68.0; 4];
-        self.fuel = 1.0;
+        self.apply_pit_service(true, 1.0);
+    }
+
+    /// Apply interactive pit-stop service: optional fresh tires + fuel top-up fraction (`0.0..=1.0`).
+    pub fn apply_pit_service(&mut self, change_tires: bool, fuel_add: f32) {
+        if change_tires {
+            self.tire_wear = [1.0; 4];
+            self.tire_temp_c = [68.0; 4];
+        }
+        if fuel_add > 0.0 {
+            self.fuel = (self.fuel + fuel_add).clamp(self.fuel, 1.0);
+        }
     }
 
     pub fn forward(&self) -> Vec3 {

@@ -4,11 +4,29 @@
 use std::collections::VecDeque;
 
 use opengt4_formats::math::{add, dot, length, normalize, scale_v3, sub, Mat4, Vec3, Vec4};
+use opengt4_formats::rep4::Rep4Bank;
 use opengt4_formats::runway::{Runway, SurfaceKind, TrackCondition};
 
 use crate::ghost::{GhostRecording, GhostSample, GHOST_SAMPLE_DT};
-use crate::physics::{CarSpecs, CarState, DriveInput};
+use crate::physics::{CarSpecs, CarState, DriveInput, TireCompound};
 use crate::replay::{ReplayCarFrame, ReplayFrame, ReplayRecording, REPLAY_MAX_FRAMES, REPLAY_SAMPLE_DT};
+
+pub const COUNTDOWN_TOTAL_SECS: f32 = 3.6;
+pub const PIT_FUEL_FRACS: [f32; 4] = [0.0, 0.25, 0.50, 1.0];
+
+/// Interactive GT4-style pit-lane tire & fuel strategy popup state.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PitMenuState {
+    pub open: bool,
+    /// `0 = Tire Compound`, `1 = Fuel Top-Up`, `2 = Confirm Service`.
+    pub row: usize,
+    /// Index into `TireCompound::from_index(0..=8)`.
+    pub tire_idx: u8,
+    /// Index into `PIT_FUEL_FRACS` (`0=NO FUEL, 1=+25%, 2=+50%, 3=FULL`).
+    pub fuel_idx: u8,
+    /// Active pit-crew service countdown in seconds (`> 0` holds car in pit lane).
+    pub service_timer: f32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RaceMode {
@@ -267,6 +285,51 @@ impl RaceCamera {
         self.shake = (self.shake + amount.max(0.0)).min(1.0);
     }
 
+    /// Sweeping pre-race starting grid broadcast flyover during `RacePhase::Countdown`.
+    /// Sweeps past the front of the grid toward the player car, then smoothly eases into
+    /// the active driving camera in the final `0.55 s` before lights out.
+    pub fn apply_grid_flyover(&mut self, car: &CarState, countdown: f32, total: f32) {
+        self.cam_fwd = car.forward();
+        self.initialized = true;
+        let fwd = car.forward();
+        let right = car.right();
+        let blend_window = 0.55f32;
+        let sweep_dur = (total - blend_window).max(0.5);
+        let u = ((total - countdown) / sweep_dur).clamp(0.0, 1.0);
+        // Smooth S-curve along the starting grid: start ahead & right, arc around player nose.
+        let s = u * u * (3.0 - 2.0 * u);
+        let fwd_off = 19.0 * (1.0 - s) + 5.2 * s;
+        let lat_off = 5.4 * (1.0 - s) - 3.6 * s;
+        let height = 2.35 * (1.0 - s) + 1.48 * s;
+        let fly_eye = [
+            car.pos[0] + fwd[0] * fwd_off + right[0] * lat_off,
+            car.pos[1] + height,
+            car.pos[2] + fwd[2] * fwd_off + right[2] * lat_off,
+        ];
+        let tgt_fwd = 6.5 * (1.0 - s) + 0.6 * s;
+        let fly_tgt = [
+            car.pos[0] + fwd[0] * tgt_fwd,
+            car.pos[1] + 0.85,
+            car.pos[2] + fwd[2] * tgt_fwd,
+        ];
+        let fly_fov = 38.0 + s * 6.0;
+
+        if countdown <= blend_window {
+            let b = (1.0 - countdown / blend_window).clamp(0.0, 1.0);
+            let k = b * b * (3.0 - 2.0 * b);
+            let (d_eye, d_tgt, d_fov) = self.desired(car);
+            for i in 0..3 {
+                self.eye[i] = fly_eye[i] + (d_eye[i] - fly_eye[i]) * k;
+                self.target[i] = fly_tgt[i] + (d_tgt[i] - fly_tgt[i]) * k;
+            }
+            self.fov_deg = fly_fov + (d_fov - fly_fov) * k;
+        } else {
+            self.eye = fly_eye;
+            self.target = fly_tgt;
+            self.fov_deg = fly_fov;
+        }
+    }
+
     pub fn snap_to(&mut self, car: &CarState) {
         self.cam_fwd = car.forward();
         self.shake = 0.0;
@@ -444,8 +507,14 @@ pub struct RaceSession {
     pub wear_fuel_enabled: bool,
     /// Pending player pit-stop request (fulfilled when slowing near start/finish).
     pub pit_requested: bool,
+    /// Interactive pit-lane tire & fuel strategy popup and active pit service state.
+    pub pit_menu: PitMenuState,
     pit_cooldown: f32,
     penalty_cooldown: f32,
+    /// Maximum live VFX particles (lower on Handheld GPUs to keep frame times crisp).
+    pub max_particles: usize,
+    /// Authentic disc `REP4` trackside replay cameras for this circuit (if present).
+    pub rep4: Option<Rep4Bank>,
     /// Optional B-Spec director control `(pace 1..=5, overtake)` for the player's car.
     pub bspec_order: Option<(u8, bool)>,
     /// 3-sector boundary distances along the lap (meters).
@@ -550,8 +619,13 @@ impl RaceSession {
         let (phase, countdown, last_ci) = if skip_countdown || mode == RaceMode::FreeRun {
             (RacePhase::Racing, 0.0, 0)
         } else {
-            (RacePhase::Countdown, 3.2, 4)
+            (RacePhase::Countdown, COUNTDOWN_TOTAL_SECS, 4)
         };
+        if phase == RacePhase::Countdown {
+            if let Some(p) = racers.get(player_idx) {
+                camera.apply_grid_flyover(&p.state, countdown, COUNTDOWN_TOTAL_SECS);
+            }
+        }
 
         let sector_splits = if runway.checkpoints.len() >= 2 {
             let mut cps: Vec<f32> = runway
@@ -599,8 +673,11 @@ impl RaceSession {
             penalties_enabled: false,
             wear_fuel_enabled: false,
             pit_requested: false,
+            pit_menu: PitMenuState::default(),
             pit_cooldown: 0.0,
             penalty_cooldown: 0.0,
+            max_particles: 160,
+            rep4: None,
             bspec_order: None,
             sector_splits,
             current_sector: 0,
@@ -626,6 +703,41 @@ impl RaceSession {
         for r in &mut self.racers {
             r.specs.wear_fuel_enabled = enabled;
         }
+    }
+
+    /// Open the interactive GT4 pit-stop strategy popup initialized to the player's active tires.
+    pub fn open_pit_menu(&mut self) {
+        let cur_tire = self.player().specs.tire_compound.index();
+        self.pit_menu.open = true;
+        self.pit_menu.row = 0;
+        self.pit_menu.tire_idx = cur_tire;
+        self.pit_menu.fuel_idx = 3; // Default to FULL top-up
+    }
+
+    /// Apply the chosen tire compound & fuel load from `pit_menu` and begin a 2.4 s pit service.
+    pub fn confirm_pit_menu(&mut self, zh: bool) -> bool {
+        if !self.pit_menu.open {
+            return false;
+        }
+        let compound = TireCompound::from_index(self.pit_menu.tire_idx);
+        let fuel_add = PIT_FUEL_FRACS[(self.pit_menu.fuel_idx as usize).min(3)];
+        let pi = self.player_idx;
+        self.racers[pi].specs.tire_compound = compound;
+        self.racers[pi].state.apply_pit_service(true, fuel_add);
+        self.racers[pi].state.vel = [0.0; 3];
+        self.racers[pi].state.speed_mps = 0.0;
+        self.racers[pi].state.forward_speed = 0.0;
+        self.pit_menu.open = false;
+        self.pit_menu.service_timer = 2.4;
+        self.pit_requested = false;
+        self.pit_cooldown = 25.0;
+        self.banner_text = if zh {
+            format!("进站换胎中: {}", compound.label(true))
+        } else {
+            format!("PIT SERVICE: {}", compound.label(false))
+        };
+        self.banner_timer = 2.4;
+        true
     }
 
     /// Estimate A-Spec points (`10..=200`) comparing player PS/ton to the AI field average.
@@ -747,6 +859,7 @@ impl RaceSession {
         self.last_lap_was_record = false;
         self.lap_delta_timer = 0.0;
         self.pit_requested = false;
+        self.pit_menu = PitMenuState::default();
         self.pit_cooldown = 0.0;
         self.penalty_cooldown = 0.0;
         self.current_sector = 0;
@@ -763,22 +876,33 @@ impl RaceSession {
             self.phase = RacePhase::Racing;
             self.countdown = 0.0;
             self.last_countdown_int = 0;
+            if let Some(p) = self.racers.get(self.player_idx) {
+                self.camera.snap_to(&p.state);
+            }
         } else {
             self.phase = RacePhase::Countdown;
-            self.countdown = 3.2;
+            self.countdown = COUNTDOWN_TOTAL_SECS;
             self.last_countdown_int = 4;
-        }
-        if let Some(p) = self.racers.get(self.player_idx) {
-            self.camera.snap_to(&p.state);
+            if let Some(p) = self.racers.get(self.player_idx) {
+                self.camera
+                    .apply_grid_flyover(&p.state, self.countdown, COUNTDOWN_TOTAL_SECS);
+            }
         }
     }
 
     pub fn update(&mut self, dt: f32, player_input: DriveInput) -> RaceEvents {
         let mut events = RaceEvents::default();
-        if self.phase == RacePhase::Paused {
+        if self.phase == RacePhase::Paused || self.pit_menu.open {
             return events;
         }
         let dt = dt.clamp(0.0, 0.06);
+        if self.pit_menu.service_timer > 0.0 {
+            self.pit_menu.service_timer = (self.pit_menu.service_timer - dt).max(0.0);
+            if self.pit_menu.service_timer == 0.0 {
+                self.banner_text = "PIT EXIT — GO!".to_string();
+                self.banner_timer = 1.4;
+            }
+        }
         if self.banner_timer > 0.0 {
             self.banner_timer = (self.banner_timer - dt).max(0.0);
         }
@@ -864,10 +988,11 @@ impl RaceSession {
                 inp
             };
 
+            let car_locked = locked || (is_player && self.pit_menu.service_timer > 0.0);
             let specs = self.racers[i].specs;
             self.racers[i]
                 .state
-                .step(dt, input, &self.runway, &specs, locked);
+                .step(dt, input, &self.runway, &specs, car_locked);
 
             // Mild slipstream draft bonus when closely trailing a car at highway+ speed.
             if !locked && input.throttle > 0.65 && self.racers[i].state.forward_speed > 26.0 {
@@ -928,15 +1053,19 @@ impl RaceSession {
                                 .fold(1.0f32, f32::min)
                                 < 0.25);
                     if in_zone
-                        && self.racers[i].state.speed_mps < 22.0
+                        && self.racers[i].state.speed_mps < 24.0
                         && (self.pit_requested || low_res)
                     {
-                        self.racers[i].state.refuel_and_change_tires();
-                        self.pit_requested = false;
-                        self.pit_cooldown = 25.0;
-                        events.player_pit_stop = true;
-                        self.banner_text = "PIT STOP OK".to_string();
-                        self.banner_timer = 2.0;
+                        if self.bspec_order.is_some() {
+                            self.racers[i].state.refuel_and_change_tires();
+                            self.pit_requested = false;
+                            self.pit_cooldown = 25.0;
+                            events.player_pit_stop = true;
+                            self.banner_text = "PIT STOP OK".to_string();
+                            self.banner_timer = 2.0;
+                        } else {
+                            self.open_pit_menu();
+                        }
                     }
                 }
                 // Time Trial 10 Hz ghost recorder.
@@ -1255,7 +1384,12 @@ impl RaceSession {
                 _ => {}
             }
         }
-        self.camera.update(dt, &p_state);
+        if self.phase == RacePhase::Countdown {
+            self.camera
+                .apply_grid_flyover(&p_state, self.countdown, COUNTDOWN_TOTAL_SECS);
+        } else {
+            self.camera.update(dt, &p_state);
+        }
 
         events
     }
@@ -1356,46 +1490,54 @@ impl RaceSession {
             }
 
             let dust = matches!(st.surface, SurfaceKind::OffTrack | SurfaceKind::Dirt)
-                && st.speed_mps > 5.0;
-            let snow = st.surface == SurfaceKind::Snow && st.speed_mps > 5.0;
-            let spray = st.surface == SurfaceKind::Wet && st.speed_mps > 12.0;
-            let smoke = st.surface == SurfaceKind::Asphalt && st.tire_slip > 0.28 && st.speed_mps > 4.0;
-            if (dust || snow || spray || smoke) && self.particles.len() < 200 {
-                let (rgb, peak_alpha, size0, grow, carry) = if dust {
-                    ([0.64, 0.55, 0.40], 0.30, 0.34, 1.30, 0.30)
+                && st.speed_mps > 4.5;
+            let snow = st.surface == SurfaceKind::Snow && st.speed_mps > 4.5;
+            let spray = st.surface == SurfaceKind::Wet && st.speed_mps > 10.0;
+            let lockup = st.braking && st.speed_mps > 14.0 && !st.abs_enabled;
+            let launch_spin = !locked && st.throttle_applied > 0.75 && st.speed_mps > 1.5 && st.speed_mps < 14.0 && st.tire_slip > 0.22;
+            let smoke = st.surface == SurfaceKind::Asphalt
+                && ((st.tire_slip > 0.22 && st.speed_mps > 3.5) || lockup || launch_spin);
+            let max_p = self.max_particles.max(32);
+            if (dust || snow || spray || smoke) && self.particles.len() < max_p {
+                let (rgb, peak_alpha, size0, grow, carry, life_base) = if dust {
+                    let s_k = ((st.speed_mps - 4.5) / 36.0).clamp(0.25, 1.0);
+                    ([0.68, 0.56, 0.39], 0.24 + s_k * 0.20, 0.42, 1.80, 0.34, 0.78)
                 } else if snow {
-                    ([0.92, 0.95, 0.99], 0.28, 0.32, 1.25, 0.34)
+                    let s_k = ((st.speed_mps - 4.5) / 36.0).clamp(0.25, 1.0);
+                    ([0.94, 0.97, 1.0], 0.24 + s_k * 0.18, 0.40, 1.75, 0.38, 0.76)
                 } else if spray {
-                    let s_k = ((st.speed_mps - 12.0) / 48.0).clamp(0.18, 1.0);
-                    ([0.78, 0.84, 0.90], 0.10 + s_k * 0.14, 0.24, 1.45, 0.45)
+                    let s_k = ((st.speed_mps - 10.0) / 42.0).clamp(0.22, 1.0);
+                    ([0.80, 0.87, 0.94], 0.15 + s_k * 0.20, 0.30, 2.05, 0.55, 0.62)
                 } else {
-                    let s_int = ((st.tire_slip - 0.25) / 0.65).clamp(0.35, 1.0);
-                    ([0.88, 0.90, 0.94], 0.14 + s_int * 0.10, 0.28, 1.12, 0.40)
+                    let s_int = ((st.tire_slip - 0.18) / 0.55).clamp(0.38, 1.0);
+                    ([0.92, 0.94, 0.97], 0.22 + s_int * 0.20, 0.34, 1.65, 0.42, 0.82)
                 };
                 for &side in &[-ht, ht] {
-                    if self.next_rand() > 0.78 {
+                    if self.next_rand() > 0.84 {
                         continue;
                     }
-                    let jx = (self.next_rand() - 0.5) * 0.20;
-                    let jz = (self.next_rand() - 0.5) * 0.20;
-                    let back = rz + 0.08 + self.next_rand() * 0.18;
+                    let jx = (self.next_rand() - 0.5) * 0.24;
+                    let jz = (self.next_rand() - 0.5) * 0.24;
+                    let back = rz + 0.08 + self.next_rand() * 0.22;
                     let pos = [
                         st.pos[0] - fwd[0] * back + right[0] * side + jx,
-                        st.pos[1] + 0.16,
+                        st.pos[1] + 0.18,
                         st.pos[2] - fwd[2] * back + right[2] * side + jz,
                     ];
-                    let vy = if dust {
-                        0.72 + self.next_rand() * 0.60
+                    let vy = if dust || snow {
+                        0.95 + self.next_rand() * 0.75
+                    } else if spray {
+                        0.80 + self.next_rand() * 0.65 + (st.speed_mps * 0.015).min(0.6)
                     } else {
-                        0.50 + self.next_rand() * 0.42
+                        0.70 + self.next_rand() * 0.58
                     };
-                    let life = 0.60 + self.next_rand() * 0.35;
+                    let life = life_base + self.next_rand() * 0.36;
                     self.particles.push(SimParticle {
                         pos,
                         vel: [
-                            st.vel[0] * carry + jx * 1.8,
+                            st.vel[0] * carry + jx * 2.0,
                             vy,
-                            st.vel[2] * carry + jz * 1.8,
+                            st.vel[2] * carry + jz * 2.0,
                         ],
                         size: size0,
                         grow,

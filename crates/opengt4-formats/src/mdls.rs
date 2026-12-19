@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use crate::math::{cross, normalize, sub, Aabb, Mat4, Vec2, Vec3, Vec4};
+use crate::rep4::Rep4Bank;
 use crate::runway::{Runway, TrackCondition};
 use crate::tex1::{self, TextureSet};
 use crate::{Error, Result};
@@ -378,6 +379,7 @@ pub struct CourseAsset {
     pub env: Option<CourseEnv>,
     pub vls: Option<Vls0>,
     pub runway: Runway,
+    pub rep4: Option<Rep4Bank>,
     pub bounds: Aabb,
 }
 
@@ -1191,6 +1193,7 @@ pub fn parse_course_asset(name: &str, data: &[u8]) -> Result<CourseAsset> {
         .unwrap_or_else(|| Runway::fallback_from_bounds(bounds));
     runway.set_condition(TrackCondition::from_course_name(name));
 
+    let rep4 = Rep4Bank::extract_from_course_raw(data);
     Ok(CourseAsset {
         name: name.to_string(),
         world_sets,
@@ -1199,6 +1202,7 @@ pub fn parse_course_asset(name: &str, data: &[u8]) -> Result<CourseAsset> {
         env,
         vls,
         runway,
+        rep4,
         bounds,
     })
 }

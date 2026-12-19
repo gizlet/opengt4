@@ -1352,12 +1352,16 @@ impl Renderer {
             let hx = gpu.body_size[0].max(1.5) * 0.61;
             let hz = gpu.body_size[2].max(3.2) * 0.55;
             let m = inst.shadow_matrix;
-            // Subtle directional sun offset in world XZ on sunlit outdoor courses.
-            let (sox, soz) = if !is_showroom && env.sky_mode <= 1 && env.sun_intensity > 0.1 {
-                let k = if env.sky_mode == 1 { 0.48 } else { 0.28 };
-                (-env.sun_dir[0] * k, -env.sun_dir[2] * k)
+            // Directional sun-projected contact shadow in world XZ on sunlit outdoor courses.
+            let (sox, soz, sh_alpha) = if !is_showroom && env.sky_mode <= 1 && env.sun_intensity > 0.1 {
+                let k = if env.sky_mode == 1 { 0.62 } else { 0.42 };
+                let sx = (-env.sun_dir[0] * k).clamp(-0.55, 0.55);
+                let sz = (-env.sun_dir[2] * k).clamp(-0.55, 0.55);
+                (sx, sz, if env.sky_mode == 1 { 0.68 } else { 0.76 })
+            } else if !is_showroom && env.sky_mode >= 2 {
+                (0.0, 0.0, 0.56)
             } else {
-                (0.0, 0.0)
+                (0.0, 0.0, 0.72)
             };
             let pt = |x: f32, y: f32, z: f32| {
                 let p = m.transform_point([x, y, z]);
@@ -1368,7 +1372,7 @@ impl Renderer {
                 pt(hx, 0.03, -hz),
                 pt(hx, 0.03, hz),
                 pt(-hx, 0.03, hz),
-                [0.0, 0.0, 0.0, 0.72],
+                [0.0, 0.0, 0.0, sh_alpha],
             ) {
                 shadow_quads += 1;
             }

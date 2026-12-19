@@ -23,6 +23,7 @@ use opengt4_formats::math::Mat4 as GfxMat4;
 use opengt4_formats::mot1::parse_gtrc_header;
 use opengt4_formats::mpeg2::PssIntroReader;
 use opengt4_formats::pss::scan_iso_pss_streams;
+use opengt4_formats::rep4::Rep4Bank;
 use opengt4_formats::runway::{Runway, SurfaceKind};
 use opengt4_formats::specdb::{title_case_code, SpecDatabase};
 use opengt4_formats::AssetSource;
@@ -342,6 +343,7 @@ struct AppArgs {
     smoke_catalog: Option<usize>,
     test_drive: Option<PathBuf>,
     gtmode_shot: Option<PathBuf>,
+    p4_shot: Option<PathBuf>,
     test_career: bool,
 }
 
@@ -387,6 +389,7 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
         smoke_catalog: None,
         test_drive: None,
         gtmode_shot: None,
+        p4_shot: None,
         test_career: false,
     };
     let mut i = 0;
@@ -598,6 +601,12 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
                     args.get(i).ok_or("--gtmode-shot requires an output dir")?,
                 ));
             }
+            "--p4-shot" => {
+                i += 1;
+                cfg.p4_shot = Some(PathBuf::from(
+                    args.get(i).ok_or("--p4-shot requires an output dir")?,
+                ));
+            }
             "--test-career" => cfg.test_career = true,
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -677,6 +686,9 @@ fn run_app(args: &[String]) -> Result<(), String> {
     }
     if let Some(out_dir) = &cfg.gtmode_shot {
         return run_gtmode_shot(&source, pack_v2.as_ref(), &catalog, specdb.as_ref(), &cfg, out_dir);
+    }
+    if let Some(out_dir) = &cfg.p4_shot {
+        return run_p4_shot(&source, pack_v2.as_ref(), &catalog, specdb.as_ref(), &cfg, out_dir);
     }
     if let Some(out_dir) = &cfg.test_drive {
         return run_test_drive(&source, pack_v2.as_ref(), &catalog, specdb.as_ref(), &cfg, out_dir);
@@ -837,7 +849,7 @@ fn load_and_upload_course(
     catalog: &SimCatalog,
     renderer: &mut Renderer,
     course_id: &str,
-) -> Result<(Runway, usize, usize, bool, usize, &'static str), String> {
+) -> Result<(Runway, Option<Rep4Bank>, usize, usize, bool, usize, &'static str), String> {
     if let Some(pv) = pack_v2 {
         if let Some(baked) = pv.load_course(course_id).map_err(|e| e.to_string())? {
             let runway = if !baked.rnw4_bytes.is_empty() {
@@ -846,17 +858,22 @@ fn load_and_upload_course(
             } else {
                 Runway::fallback_from_bounds(baked.bounds)
             };
+            let rep4 = if !baked.rep4_bytes.is_empty() {
+                Rep4Bank::from_compact_bytes(&baked.rep4_bytes)
+            } else {
+                None
+            };
             let has_env = baked.env.is_some();
             let vls_n = baked.vls_coords.len();
             let (draws, vram) = renderer.upload_baked_course(&baked, pv);
-            return Ok((runway, draws, vram, has_env, vls_n, "og4-v2"));
+            return Ok((runway, rep4, draws, vram, has_env, vls_n, "og4-v2"));
         }
     }
     let course = load_course_asset(source, catalog, course_id)?;
     let has_env = course.env.is_some();
     let vls_n = course.vls.as_ref().map_or(0, |v| v.nodes.len());
     let (draws, vram) = renderer.upload_course(&course);
-    Ok((course.runway, draws, vram, has_env, vls_n, "raw"))
+    Ok((course.runway, course.rep4, draws, vram, has_env, vls_n, "raw"))
 }
 
 fn resolve_car_specs(
@@ -971,10 +988,11 @@ fn build_race_session(
     prefer_lod: bool,
 ) -> Result<(RaceSession, Vec<CarGpuHandle>), String> {
     let t0 = Instant::now();
-    let (runway, draws, vram, has_env, vls_n, src_tag) =
+    let (runway, rep4, draws, vram, has_env, vls_n, src_tag) =
         load_and_upload_course(source, pack_v2, catalog, renderer, course_id)?;
+    let rep4_n = rep4.as_ref().map_or(0, |b| b.cameras.len());
     eprintln!(
-        "Course {course_id} [{src_tag}]: length={:.0}m ribbon={} road_tris={} walls={} grid={} env0={} vls={} | {} batched draws, {:.1} MiB tex ({:.0} ms)",
+        "Course {course_id} [{src_tag}]: length={:.0}m ribbon={} road_tris={} walls={} grid={} env0={} vls={} rep4={} | {} batched draws, {:.1} MiB tex ({:.0} ms)",
         runway.track_length,
         runway.ribbon.len(),
         runway.road_tris.len(),
@@ -982,6 +1000,7 @@ fn build_race_session(
         runway.grid.len(),
         has_env,
         vls_n,
+        rep4_n,
         draws,
         vram as f64 / (1024.0 * 1024.0),
         t0.elapsed().as_secs_f64() * 1000.0
@@ -1045,7 +1064,7 @@ fn build_race_session(
     }
 
     let course_name = course_display_name(specdb, course_id, zh);
-    let session = RaceSession::new(
+    let mut session = RaceSession::new(
         course_id.to_string(),
         course_name,
         runway,
@@ -1058,6 +1077,8 @@ fn build_race_session(
         tcs_enabled,
         skip_countdown,
     );
+    session.rep4 = rep4;
+    session.max_particles = if renderer.quality == QualityPreset::Handheld { 96 } else { 160 };
     Ok((session, handles))
 }
 
@@ -2343,7 +2364,41 @@ fn run_game(
                         }
                     }
                     RacePhase::Countdown | RacePhase::Racing => {
-                        if back_pause {
+                        if sess.pit_menu.open {
+                            if nav_up {
+                                sess.pit_menu.row = (sess.pit_menu.row + 2) % 3;
+                                mixer.trigger(SfxEvent::UiMove);
+                            }
+                            if nav_down {
+                                sess.pit_menu.row = (sess.pit_menu.row + 1) % 3;
+                                mixer.trigger(SfxEvent::UiMove);
+                            }
+                            if nav_left || nav_right {
+                                let d: i8 = if nav_right { 1 } else { -1 };
+                                match sess.pit_menu.row {
+                                    0 => {
+                                        sess.pit_menu.tire_idx =
+                                            ((sess.pit_menu.tire_idx as i8 + d).rem_euclid(9)) as u8;
+                                        mixer.trigger(SfxEvent::UiMove);
+                                    }
+                                    1 => {
+                                        sess.pit_menu.fuel_idx =
+                                            ((sess.pit_menu.fuel_idx as i8 + d).rem_euclid(4)) as u8;
+                                        mixer.trigger(SfxEvent::UiMove);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if confirm {
+                                if sess.confirm_pit_menu(zh) {
+                                    mixer.trigger(SfxEvent::PitStop);
+                                }
+                            } else if back_pause {
+                                sess.pit_menu.open = false;
+                                sess.pit_requested = false;
+                                mixer.trigger(SfxEvent::UiMove);
+                            }
+                        } else if back_pause {
                             sess.camera.look_back = false;
                             sess.phase = RacePhase::Paused;
                             pause_sel = 0;
@@ -2358,7 +2413,18 @@ fn run_game(
                                 sess.reset_player();
                             }
                             if action_f {
-                                sess.pit_requested = !sess.pit_requested;
+                                let pv = sess.player().v_coord;
+                                let tlen = sess.runway.track_length.max(100.0);
+                                let in_zone = pv < 120.0 || pv > tlen - 180.0;
+                                if sess.phase == RacePhase::Racing
+                                    && in_zone
+                                    && sess.player().state.speed_mps < 24.0
+                                {
+                                    sess.open_pit_menu();
+                                    mixer.trigger(SfxEvent::UiConfirm);
+                                } else {
+                                    sess.pit_requested = !sess.pit_requested;
+                                }
                             }
                             let kb_look_back = keys[SCANCODE_V] || keys[SCANCODE_BACKSPACE];
                             let gc_look_back = has_pad
@@ -2807,8 +2873,9 @@ fn run_game(
                 let cname = sess.course_name;
                 let rw = sess.runway;
                 let rec = sess.replay;
+                let rep4 = sess.rep4;
                 screen = Screen::Replay(Box::new(ReplayState {
-                    player: ReplayPlayer::new(rec, pi),
+                    player: ReplayPlayer::new(rec, pi).with_rep4(rep4),
                     handles,
                     runway: rw,
                     course_name: cname,
@@ -3153,7 +3220,11 @@ fn run_game(
                     let cname = rep.course_name.clone();
                     let car_nm = rep.car_names.get(tc).cloned().unwrap_or_default();
                     let ncars = fr.cars.len();
-                    let cam_lbl = rep.player.cam_mode.label(zh);
+                    let cam_lbl = if rep.player.cam_mode == ReplayCamMode::Tv && rep.player.rep4.is_some() {
+                        format!("{} [REP4]", rep.player.cam_mode.label(zh))
+                    } else {
+                        rep.player.cam_mode.label(zh).to_string()
+                    };
                     let ct = rep.player.cursor_t;
                     let dur = rep.player.recording.duration();
                     let spd = rep.player.speed();
@@ -3179,7 +3250,7 @@ fn run_game(
                                     &car_nm,
                                     tc,
                                     ncars,
-                                    cam_lbl,
+                                    &cam_lbl,
                                     ct,
                                     dur,
                                     spd,
@@ -4720,5 +4791,211 @@ fn run_gtmode_shot(
         draw_bspec_hud(hud, w, h, 4, true, 2, zh);
     })?;
     println!("Saved {}", out_bs.display());
+    Ok(())
+}
+
+/// Automated Phase 4 screenshot suite: pre-race grid flyover, interactive pit strategy popup,
+/// authentic disc `REP4` replay TV camera, and upgraded tire-smoke / wet-spray VFX.
+fn run_p4_shot(
+    source: &AssetSource,
+    pack_v2: Option<&PackV2Reader>,
+    catalog: &SimCatalog,
+    specdb: Option<&SpecDatabase>,
+    cfg: &AppArgs,
+    out_dir: &Path,
+) -> Result<(), String> {
+    if catalog.cars.is_empty() || catalog.courses.is_empty() {
+        return Err("empty catalog".to_string());
+    }
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let w = cfg.width;
+    let h = cfg.height;
+    let zh = cfg.lang.unwrap_or(UiLang::Zh).resolve_zh();
+    let tag = if zh { "zh" } else { "en" };
+    let aspect = w as f32 / h as f32;
+
+    let (_win, gpu) = open_window_and_gfx("opengt4-p4shot", w, h, true, cfg.backend, Some(false))?;
+    let font_cfg = resolve_font_config(cfg.font_path.as_deref());
+    let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
+    load_disc_fonts_from_source(source, &mut renderer);
+    if let Some(q) = cfg.quality {
+        renderer.set_quality(q);
+    }
+    renderer.render_scale = cfg
+        .render_scale
+        .unwrap_or_else(|| default_render_scale(renderer.gpu().caps().is_gles, w, h));
+    if let Some(dd) = cfg.draw_dist {
+        renderer.draw_dist = dd;
+    }
+    let cur_scale = renderer.render_scale;
+    let extras = HudExtras {
+        quality_label: renderer.quality.label(zh),
+        ..Default::default()
+    };
+
+    let car_idx = cfg
+        .car
+        .as_ref()
+        .and_then(|id| catalog.cars.iter().position(|c| c == id))
+        .unwrap_or(0);
+    let course_idx = cfg
+        .course
+        .as_ref()
+        .and_then(|id| catalog.courses.iter().position(|c| c == id))
+        .unwrap_or_else(|| find_default_course_idx(source, pack_v2, catalog));
+    let course_id = catalog.courses[course_idx].clone();
+
+    // 1. Pre-race Grid Flyover during Countdown (with Starting Grid Broadcast Card).
+    let (mut sess, handles) = build_race_session(
+        source,
+        pack_v2,
+        catalog,
+        specdb,
+        &mut renderer,
+        car_idx,
+        cfg.paint,
+        &course_id,
+        RaceMode::ArcadeRace,
+        AiDifficulty::Normal,
+        3,
+        true,
+        true,
+        true,
+        zh,
+        false,
+        cfg.prefer_lod,
+    )?;
+    sess.set_wear_fuel_enabled(true);
+    for _ in 0..72 {
+        let _ = sess.update(1.0 / 60.0, DriveInput { throttle: 0.6, ..Default::default() });
+    }
+    {
+        let (rcars, parts) = collect_race_render_ex(&sess, &handles, Some(&catalog.open_top_cars));
+        let rview = sess.camera.view_matrix();
+        let rproj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
+        let out = out_dir.join(format!("p4_grid_flyover_{w}x{h}_{tag}.ppm"));
+        renderer.render_race_to_ppm(w, h, rview, rproj, sess.camera.eye, &rcars, &parts, false, &out, |hud| {
+            draw_race_hud_ex(hud, w, h, &sess, 0, true, None, cur_scale, zh, &extras);
+        })?;
+        println!("Saved {}", out.display());
+    }
+
+    // 2. Drive ~4.5 seconds (through GO! + hard acceleration + smoke/spray) to record replay & VFX.
+    sess.bspec_order = Some((5, true));
+    for step in 0..270 {
+        let inp = DriveInput {
+            throttle: 1.0,
+            steer: if step > 180 && step < 225 { 0.85 } else { 0.0 },
+            ..Default::default()
+        };
+        let _ = sess.update(1.0 / 60.0, inp);
+    }
+    sess.bspec_order = None;
+    // Capture live driving VFX frame (wet spray on wet courses or tire smoke on dry).
+    {
+        let (rcars, parts) = collect_race_render_ex(&sess, &handles, Some(&catalog.open_top_cars));
+        let rview = sess.camera.view_matrix();
+        let rproj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
+        let out = out_dir.join(format!("p4_vfx_{course_id}_{w}x{h}_{tag}.ppm"));
+        renderer.render_race_to_ppm(w, h, rview, rproj, sess.camera.eye, &rcars, &parts, false, &out, |hud| {
+            draw_race_hud_ex(hud, w, h, &sess, 0, true, None, cur_scale, zh, &extras);
+        })?;
+        println!("Saved {} (particles={})", out.display(), parts.len());
+    }
+
+    // 3. Interactive Pit Strategy Popup (tire compound + fuel top-up selector).
+    sess.racers[sess.player_idx].state.fuel = 0.42;
+    sess.racers[sess.player_idx].state.tire_wear = [0.64, 0.58, 0.52, 0.55];
+    sess.open_pit_menu();
+    sess.pit_menu.tire_idx = 5; // Racing Medium
+    sess.pit_menu.fuel_idx = 2; // +50%
+    {
+        let (rcars, parts) = collect_race_render_ex(&sess, &handles, Some(&catalog.open_top_cars));
+        let rview = sess.camera.view_matrix();
+        let rproj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
+        let out = out_dir.join(format!("p4_pit_popup_{w}x{h}_{tag}.ppm"));
+        renderer.render_race_to_ppm(w, h, rview, rproj, sess.camera.eye, &rcars, &parts, false, &out, |hud| {
+            draw_race_hud_ex(hud, w, h, &sess, 0, true, None, cur_scale, zh, &extras);
+        })?;
+        println!("Saved {}", out.display());
+    }
+    // Verify pit confirmation mutates compound + fuel + wear cleanly.
+    let confirmed = sess.confirm_pit_menu(zh);
+    println!(
+        "Pit confirm={confirmed} compound={} fuel={:.2} service_t={:.1}s",
+        sess.player().specs.tire_compound.label(false),
+        sess.player().state.fuel,
+        sess.pit_menu.service_timer
+    );
+
+    // 4. Authentic Disc REP4 Replay TV Broadcast Camera angle.
+    let rep4_cnt = sess.rep4.as_ref().map_or(0, |b| b.cameras.len());
+    let pi = sess.player_idx;
+    let car_names: Vec<String> = sess.racers.iter().map(|r| r.display_name.clone()).collect();
+    let gpu_slots: Vec<usize> = sess.racers.iter().map(|r| r.gpu_slot).collect();
+    let open_flags: Vec<bool> = sess
+        .racers
+        .iter()
+        .map(|r| is_open_top_car(&r.car_id, Some(&catalog.open_top_cars)))
+        .collect();
+    let cname = sess.course_name;
+    let rw = sess.runway;
+    let mut player = ReplayPlayer::new(sess.replay, pi).with_rep4(sess.rep4);
+    player.cursor_t = (player.recording.duration() * 0.72).max(0.1);
+    if let Some(fr) = player.recording.sample_at(player.cursor_t) {
+        let tc = player.target_car.min(fr.cars.len().saturating_sub(1));
+        let (eye, tgt, fov) = player.camera(&rw, &fr.cars[tc]);
+        let view = GfxMat4::look_at(eye, tgt, [0.0, 1.0, 0.0]);
+        let proj = GfxMat4::perspective(fov.to_radians(), aspect, 0.25, renderer.draw_dist);
+        let rcars: Vec<CarRender> = fr
+            .cars
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let &slot = gpu_slots.get(i)?;
+                let &h_car = handles.get(slot)?;
+                Some(CarRender {
+                    handle: h_car,
+                    body_matrix: c.body_matrix(),
+                    shadow_matrix: c.shadow_matrix(),
+                    steer_rad: -c.steer,
+                    wheel_spin_rad: c.wheel_spin,
+                    braking: c.braking,
+                    reversing: c.gear < 0,
+                    afterfire: c.afterfire,
+                    ghost: false,
+                    show_driver: open_flags.get(i).copied().unwrap_or(false),
+                    driver_lean: c.lat_g * 0.08,
+                    hidden: false,
+                })
+            })
+            .collect();
+        let cam_lbl = if player.rep4.is_some() {
+            format!("{} [REP4]", player.cam_mode.label(zh))
+        } else {
+            player.cam_mode.label(zh).to_string()
+        };
+        let out = out_dir.join(format!("p4_rep4_replay_{w}x{h}_{tag}.ppm"));
+        let car_nm = car_names.get(tc).cloned().unwrap_or_default();
+        renderer.render_race_to_ppm(w, h, view, proj, eye, &rcars, &[], false, &out, |hud| {
+            draw_replay_hud(
+                hud,
+                w,
+                h,
+                &cname,
+                &car_nm,
+                tc,
+                fr.cars.len(),
+                &cam_lbl,
+                player.cursor_t,
+                player.recording.duration(),
+                player.speed(),
+                false,
+                None,
+                zh,
+            );
+        })?;
+        println!("Saved {} (rep4_cams={rep4_cnt}, fov={fov:.1})", out.display());
+    }
     Ok(())
 }

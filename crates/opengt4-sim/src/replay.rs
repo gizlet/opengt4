@@ -2,6 +2,7 @@
 //! controller, trackside broadcast TV camera synthesizer, and Doppler calculator.
 
 use opengt4_formats::math::{dot, length, Mat4, Vec3};
+use opengt4_formats::rep4::Rep4Bank;
 use opengt4_formats::runway::Runway;
 
 const REPLAY_MAGIC: &[u8; 4] = b"OG4R";
@@ -240,6 +241,7 @@ pub struct ReplayPlayer {
     pub cam_mode: ReplayCamMode,
     pub orbit_yaw: f32,
     pub hide_hud: bool,
+    pub rep4: Option<Rep4Bank>,
 }
 
 impl ReplayPlayer {
@@ -253,7 +255,13 @@ impl ReplayPlayer {
             cam_mode: ReplayCamMode::Tv,
             orbit_yaw: 0.65,
             hide_hud: false,
+            rep4: None,
         }
+    }
+
+    pub fn with_rep4(mut self, rep4: Option<Rep4Bank>) -> Self {
+        self.rep4 = rep4;
+        self
     }
 
     pub fn speed(&self) -> f32 {
@@ -281,7 +289,15 @@ impl ReplayPlayer {
                 let v = runway
                     .project_onto_ribbon(car.pos[0], car.pos[2])
                     .map_or(0.0, |p| p.1);
-                compute_tv_camera(runway, car.pos, v)
+                if let Some(cam) = self
+                    .rep4
+                    .as_ref()
+                    .and_then(|bank| bank.eval_tv_camera(runway.track_length, v, car.pos))
+                {
+                    cam
+                } else {
+                    compute_tv_camera(runway, car.pos, v)
+                }
             }
             ReplayCamMode::Chase => (
                 [car.pos[0] - fwd[0] * 5.8, car.pos[1] + 2.15, car.pos[2] - fwd[2] * 5.8],

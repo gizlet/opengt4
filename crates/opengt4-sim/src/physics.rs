@@ -637,6 +637,8 @@ pub struct CarState {
     pub penalty_timer: f32,
     /// Aerodynamic slipstream tow strength (`0.0..=1.0`), reducing drag by up to 28% and downforce by 12%.
     pub slipstream_factor: f32,
+    /// Thermal brake rotor glow intensity (`0.0..=1.0`), heating under heavy braking and cooling with airflow.
+    pub brake_heat: f32,
     /// 4-corner suspension compression estimate `[FL, FR, RL, RR]` (meters).
     pub susp_travel: [f32; 4],
 }
@@ -685,6 +687,7 @@ impl CarState {
             afterfire_timer: 0.0,
             penalty_timer: 0.0,
             slipstream_factor: 0.0,
+            brake_heat: 0.0,
             susp_travel: [0.0; 4],
         }
     }
@@ -1024,6 +1027,14 @@ impl CarState {
         if input.handbrake && v_fwd.abs() > 0.2 {
             f_long -= v_fwd.signum() * specs.max_brake_n * 0.35;
         }
+        // Thermal brake rotor heating & airflow cooling for persistent glowing front/rear discs.
+        let heat_in = if brake > 0.15 && speed > 10.0 {
+            brake * (speed / 34.0).clamp(0.15, 2.2) * 0.92 * dt
+        } else {
+            0.0
+        };
+        let heat_cool = (0.14 + speed * 0.0065) * self.brake_heat * dt;
+        self.brake_heat = (self.brake_heat + heat_in - heat_cool).clamp(0.0, 1.0);
 
         // Aerodynamic drag (with v^2 slipstream tow reduction) & rolling resistance + slope gravity.
         let aero_drag_mul = 1.0 - 0.28 * slip_f;
@@ -1794,5 +1805,18 @@ mod tests {
         assert_eq!(infer_engine_layout("Flat-6"), 2);
         assert_eq!(infer_engine_layout("V10"), 1);
         assert_eq!(infer_engine_layout("Inline-4"), 0);
+
+        // Hard braking at speed heats rotors (`brake_heat`) and persists while cooling with airflow.
+        let mut hot = CarState::spawn([0.0, 0.0, 0.0], 0.0, true);
+        hot.vel = [0.0, 0.0, 52.0];
+        for _ in 0..45 {
+            hot.step(1.0 / 60.0, DriveInput { brake: 1.0, ..Default::default() }, &rw, &specs, false);
+        }
+        let peak_heat = hot.brake_heat;
+        assert!(peak_heat > 0.35, "expected rotors to glow hot under heavy braking, got {peak_heat}");
+        for _ in 0..60 {
+            hot.step(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() }, &rw, &specs, false);
+        }
+        assert!(hot.brake_heat < peak_heat && hot.brake_heat > 0.05, "expected smooth airflow cooling: {peak_heat} -> {}", hot.brake_heat);
     }
 }

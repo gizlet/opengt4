@@ -787,9 +787,9 @@ impl CarState {
             self.shift_timer = (self.shift_timer - dt).max(0.0);
         }
         if self.auto_transmission {
-            if self.gear > 0 && v_fwd < 0.7 && brake > 0.25 && throttle < 0.1 {
+            if self.gear > 0 && v_fwd < 1.2 && brake > 0.25 && throttle < 0.15 {
                 self.gear = -1;
-            } else if self.gear == -1 && v_fwd > -0.7 && throttle > 0.2 {
+            } else if self.gear == -1 && v_fwd > -1.0 && throttle > 0.2 {
                 self.gear = 1;
             }
             if self.gear == -1 {
@@ -1022,7 +1022,7 @@ impl CarState {
         let mut torque_z = 0.0f32;
         let mut slip_amt = 0.0f32;
 
-        if speed > 0.35 {
+        if speed > 0.15 {
             let vx = v_fwd.abs().max(1.5) * if v_fwd >= 0.0 { 1.0 } else { -1.0 };
             let vf_lat = v_lat - self.yaw_rate * lf;
             let vr_lat = v_lat + self.yaw_rate * lr;
@@ -1086,45 +1086,155 @@ impl CarState {
             self.vel[2] *= s;
         }
 
+        let prev_pos = self.pos;
+        let prev_fwd = fwd;
         self.pos[0] += self.vel[0] * dt;
         self.pos[2] += self.vel[2] * dt;
 
-        // Guardrail / wall collision resolution with angle-weighted tangential scrape friction.
-        if let Some((push, wn)) = runway.resolve_walls(self.pos[0], self.pos[2], self.pos[1], 1.08) {
-            self.pos[0] += push[0];
-            self.pos[2] += push[1];
+        // 3-sphere oriented body-vs-wall swept collision (center + front bumper + rear bumper):
+        // eliminates nose/tail clipping through guardrails, prevents high-speed tunneling, and
+        // naturally deflects oblique/head-on impacts parallel to the wall so cars never wedge.
+        if let Some((wn, front_hit)) = self.resolve_body_walls(runway, specs, prev_pos, prev_fwd) {
             let vn = self.vel[0] * wn[0] + self.vel[2] * wn[1];
+            let cur_fwd = self.forward();
+            let cur_right = self.right();
+            let fwd_into_wall = cur_fwd[0] * wn[0] + cur_fwd[2] * wn[1];
+            // Positive `dot(wn, cur_right)` means wall is on the left -> rotate RIGHT (`yaw` decreases).
+            let wn_right = wn[0] * cur_right[0] + wn[1] * cur_right[2];
+            let away_yaw_sign = if wn_right.abs() > 0.08 {
+                -wn_right.signum()
+            } else if steer_cmd.abs() > 0.05 {
+                -steer_cmd.signum()
+            } else {
+                // Dead head-on: pick the wall tangent aligned with the forward racing ribbon.
+                let t1 = [-wn[1], wn[0]];
+                let rib_tan = runway
+                    .project_onto_ribbon(self.pos[0], self.pos[2])
+                    .map_or([t1[0], 0.0, t1[1]], |(ri, _, _, _)| runway.ribbon[ri].tangent);
+                let align_t1 = t1[0] * rib_tan[0] + t1[1] * rib_tan[2];
+                let esc = if align_t1 >= 0.0 { t1 } else { [wn[1], -wn[0]] };
+                let esc_right = esc[0] * cur_right[0] + esc[1] * cur_right[2];
+                if esc_right >= 0.0 { -1.0 } else { 1.0 }
+            };
+
             if vn < 0.0 {
                 let impact = (-vn / 18.0).clamp(0.0, 1.5);
                 self.last_impact = self.last_impact.max(impact);
                 let vt_x = self.vel[0] - vn * wn[0];
                 let vt_z = self.vel[2] - vn * wn[1];
-                let scrape = 1.0 - 0.18 * (-vn / 12.0).clamp(0.15, 1.0);
-                let bounce_n = -0.22 * vn;
-                self.vel[0] = vt_x * scrape + wn[0] * bounce_n;
-                self.vel[2] = vt_z * scrape + wn[1] * bounce_n;
-                self.yaw_rate *= 0.42;
+                let vt_mag = (vt_x * vt_x + vt_z * vt_z).sqrt();
+                // Coulomb impulse-proportional guardrail friction (never glues low-speed cars
+                // rubbing gently along a barrier, while still shedding speed on hard impacts).
+                let friction_dv = (-vn * 0.18).min(vt_mag * 0.30);
+                let vt_scale = if vt_mag > 1e-4 {
+                    ((vt_mag - friction_dv).max(0.0) / vt_mag) * (1.0 - 0.18 * dt)
+                } else {
+                    0.0
+                };
+                let bounce_n = if -vn > 2.0 {
+                    (-0.24 * vn).clamp(0.45, 5.5)
+                } else {
+                    (-0.12 * vn).max(0.0)
+                };
+                self.vel[0] = vt_x * vt_scale + wn[0] * bounce_n;
+                self.vel[2] = vt_z * vt_scale + wn[1] * bounce_n;
+                // Only damp yaw turning INTO the wall; preserve yaw already swinging away.
+                if self.yaw_rate * away_yaw_sign < 0.0 {
+                    self.yaw_rate *= 0.25;
+                } else {
+                    self.yaw_rate *= 0.75;
+                }
+                // Natural glancing deflection torque when front bumper scrapes/strikes barrier.
+                if front_hit && fwd_into_wall < -0.10 {
+                    let deflect = ((-vn / 14.0).clamp(0.28, 1.0) * (-fwd_into_wall).clamp(0.2, 1.0)) * 1.85;
+                    self.yaw_rate = (self.yaw_rate + away_yaw_sign * deflect).clamp(-2.8, 2.8);
+                }
+            }
+
+            // Anti-wedge unstick: if pressing throttle while nose (or tail in reverse) is angled
+            // into a wall at low speed, smoothly swing the nose parallel to the guardrail and add
+            // tangential creep so the car glides free instead of freezing dead at speed = 0.
+            let spd_now = (self.vel[0] * self.vel[0] + self.vel[2] * self.vel[2]).sqrt();
+            if spd_now < 8.5 && fwd_into_wall < -0.08 && throttle > 0.12 && self.gear >= 1 {
+                let user_turn = -steer_cmd.signum();
+                let turn_sign = if steer_cmd.abs() > 0.08
+                    && (wn_right.abs() <= 0.18 || user_turn * away_yaw_sign > 0.0)
+                {
+                    user_turn
+                } else {
+                    away_yaw_sign
+                };
+                let pin_strength = (-fwd_into_wall).clamp(0.25, 1.0);
+                let pivot_rate = 2.45 * pin_strength;
+                self.yaw = (self.yaw + turn_sign * pivot_rate * dt).rem_euclid(std::f32::consts::TAU);
+                self.yaw_rate = turn_sign * (2.15 * pin_strength).max(0.85);
+                // Add gentle crawl along the wall tangent in the escape direction matching turn_sign.
+                let tx = -wn[1];
+                let tz = wn[0];
+                let want_right = -turn_sign; // turn_sign < 0 turns right (+cur_right)
+                let t_dot_r = tx * cur_right[0] + tz * cur_right[2];
+                let t_dir = if t_dot_r * want_right >= 0.0 {
+                    [tx, tz]
+                } else {
+                    [-tx, -tz]
+                };
+                let creep = 4.2 * throttle * dt;
+                self.vel[0] += t_dir[0] * creep + wn[0] * 0.45 * dt;
+                self.vel[2] += t_dir[1] * creep + wn[1] * 0.45 * dt;
+            } else if spd_now < 5.5 && fwd_into_wall > 0.12 && throttle > 0.12 && self.gear == -1 {
+                // Reversing tail-first into a wall: gently pivot tail parallel to barrier.
+                let turn_sign = if steer_cmd.abs() > 0.08 {
+                    steer_cmd.signum()
+                } else {
+                    -away_yaw_sign
+                };
+                self.yaw = (self.yaw + turn_sign * 1.85 * dt).rem_euclid(std::f32::consts::TAU);
+                self.yaw_rate = turn_sign * 1.35;
+                let tx = -wn[1];
+                let tz = wn[0];
+                let t_dir = if (tx * cur_fwd[0] + tz * cur_fwd[2]) <= 0.0 {
+                    [tx, tz]
+                } else {
+                    [-tx, -tz]
+                };
+                let creep = 3.2 * throttle * dt;
+                self.vel[0] += t_dir[0] * creep + wn[0] * 0.45 * dt;
+                self.vel[2] += t_dir[1] * creep + wn[1] * 0.45 * dt;
             }
         }
 
-        // Safety tether inside corridor so cars can never escape a course missing a wall loop.
+        // Deck-aware safety tether inside corridor for open courses without guardrails (or extreme
+        // out-of-bounds recovery on walled circuits; never fights normal RNW4 walls or runoffs).
         if let Some((ri, _, lat, center)) = runway.project_onto_ribbon(self.pos[0], self.pos[2]) {
-            let rp = runway.ribbon[ri];
-            let max_lat = rp.half_width + 18.0;
-            if lat.abs() > max_lat {
-                let rx = -rp.tangent[2];
-                let rz = rp.tangent[0];
-                let clamped = lat.signum() * max_lat;
-                self.pos[0] = center[0] + rx * clamped;
-                self.pos[2] = center[2] + rz * clamped;
-                self.vel[0] *= 0.72;
-                self.vel[2] *= 0.72;
-                self.last_impact = self.last_impact.max(0.25);
+            if (center[1] - self.pos[1]).abs() < 4.5 {
+                let rp = runway.ribbon[ri];
+                let pad = if runway.wall_segments.is_empty() { 18.0 } else { 55.0 };
+                let max_lat = rp.half_width + pad;
+                if lat.abs() > max_lat {
+                    let rx = -rp.tangent[2];
+                    let rz = rp.tangent[0];
+                    let clamped = lat.signum() * max_lat;
+                    self.pos[0] = center[0] + rx * clamped;
+                    self.pos[2] = center[2] + rz * clamped;
+                    self.vel[0] *= 0.72;
+                    self.vel[2] *= 0.72;
+                    self.last_impact = self.last_impact.max(0.25);
+                }
             }
         }
 
-        // Ground height & surface query.
-        if let Some(hit) = runway.sample_ground(self.pos[0], self.pos[2], self.pos[1]) {
+        // Ground height & surface query (with tiny seam tolerance and void recovery when real
+        // road geometry exists).
+        let ground_hit = runway.sample_ground(self.pos[0], self.pos[2], self.pos[1]).or_else(|| {
+            if runway.road_tris.is_empty() {
+                return None;
+            }
+            const SEAM_OFFS: [[f32; 2]; 4] = [[0.28, 0.0], [-0.28, 0.0], [0.0, 0.28], [0.0, -0.28]];
+            SEAM_OFFS
+                .iter()
+                .find_map(|o| runway.sample_ground(self.pos[0] + o[0], self.pos[2] + o[1], self.pos[1]))
+        });
+        if let Some(hit) = ground_hit {
             let diff = hit.y - self.pos[1];
             if diff >= -0.45 {
                 self.pos[1] = hit.y;
@@ -1142,6 +1252,21 @@ impl CarState {
                 self.ground_normal[1] + (hit.normal[1] - self.ground_normal[1]) * blend,
                 self.ground_normal[2] + (hit.normal[2] - self.ground_normal[2]) * blend,
             ]);
+        } else if !runway.road_tris.is_empty() {
+            if let Some((_, _, _, center)) = runway.project_onto_ribbon(self.pos[0], self.pos[2]) {
+                // Gently pull back toward nearest valid track surface if off road geometry.
+                let pull = (dt * 4.5).min(0.45);
+                self.pos[0] += (center[0] - self.pos[0]) * pull;
+                self.pos[2] += (center[2] - self.pos[2]) * pull;
+                self.vel[0] *= 0.90;
+                self.vel[2] *= 0.90;
+                if let Some(hit) = runway.sample_ground(self.pos[0], self.pos[2], center[1] + 2.0) {
+                    self.pos[1] = hit.y;
+                    self.vel[1] = 0.0;
+                    self.on_ground = true;
+                    self.surface = hit.surface;
+                }
+            }
         }
 
         // Visual body pitch/roll & 4-corner suspension compression.
@@ -1243,6 +1368,89 @@ impl CarState {
 
     pub fn shadow_matrix(&self) -> Mat4 {
         aligned_basis(self.pos, self.yaw, self.ground_normal)
+    }
+
+    /// Resolve oriented 3-sphere car body (center + front bumper + rear bumper) against
+    /// `runway`'s swept oriented walls. Returns `Some((avg_inward_normal, front_bumper_hit))`.
+    pub fn resolve_body_walls(
+        &mut self,
+        runway: &Runway,
+        specs: &CarSpecs,
+        prev_pos: Vec3,
+        prev_fwd: Vec3,
+    ) -> Option<([f32; 2], bool)> {
+        let body_r = (specs.half_width * 0.98).clamp(0.86, 1.08);
+        let nose_off = (specs.half_length * 0.96 - body_r).clamp(0.45, 1.40);
+        let cur_fwd = self.forward();
+        let mut n_sum = [0.0f32; 2];
+        let mut hit = false;
+        let mut front_hit = false;
+
+        // 1. Center sphere (primary swept CCD guard).
+        if let Some((push, wn)) = runway.resolve_walls_swept(
+            prev_pos[0],
+            prev_pos[2],
+            self.pos[0],
+            self.pos[2],
+            self.pos[1],
+            body_r,
+        ) {
+            self.pos[0] += push[0];
+            self.pos[2] += push[1];
+            let w = (push[0] * push[0] + push[1] * push[1]).sqrt().max(0.05);
+            n_sum[0] += wn[0] * w;
+            n_sum[1] += wn[1] * w;
+            hit = true;
+        }
+
+        // 2. Front bumper sphere (prevents hood/nose clipping and drives glancing wall slide).
+        let pf_x = prev_pos[0] + prev_fwd[0] * nose_off;
+        let pf_z = prev_pos[2] + prev_fwd[2] * nose_off;
+        let cf_x = self.pos[0] + cur_fwd[0] * nose_off;
+        let cf_z = self.pos[2] + cur_fwd[2] * nose_off;
+        if let Some((push, wn)) = runway.resolve_walls_swept(
+            pf_x,
+            pf_z,
+            cf_x,
+            cf_z,
+            self.pos[1],
+            body_r * 0.96,
+        ) {
+            self.pos[0] += push[0];
+            self.pos[2] += push[1];
+            let w = (push[0] * push[0] + push[1] * push[1]).sqrt().max(0.05);
+            n_sum[0] += wn[0] * w;
+            n_sum[1] += wn[1] * w;
+            hit = true;
+            front_hit = true;
+        }
+
+        // 3. Rear bumper sphere (prevents tail clipping during drifts/oversteer).
+        let pr_x = prev_pos[0] - prev_fwd[0] * nose_off;
+        let pr_z = prev_pos[2] - prev_fwd[2] * nose_off;
+        let cr_x = self.pos[0] - cur_fwd[0] * nose_off;
+        let cr_z = self.pos[2] - cur_fwd[2] * nose_off;
+        if let Some((push, wn)) = runway.resolve_walls_swept(
+            pr_x,
+            pr_z,
+            cr_x,
+            cr_z,
+            self.pos[1],
+            body_r * 0.96,
+        ) {
+            self.pos[0] += push[0];
+            self.pos[2] += push[1];
+            let w = (push[0] * push[0] + push[1] * push[1]).sqrt().max(0.05);
+            n_sum[0] += wn[0] * w;
+            n_sum[1] += wn[1] * w;
+            hit = true;
+        }
+
+        if !hit {
+            return None;
+        }
+        let nl = (n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1]).sqrt().max(1e-6);
+        Some(([n_sum[0] / nl, n_sum[1] / nl], front_hit))
     }
 
     pub fn body_matrix(&self) -> Mat4 {
@@ -1381,5 +1589,86 @@ mod tests {
         car.abs_enabled = true;
         car.step(1.0 / 60.0, DriveInput { brake: 1.0, ..Default::default() }, &rw, &specs, false);
         assert!(car.abs_active, "expected ABS to trigger under threshold-exceeding brake");
+    }
+
+    fn walled_box_runway() -> Runway {
+        let mut rw = Runway::fallback_from_bounds(Aabb {
+            min: [-100.0, 0.0, -100.0],
+            max: [100.0, 10.0, 100.0],
+        });
+        // Closed clockwise box x in [-8, +8], z in [-20, +40] -> right normals point strictly INWARD.
+        let corners = [
+            [-8.0f32, -20.0f32],
+            [-8.0, 40.0],
+            [8.0, 40.0],
+            [8.0, -20.0],
+        ];
+        for i in 0..4 {
+            rw.push_wall_segment(corners[i], corners[(i + 1) % 4], 0.0, 0.0);
+        }
+        rw
+    }
+
+    #[test]
+    fn high_speed_wall_crash_never_clips_and_unsticks_cleanly() {
+        let rw = walled_box_runway();
+        let specs = CarSpecs::default();
+        let body_r = (specs.half_width * 0.98).clamp(0.86, 1.08);
+        let nose_off = (specs.half_length * 0.96 - body_r).clamp(0.45, 1.40);
+
+        // 1. High-speed (70 m/s = 252 km/h) head-on crash into z = +40 wall: zero tunneling or nose clip!
+        let mut car = CarState::spawn([0.0, 0.0, 32.0], 0.0, true);
+        car.vel = [0.0, 0.0, 70.0];
+        for _ in 0..30 {
+            car.step(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() }, &rw, &specs, false);
+            let fwd = car.forward();
+            let nose_z = car.pos[2] + fwd[2] * nose_off + body_r * 0.96;
+            assert!(
+                car.pos[2] <= 40.0 - body_r + 0.08 && nose_z <= 40.10,
+                "car clipped through z=40 wall: center={:?}, nose_z={nose_z}",
+                car.pos
+            );
+            assert!(
+                car.pos[0].abs() <= 8.0 - body_r + 0.08,
+                "car escaped side wall: {:?}",
+                car.pos
+            );
+        }
+
+        // 2. Dead-stopped nose-pinned head-on against z = +40: holding throttle alone MUST unstick cleanly!
+        let mut stuck = CarState::spawn([0.0, 0.0, 40.0 - nose_off - body_r * 0.96], 0.0, true);
+        stuck.vel = [0.0; 3];
+        for _ in 0..90 {
+            stuck.step(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() }, &rw, &specs, false);
+            assert!(stuck.pos[2] <= 40.0 - body_r + 0.08);
+        }
+        assert!(
+            stuck.speed_mps > 4.5 && stuck.pos[0].abs() > 2.5,
+            "car remained wedged head-on against wall: speed={} yaw={} pos={:?}",
+            stuck.speed_mps,
+            stuck.yaw,
+            stuck.pos
+        );
+
+        // 3. Nose pinned 45° into right wall (x = -8) while player holds throttle + panic right steer:
+        //    anti-wedge MUST still glide free along the barrier instead of locking at 0 m/s!
+        let mut corner_pin = CarState::spawn([-8.0 + nose_off + body_r, 0.0, 0.0], -0.85, true);
+        corner_pin.vel = [0.0; 3];
+        for _ in 0..120 {
+            corner_pin.step(
+                1.0 / 60.0,
+                DriveInput { throttle: 1.0, steer: 1.0, ..Default::default() },
+                &rw,
+                &specs,
+                false,
+            );
+            assert!(corner_pin.pos[0] >= -8.0 + body_r - 0.10);
+        }
+        assert!(
+            corner_pin.speed_mps > 4.0,
+            "car remained wedged under panic steer into wall: speed={} pos={:?}",
+            corner_pin.speed_mps,
+            corner_pin.pos
+        );
     }
 }

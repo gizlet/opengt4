@@ -1424,114 +1424,155 @@ impl RaceSession {
             }
         }
 
-        // 2D OBB SAT car-to-car collision with positional separation, normal impulse,
-        // damped yaw-rate impulse, and tangential scrape friction.
+        // 3-pass 2D OBB SAT car-to-car collision with full fender/bumper bounds, positional
+        // separation, normal impulse (pass 0), damped yaw-rate impulse, tangential scrape friction,
+        // and per-pass wall re-clamping (prevents cars from pushing rivals through walls OR
+        // overlapping each other when pinned against a barrier).
         let n = self.racers.len();
-        for a in 0..n {
-            for b in (a + 1)..n {
-                let pa = self.racers[a].state.pos;
-                let pb = self.racers[b].state.pos;
-                if (pb[1] - pa[1]).abs() > 2.0 {
+        let pre_car_pos: Vec<(Vec3, Vec3)> = self
+            .racers
+            .iter()
+            .map(|r| (r.state.pos, r.state.forward()))
+            .collect();
+        let mut car_pushed = vec![false; n];
+        for pass_i in 0..3 {
+            let mut any_overlap = false;
+            for a in 0..n {
+                for b in (a + 1)..n {
+                    let pa = self.racers[a].state.pos;
+                    let pb = self.racers[b].state.pos;
+                    if (pb[1] - pa[1]).abs() > 2.0 {
+                        continue;
+                    }
+                    let hwa = self.racers[a].specs.half_width.max(0.88);
+                    let hla = self.racers[a].specs.half_length.max(1.90);
+                    let hwb = self.racers[b].specs.half_width.max(0.88);
+                    let hlb = self.racers[b].specs.half_length.max(1.90);
+                    let Some(([nx, nz], depth, [cx, cz])) = resolve_obb_2d(
+                        [pa[0], pa[2]],
+                        self.racers[a].state.yaw,
+                        hwa,
+                        hla,
+                        [pb[0], pb[2]],
+                        self.racers[b].state.yaw,
+                        hwb,
+                        hlb,
+                    ) else {
+                        continue;
+                    };
+                    any_overlap = true;
+                    let ma = self.racers[a].specs.mass_kg.max(400.0);
+                    let mb = self.racers[b].specs.mass_kg.max(400.0);
+                    let inv_a = 1.0 / ma;
+                    let inv_b = 1.0 / mb;
+                    let inv_sum = inv_a + inv_b;
+                    let wa = inv_a / inv_sum;
+                    let wb = inv_b / inv_sum;
+
+                    let pen = depth * 1.04;
+                    self.racers[a].state.pos[0] -= nx * pen * wa;
+                    self.racers[a].state.pos[2] -= nz * pen * wa;
+                    self.racers[b].state.pos[0] += nx * pen * wb;
+                    self.racers[b].state.pos[2] += nz * pen * wb;
+                    car_pushed[a] = true;
+                    car_pushed[b] = true;
+
+                    if pass_i > 0 {
+                        continue;
+                    }
+
+                    let rvx = self.racers[b].state.vel[0] - self.racers[a].state.vel[0];
+                    let rvz = self.racers[b].state.vel[2] - self.racers[a].state.vel[2];
+                    let vn = rvx * nx + rvz * nz;
+                    if vn < 0.0 {
+                        let restitution = 0.24;
+                        let j = -(1.0 + restitution) * vn / inv_sum;
+                        self.racers[a].state.vel[0] -= nx * j * inv_a;
+                        self.racers[a].state.vel[2] -= nz * j * inv_a;
+                        self.racers[b].state.vel[0] += nx * j * inv_b;
+                        self.racers[b].state.vel[2] += nz * j * inv_b;
+
+                        // Tangential scrape friction.
+                        let tx = -nz;
+                        let tz = nx;
+                        let vt = rvx * tx + rvz * tz;
+                        let jt = (-vt / inv_sum * 0.22).clamp(-j * 0.16, j * 0.16);
+                        self.racers[a].state.vel[0] -= tx * jt * inv_a;
+                        self.racers[a].state.vel[2] -= tz * jt * inv_a;
+                        self.racers[b].state.vel[0] += tx * jt * inv_b;
+                        self.racers[b].state.vel[2] += tz * jt * inv_b;
+
+                        // Gentle angular yaw-rate impulse from contact lever arm (clamped to keep
+                        // door-to-door racing fair without instant spinouts).
+                        let iz_a = (ma * self.racers[a].specs.wheelbase.powi(2) * 0.65).max(800.0);
+                        let iz_b = (mb * self.racers[b].specs.wheelbase.powi(2) * 0.65).max(800.0);
+                        let rax = cx - pa[0];
+                        let raz = cz - pa[2];
+                        let rbx = cx - pb[0];
+                        let rbz = cz - pb[2];
+                        let tau_a = (rax * (-nz * j) - raz * (-nx * j)) / iz_a;
+                        let tau_b = (rbx * (nz * j) - rbz * (nx * j)) / iz_b;
+                        self.racers[a].state.yaw_rate =
+                            (self.racers[a].state.yaw_rate - tau_a.clamp(-0.65, 0.65)).clamp(-2.8, 2.8);
+                        self.racers[b].state.yaw_rate =
+                            (self.racers[b].state.yaw_rate - tau_b.clamp(-0.65, 0.65)).clamp(-2.8, 2.8);
+
+                        if self.racers[a].is_player || self.racers[b].is_player {
+                            events.player_impact =
+                                events.player_impact.max((-vn / 14.0).clamp(0.1, 1.0));
+                        }
+                        // Spawn incandescent orange-gold metal scrape sparks on firm impacts.
+                        if -vn > 2.6 && self.particles.len() < 240 {
+                            let base_y = 0.5 * (pa[1] + pb[1]) + 0.52;
+                            let floor_y = 0.5 * (pa[1] + pb[1]) + 0.04;
+                            for _ in 0..9 {
+                                let sx = (self.next_rand() - 0.5) * 9.5;
+                                let sy = 2.2 + self.next_rand() * 5.2;
+                                let sz = (self.next_rand() - 0.5) * 9.5;
+                                let life = 0.24 + self.next_rand() * 0.24;
+                                let cg = 0.74 + self.next_rand() * 0.28;
+                                self.particles.push(SimParticle {
+                                    pos: [cx, base_y, cz],
+                                    vel: [
+                                        sx + nx * 3.8,
+                                        sy,
+                                        sz + nz * 3.8,
+                                    ],
+                                    size: 0.11,
+                                    grow: -0.14,
+                                    age: 0.0,
+                                    life,
+                                    peak_alpha: 0.98,
+                                    color: [1.75, cg, 0.24, 0.98],
+                                    gravity: 16.0,
+                                    floor_y,
+                                    additive: true,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if !any_overlap {
+                break;
+            }
+            // Re-clamp any car displaced by car-to-car collision against guardrails so rivals can
+            // never shove each other through a barrier into out-of-bounds, and subsequent passes
+            // separate the outer car cleanly away from the wall-pinned car.
+            for i in 0..n {
+                if !car_pushed[i] {
                     continue;
                 }
-                let hwa = self.racers[a].specs.half_width * 0.90;
-                let hla = self.racers[a].specs.half_length * 0.92;
-                let hwb = self.racers[b].specs.half_width * 0.90;
-                let hlb = self.racers[b].specs.half_length * 0.92;
-                let Some(([nx, nz], depth, [cx, cz])) = resolve_obb_2d(
-                    [pa[0], pa[2]],
-                    self.racers[a].state.yaw,
-                    hwa,
-                    hla,
-                    [pb[0], pb[2]],
-                    self.racers[b].state.yaw,
-                    hwb,
-                    hlb,
-                ) else {
-                    continue;
-                };
-                let ma = self.racers[a].specs.mass_kg.max(400.0);
-                let mb = self.racers[b].specs.mass_kg.max(400.0);
-                let inv_a = 1.0 / ma;
-                let inv_b = 1.0 / mb;
-                let inv_sum = inv_a + inv_b;
-                let wa = inv_a / inv_sum;
-                let wb = inv_b / inv_sum;
-
-                let pen = depth * 1.04;
-                self.racers[a].state.pos[0] -= nx * pen * wa;
-                self.racers[a].state.pos[2] -= nz * pen * wa;
-                self.racers[b].state.pos[0] += nx * pen * wb;
-                self.racers[b].state.pos[2] += nz * pen * wb;
-
-                let rvx = self.racers[b].state.vel[0] - self.racers[a].state.vel[0];
-                let rvz = self.racers[b].state.vel[2] - self.racers[a].state.vel[2];
-                let vn = rvx * nx + rvz * nz;
-                if vn < 0.0 {
-                    let restitution = 0.24;
-                    let j = -(1.0 + restitution) * vn / inv_sum;
-                    self.racers[a].state.vel[0] -= nx * j * inv_a;
-                    self.racers[a].state.vel[2] -= nz * j * inv_a;
-                    self.racers[b].state.vel[0] += nx * j * inv_b;
-                    self.racers[b].state.vel[2] += nz * j * inv_b;
-
-                    // Tangential scrape friction.
-                    let tx = -nz;
-                    let tz = nx;
-                    let vt = rvx * tx + rvz * tz;
-                    let jt = (-vt / inv_sum * 0.22).clamp(-j * 0.16, j * 0.16);
-                    self.racers[a].state.vel[0] -= tx * jt * inv_a;
-                    self.racers[a].state.vel[2] -= tz * jt * inv_a;
-                    self.racers[b].state.vel[0] += tx * jt * inv_b;
-                    self.racers[b].state.vel[2] += tz * jt * inv_b;
-
-                    // Gentle angular yaw-rate impulse from contact lever arm (clamped to keep
-                    // door-to-door racing fair without instant spinouts).
-                    let iz_a = (ma * self.racers[a].specs.wheelbase.powi(2) * 0.65).max(800.0);
-                    let iz_b = (mb * self.racers[b].specs.wheelbase.powi(2) * 0.65).max(800.0);
-                    let rax = cx - pa[0];
-                    let raz = cz - pa[2];
-                    let rbx = cx - pb[0];
-                    let rbz = cz - pb[2];
-                    let tau_a = (rax * (-nz * j) - raz * (-nx * j)) / iz_a;
-                    let tau_b = (rbx * (nz * j) - rbz * (nx * j)) / iz_b;
-                    self.racers[a].state.yaw_rate =
-                        (self.racers[a].state.yaw_rate - tau_a.clamp(-0.65, 0.65)).clamp(-2.8, 2.8);
-                    self.racers[b].state.yaw_rate =
-                        (self.racers[b].state.yaw_rate - tau_b.clamp(-0.65, 0.65)).clamp(-2.8, 2.8);
-
-                    if self.racers[a].is_player || self.racers[b].is_player {
-                        events.player_impact =
-                            events.player_impact.max((-vn / 14.0).clamp(0.1, 1.0));
-                    }
-                    // Spawn incandescent orange-gold metal scrape sparks on firm impacts.
-                    if -vn > 2.6 && self.particles.len() < 240 {
-                        let base_y = 0.5 * (pa[1] + pb[1]) + 0.52;
-                        let floor_y = 0.5 * (pa[1] + pb[1]) + 0.04;
-                        for _ in 0..9 {
-                            let sx = (self.next_rand() - 0.5) * 9.5;
-                            let sy = 2.2 + self.next_rand() * 5.2;
-                            let sz = (self.next_rand() - 0.5) * 9.5;
-                            let life = 0.24 + self.next_rand() * 0.24;
-                            let cg = 0.74 + self.next_rand() * 0.28;
-                            self.particles.push(SimParticle {
-                                pos: [cx, base_y, cz],
-                                vel: [
-                                    sx + nx * 3.8,
-                                    sy,
-                                    sz + nz * 3.8,
-                                ],
-                                size: 0.11,
-                                grow: -0.14,
-                                age: 0.0,
-                                life,
-                                peak_alpha: 0.98,
-                                color: [1.75, cg, 0.24, 0.98],
-                                gravity: 16.0,
-                                floor_y,
-                                additive: true,
-                            });
-                        }
+                let (prev_p, prev_f) = pre_car_pos[i];
+                let specs = self.racers[i].specs;
+                if let Some((wn, _)) =
+                    self.racers[i].state.resolve_body_walls(&self.runway, &specs, prev_p, prev_f)
+                {
+                    let vn =
+                        self.racers[i].state.vel[0] * wn[0] + self.racers[i].state.vel[2] * wn[1];
+                    if vn < 0.0 {
+                        self.racers[i].state.vel[0] -= vn * wn[0];
+                        self.racers[i].state.vel[2] -= vn * wn[1];
                     }
                 }
             }
@@ -2212,5 +2253,80 @@ mod tests {
             "expected dynamic speed FOV stretch, idle={fov_idle} fast={}",
             cam.fov_deg
         );
+    }
+
+    #[test]
+    fn car_to_car_wall_sandwich_never_clips_through_barrier() {
+        let mut runway = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+            min: [-100.0, 0.0, -100.0],
+            max: [100.0, 10.0, 100.0],
+        });
+        // Wall at x = +5.0 with inward normal (-1, 0) pointing into x < 5.0.
+        runway.push_wall_segment([5.0, 60.0], [5.0, -60.0], 0.0, 0.0);
+        let specs = CarSpecs::default();
+        let mut sess = RaceSession::new(
+            "trk".into(),
+            "Track".into(),
+            runway,
+            RaceMode::ArcadeRace,
+            AiDifficulty::Normal,
+            2,
+            vec![
+                RaceEntry {
+                    car_id: "pl".into(),
+                    display_name: "PL".into(),
+                    paint_index: 0,
+                    gpu_slot: 0,
+                    specs,
+                    is_player: true,
+                },
+                RaceEntry {
+                    car_id: "ai".into(),
+                    display_name: "AI".into(),
+                    paint_index: 0,
+                    gpu_slot: 1,
+                    specs,
+                    is_player: false,
+                },
+            ],
+            true,
+            true,
+            true,
+            true,
+        );
+        sess.phase = RacePhase::Racing;
+        // Pin car 0 right next to x = +5.0 and ram car 1 sideways into it at +22 m/s!
+        sess.racers[0].state.pos = [3.95, 0.0, 0.0];
+        sess.racers[0].state.yaw = 0.0;
+        sess.racers[0].state.vel = [0.0, 0.0, 12.0];
+        sess.racers[1].state.pos = [1.80, 0.0, 0.0];
+        sess.racers[1].state.yaw = 0.0;
+        sess.racers[1].state.vel = [22.0, 0.0, 12.0];
+
+        let body_r = (specs.half_width * 0.98).clamp(0.86, 1.08);
+        for _ in 0..30 {
+            sess.update(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() });
+            for (i, r) in sess.racers.iter().enumerate() {
+                assert!(
+                    r.state.pos[0] <= 5.0 - body_r + 0.08,
+                    "racer {i} was shoved through x=5 wall: pos={:?}",
+                    r.state.pos
+                );
+            }
+            let p0 = sess.racers[0].state.pos;
+            let p1 = sess.racers[1].state.pos;
+            if let Some((_, depth, _)) = resolve_obb_2d(
+                [p0[0], p0[2]],
+                sess.racers[0].state.yaw,
+                specs.half_width.max(0.88),
+                specs.half_length.max(1.90),
+                [p1[0], p1[2]],
+                sess.racers[1].state.yaw,
+                specs.half_width.max(0.88),
+                specs.half_length.max(1.90),
+            ) {
+                assert!(depth < 0.14, "cars clipped deeply into each other: depth={depth}");
+            }
+        }
     }
 }

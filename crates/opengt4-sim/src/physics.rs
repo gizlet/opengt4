@@ -999,10 +999,11 @@ impl CarState {
             f_long -= v_fwd.signum() * (240.0 + self.rpm * 0.13);
         }
 
-        // Brakes with toggleable ABS + handbrake.
+        // Brakes with toggleable ABS + handbrake + mild thermal fade when super-hot (> 0.78).
+        let fade_mul = 1.0 - ((self.brake_heat - 0.78).max(0.0) * 0.42);
         let mut brake_lock_front = false;
         let max_brake_grip = normal_load * mu * 1.06;
-        let raw_brake = brake * specs.max_brake_n;
+        let raw_brake = brake * specs.max_brake_n * fade_mul;
         let brake_force = if raw_brake > max_brake_grip && speed > 2.5 && brake > 0.15 {
             if self.abs_enabled {
                 self.abs_active = true;
@@ -1110,8 +1111,30 @@ impl CarState {
                 mu * 1.05 * rear_spin_mul
             };
 
-            let fy_f = -(alpha_f * stiff_f).tanh() * eff_front * front_mu;
-            let fy_r = -(alpha_r * stiff_r).tanh() * eff_rear * rear_mu;
+            // Combined longitudinal + lateral Friction Circle: braking & traction consume a share
+            // of each axle's tire grip ellipse (`Fy_avail = Fy_max * sqrt(1 - (Fx/Fmax)^2)`),
+            // creating authentic trail-braking turn-in, mid-corner brake understeer, and FR/MR power-oversteer.
+            let (drv_f_share, drv_r_share) = match specs.drivetrain {
+                Drivetrain::Ff => (1.0f32, 0.0f32),
+                Drivetrain::Awd => (0.36, 0.64),
+                Drivetrain::Fr | Drivetrain::Mr | Drivetrain::Rr => (0.0, 1.0),
+            };
+            let brk_n = if brake > 0.02 { brake_force } else { 0.0 };
+            let fx_front = (applied_drive * drv_f_share - brk_n * 0.68).abs();
+            let fx_rear = (applied_drive * drv_r_share
+                - brk_n * 0.32
+                - if input.handbrake { specs.max_brake_n * 0.35 } else { 0.0 })
+            .abs();
+            let fmax_f = (eff_front * front_mu).max(120.0);
+            let fmax_r = (eff_rear * rear_mu).max(120.0);
+            let ux_f = (fx_front / fmax_f).clamp(0.0, 0.92);
+            let ux_r = (fx_rear / fmax_r).clamp(0.0, 0.92);
+            let fc_blend = ((speed - 5.0) / 9.0).clamp(0.0, 1.0);
+            let fc_f = 1.0 - fc_blend * (1.0 - (1.0 - ux_f * ux_f * 0.68).max(0.45).sqrt());
+            let fc_r = 1.0 - fc_blend * (1.0 - (1.0 - ux_r * ux_r * 0.72).max(0.40).sqrt());
+
+            let fy_f = -(alpha_f * stiff_f).tanh() * eff_front * front_mu * fc_f;
+            let fy_r = -(alpha_r * stiff_r).tanh() * eff_rear * rear_mu * fc_r;
 
             f_lat_total = fy_f + fy_r;
             torque_z = -fy_f * lf + fy_r * lr;
@@ -1331,7 +1354,54 @@ impl CarState {
             }
         }
 
-        // Visual body pitch/roll & 4-corner suspension compression.
+        // 4-wheel independent ground probing (FL, FR, RL, RR) for realistic road camber,
+        // crest/compression pitch, and individual wheel curb deflection.
+        let mut wheel_bump = [0.0f32; 4];
+        if self.on_ground && !runway.road_tris.is_empty() {
+            let cf = self.forward();
+            let cr = self.right();
+            let ht = specs.half_track.clamp(0.60, 1.08);
+            let w_offs = [
+                (-ht, lf),  // FL
+                (ht, lf),   // FR
+                (-ht, -lr), // RL
+                (ht, -lr),  // RR
+            ];
+            let mut h_w = [self.pos[1]; 4];
+            let mut hits = 0u8;
+            for (k, &(ox, oz)) in w_offs.iter().enumerate() {
+                let wx = self.pos[0] + cr[0] * ox + cf[0] * oz;
+                let wz = self.pos[2] + cr[2] * ox + cf[2] * oz;
+                if let Some(wh) = runway.sample_ground(wx, wz, self.pos[1] + 0.5) {
+                    let dy = (wh.y - self.pos[1]).clamp(-0.35, 0.35);
+                    h_w[k] = self.pos[1] + dy;
+                    let curb_kick = if wh.surface == SurfaceKind::Curb { 0.022 } else { 0.0 };
+                    wheel_bump[k] = (dy * 0.32 + curb_kick).clamp(-0.045, 0.045);
+                    hits += 1;
+                }
+            }
+            if hits == 4 {
+                let front_y = 0.5 * (h_w[0] + h_w[1]);
+                let rear_y = 0.5 * (h_w[2] + h_w[3]);
+                let left_y = 0.5 * (h_w[0] + h_w[2]);
+                let right_y = 0.5 * (h_w[1] + h_w[3]);
+                let pitch_slope = ((front_y - rear_y) / specs.wheelbase.max(1.5)).clamp(-0.35, 0.35);
+                let roll_slope = ((right_y - left_y) / (ht * 2.0)).clamp(-0.35, 0.35);
+                let n_4w = normalize([
+                    -cr[0] * roll_slope - cf[0] * pitch_slope,
+                    1.0,
+                    -cr[2] * roll_slope - cf[2] * pitch_slope,
+                ]);
+                let b4 = (dt * 10.0).min(0.45);
+                self.ground_normal = normalize([
+                    self.ground_normal[0] + (n_4w[0] - self.ground_normal[0]) * b4,
+                    self.ground_normal[1] + (n_4w[1] - self.ground_normal[1]) * b4,
+                    self.ground_normal[2] + (n_4w[2] - self.ground_normal[2]) * b4,
+                ]);
+            }
+        }
+
+        // Visual body pitch/roll & 4-corner independent suspension compression.
         let inv_stiff = 1.0 / specs.spring_stiffness.clamp(0.65, 1.85);
         let target_pitch = (-a_long * 0.0042 * inv_stiff).clamp(-0.048, 0.042);
         let target_roll = (-a_lat * 0.0055 * inv_stiff).clamp(-0.068, 0.068);
@@ -1340,10 +1410,10 @@ impl CarState {
         let p_c = self.pitch_visual * 0.9;
         let r_c = self.roll_visual * 0.6;
         self.susp_travel = [
-            (p_c - r_c).clamp(-0.08, 0.08),
-            (p_c + r_c).clamp(-0.08, 0.08),
-            (-p_c - r_c).clamp(-0.08, 0.08),
-            (-p_c + r_c).clamp(-0.08, 0.08),
+            (p_c - r_c + wheel_bump[0]).clamp(-0.08, 0.08),
+            (p_c + r_c + wheel_bump[1]).clamp(-0.08, 0.08),
+            (-p_c - r_c + wheel_bump[2]).clamp(-0.08, 0.08),
+            (-p_c + r_c + wheel_bump[3]).clamp(-0.08, 0.08),
         ];
         self.g_long += (a_long / GRAVITY - self.g_long) * (dt * 12.0).min(1.0);
         self.g_lat += (a_lat / GRAVITY - self.g_lat) * (dt * 12.0).min(1.0);
@@ -1818,5 +1888,20 @@ mod tests {
             hot.step(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() }, &rw, &specs, false);
         }
         assert!(hot.brake_heat < peak_heat && hot.brake_heat > 0.05, "expected smooth airflow cooling: {peak_heat} -> {}", hot.brake_heat);
+
+        // Friction circle: hard braking mid-corner reduces available lateral cornering acceleration.
+        let mut coast = CarState::spawn([0.0, 0.0, 0.0], 0.0, true);
+        coast.vel = [0.0, 0.0, 32.0];
+        let mut brk = coast;
+        for _ in 0..8 {
+            coast.step(1.0 / 60.0, DriveInput { steer: 0.7, ..Default::default() }, &rw, &specs, false);
+            brk.step(1.0 / 60.0, DriveInput { steer: 0.7, brake: 1.0, ..Default::default() }, &rw, &specs, false);
+        }
+        assert!(
+            coast.g_lat.abs() > brk.g_lat.abs(),
+            "expected friction circle to reduce lateral g under full brake: coast={} vs brk={}",
+            coast.g_lat,
+            brk.g_lat
+        );
     }
 }

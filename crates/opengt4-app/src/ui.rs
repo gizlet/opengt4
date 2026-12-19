@@ -1150,10 +1150,37 @@ pub fn draw_race_hud_ex(
                     [1.0, 0.30, 0.22, 1.0],
                 )
             } else {
-                (
-                    tr(zh, "GOLD GHOST ACTIVE · CLEAN RUN", "金牌幽灵领跑 · 禁撞墙/抄近道").to_string(),
-                    [0.64, 0.82, 0.98, 0.90],
-                )
+                match cfg.rule {
+                    opengt4_sim::race::LicenseRule::BrakingZone { stop_start_m, stop_end_m } => {
+                        if p.total_progress >= stop_start_m && p.total_progress <= stop_end_m {
+                            (
+                                tr(zh, "IN STOP BOX — BRAKE TO 0!", "已入红框 — 刹停!").to_string(),
+                                [0.36, 1.0, 0.48, 1.0],
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "{} {:.0}m",
+                                    tr(zh, "STOP INSIDE RED BOX", "红框刹停距离"),
+                                    (stop_start_m - p.total_progress).max(0.0)
+                                ),
+                                [1.0, 0.56, 0.36, 0.96],
+                            )
+                        }
+                    }
+                    opengt4_sim::race::LicenseRule::ConeSlalom => (
+                        tr(zh, "SLALOM — DO NOT HIT CONES", "雪糕筒绕桩 · 严禁碰倒").to_string(),
+                        [1.0, 0.72, 0.24, 0.96],
+                    ),
+                    opengt4_sim::race::LicenseRule::PaceCar => (
+                        tr(zh, "FOLLOW PACE CAR — DO NOT PASS", "紧跟领航车 · 禁超车碰撞").to_string(),
+                        [0.42, 0.88, 1.0, 0.96],
+                    ),
+                    opengt4_sim::race::LicenseRule::SectorTimeAttack => (
+                        tr(zh, "GOLD GHOST ACTIVE · CLEAN RUN", "金牌幽灵领跑 · 禁撞墙/出界").to_string(),
+                        [0.64, 0.82, 0.98, 0.90],
+                    ),
+                }
             };
             hud.text_shadow(&warn.0, lx + 10.0 * s, ly + 62.0 * s, 1.04 * s, warn.1);
         }
@@ -1308,7 +1335,19 @@ pub fn draw_race_hud_ex(
         hud.text_center(&headline, fw * 0.5, my + 20.0 * s, 3.4 * s, head_col);
         if let Some(reason) = race.license_failed {
             let msg = if zh {
-                if reason.contains("WALL") { "重撞赛道护栏，考试直接终止" } else { "驶出赛道边界超时，考试直接终止" }
+                if reason.contains("WALL") {
+                    "重撞赛道护栏，考试直接终止"
+                } else if reason.contains("OVERSHOT") {
+                    "冲出红色刹停区域，考试直接终止"
+                } else if reason.contains("CONE") {
+                    "撞倒雪糕筒，考试直接终止"
+                } else if reason.contains("PASSED PACE") {
+                    "违规超越领航车，考试直接终止"
+                } else if reason.contains("HIT PACE") {
+                    "碰撞领航车，考试直接终止"
+                } else {
+                    "驶出赛道边界超时，考试直接终止"
+                }
             } else {
                 reason
             };

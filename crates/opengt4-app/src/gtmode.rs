@@ -9,10 +9,10 @@ use opengt4_formats::specdb::{
 };
 use opengt4_gfx::sdl::*;
 use opengt4_sim::career::{
-    classify_course_category, dealership_price_cr, format_credits, license_test_parameters,
-    pick_license_loaner_car, resolve_part_offer, tire_price_cr, used_car_lot, CareerState,
-    CourseCategory, PartSlot, UsedCarOffer, CHASSIS_PRICE_CR, OIL_PRICE_CR, REPAINT_PRICE_CR,
-    WASH_PRICE_CR, WING_PRICE_CR,
+    classify_course_category, dealership_price_cr, format_credits, license_test_archetype,
+    license_test_parameters, pick_license_loaner_car, resolve_part_offer, tire_price_cr,
+    used_car_lot, CareerState, CourseCategory, LicenseArchetype, PartSlot, UsedCarOffer,
+    CHASSIS_PRICE_CR, OIL_PRICE_CR, REPAINT_PRICE_CR, WASH_PRICE_CR, WING_PRICE_CR,
 };
 use opengt4_sim::physics::{CarSpecs, TireCompound, TuningSetup};
 use opengt4_sim::race::{AiDifficulty, RaceMode};
@@ -946,11 +946,12 @@ impl GtModeController {
                                 .or_else(|| cars.first().cloned())
                                 .unwrap_or_default();
                             if cid.is_empty() { return GtAction::None; }
+                            let arch = license_test_archetype(test.tier, test.number);
                             return GtAction::Launch(GtLaunchRequest {
                                 car_id: cid,
                                 paint_idx: 0,
                                 course_id,
-                                laps: 1,
+                                laps: if arch == LicenseArchetype::PaceCar { 2 } else { 1 },
                                 mode: RaceMode::LicenseTest,
                                 difficulty: AiDifficulty::Normal,
                                 bspec: false,
@@ -1410,12 +1411,8 @@ impl GtModeController {
                         for l in &list {
                             let (play_crs, exact) = resolve_playable_course(&l.course_code, courses);
                             let crs_nm = db.course_name(&play_crs, zh);
-                            let (dist_m, rolling, _) = license_test_parameters(2400.0, l.tier, l.number);
-                            let tag = if rolling {
-                                format!("{:.0}m ROLL", dist_m)
-                            } else {
-                                format!("{:.0}m", dist_m)
-                            };
+                            let arch = license_test_archetype(l.tier, l.number);
+                            let tag = arch.label(zh).to_string();
                             let mut it = GtListItem::simple(
                                 l.display_name(zh),
                                 format!("{crs_nm}{}", if exact { "" } else { " *" }),
@@ -1435,19 +1432,20 @@ impl GtModeController {
                             format!("LICENSE {tlabel} ({brz}/{tot}  GOLD:{gld_c})")
                         };
                         if let Some(&l) = list.get(self.sel.min(list.len().saturating_sub(1))) {
+                            let arch = license_test_archetype(l.tier, l.number);
                             let (dist_m, rolling, [tg, ts, tb]) =
                                 license_test_parameters(2400.0, l.tier, l.number);
                             let loaner = pick_license_loaner_car(l.tier, l.number, cars, Some(db))
                                 .map(|id| car_name_short(Some(db), &id, zh))
                                 .unwrap_or_else(|| "—".into());
                             detail_lines.push((
-                                if zh { "金牌目标" } else { "GOLD" }.into(),
-                                format!("{tg:.2}s"),
+                                if zh { "考试类型" } else { "TEST TYPE" }.into(),
+                                arch.label(zh).into(),
                                 gld,
                             ));
                             detail_lines.push((
-                                if zh { "银 / 铜" } else { "SLV / BRZ" }.into(),
-                                format!("{ts:.2}s / {tb:.2}s"),
+                                if zh { "金 / 银 / 铜" } else { "G / S / B" }.into(),
+                                format!("{tg:.1} / {ts:.1} / {tb:.1}s"),
                                 wht,
                             ));
                             detail_lines.push((
@@ -1470,10 +1468,15 @@ impl GtModeController {
                                 ),
                                 wht,
                             ));
-                            detail_note = if zh {
-                                "内置金牌幽灵车领跑！重撞护栏或驶出赛道超 1.2s 将直接判不合格。全通本级铜/银/金可获赠奖品战车！"
-                            } else {
-                                "Includes live Gold-pace Ghost! Hard wall hits or cutting off-track >1.2s = instant DQ. Clear all tests for Tier Prize Cars!"
+                            detail_note = match (arch, zh) {
+                                (LicenseArchetype::BrakingZone, true) => "加速冲刺后精准制动，必须在红色刹停框内完全停稳！冲出红框直接判负。",
+                                (LicenseArchetype::BrakingZone, false) => "Accelerate hard and come to a full stop inside the red braking box. Overshooting = instant DQ!",
+                                (LicenseArchetype::ConeSlalom, true) => "高速蛇形绕过赛道全部橙白雪糕筒冲线！碰倒任意雪糕筒立即判负。",
+                                (LicenseArchetype::ConeSlalom, false) => "Weave cleanly around every alternating orange-white traffic cone. Hitting any cone = instant DQ!",
+                                (LicenseArchetype::PaceCar, true) => "紧跟前方闪灯领航车跑完引导赛段！超越或碰撞领航车立即判负。",
+                                (LicenseArchetype::PaceCar, false) => "Shadow the strobe-lit Pace Car through the sector. Passing or hitting the Pace Car = instant DQ!",
+                                (_, true) => "内置金牌幽灵车领跑！重撞护栏或驶出赛道超 1.2s 将直接判不合格。全通本级铜/银/金可获赠奖品战车！",
+                                (_, false) => "Includes live Gold-pace Ghost! Hard wall hits or cutting off-track >1.2s = instant DQ. Clear all tests for Tier Prize Cars!",
                             }
                             .to_string();
                         }

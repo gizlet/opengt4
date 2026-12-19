@@ -1005,18 +1005,67 @@ pub fn classify_course_category(code: &str) -> CourseCategory {
     CourseCategory::Real
 }
 
+/// Signature GT4 License Test challenge archetypes across all 53 tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LicenseArchetype {
+    /// Standing/rolling sector or full-lap time attack chasing a synthesized Gold-pace ghost.
+    SectorTimeAttack,
+    /// Starting & Braking drill: accelerate hard and come to a full stop inside a 36 m red box.
+    BrakingZone,
+    /// Technical Cone Slalom: weave cleanly around alternating traffic cones without knocking any.
+    ConeSlalom,
+    /// Guide-Lap Pace Car drill: follow the strobe-lit Pace Car closely without passing or hitting it.
+    PaceCar,
+}
+
+impl LicenseArchetype {
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::SectorTimeAttack, false) => "TIME ATTACK",
+            (Self::SectorTimeAttack, true) => "计时挑战",
+            (Self::BrakingZone, false) => "STOP BOX",
+            (Self::BrakingZone, true) => "红框刹停",
+            (Self::ConeSlalom, false) => "CONE SLALOM",
+            (Self::ConeSlalom, true) => "雪糕筒绕桩",
+            (Self::PaceCar, false) => "PACE CAR",
+            (Self::PaceCar, true) => "领航车跟跑",
+        }
+    }
+}
+
+/// Map each `(tier, number)` among the 53 SpecDB license tests to its iconic GT4 archetype.
+pub fn license_test_archetype(tier: u8, number: u8) -> LicenseArchetype {
+    match (tier, number) {
+        // B-1 / B-2 / A-1: Classic Starting & Braking inside the red stopping box.
+        (0, 1) | (0, 2) | (1, 1) => LicenseArchetype::BrakingZone,
+        // B-4 / A-4 / IB-4: Technical Cone Slalom weaving drills.
+        (0, 4) | (1, 4) | (2, 4) => LicenseArchetype::ConeSlalom,
+        // IB-8 / IA-1 / IA-8 / S-1: Guide-lap Pace Car tests (follow closely, never pass or hit).
+        (2, 8) | (3, 1) | (3, 8) | (4, 1) => LicenseArchetype::PaceCar,
+        _ => LicenseArchetype::SectorTimeAttack,
+    }
+}
+
 /// Compute realistic target distance (meters), rolling-start flag, and `[gold, silver, bronze]`
 /// target times (seconds) for any of the 53 license tests based on tier (`0=B..4=S`), test number,
 /// and mounted track length.
-///
-/// - B / A tests (`0..=1`): shorter technical sector sprints (`650..1600 m`) for early tests,
-///   graduating to a full lap on the final graduation test (`#8` / `#16`).
-/// - IB / IA tests (`2..=3`): mid-to-long sector sprints (`1100..2600 m`) and rolling starts on
-///   high-speed cornering drills.
-/// - S-License (`4`): full-lap time attacks (capped at `5000 m` sector on 20 km endurance stages
-///   so handheld sessions stay brisk and replayable).
 pub fn license_test_parameters(track_length: f32, tier: u8, number: u8) -> (f32, bool, [f32; 3]) {
     let tl = track_length.clamp(800.0, 25_000.0);
+    let arch = license_test_archetype(tier, number);
+    if arch == LicenseArchetype::BrakingZone {
+        let stop_dist = match (tier, number) {
+            (0, 1) => 220.0f32.min(tl * 0.45),
+            (0, 2) => 360.0f32.min(tl * 0.55),
+            _ => 520.0f32.min(tl * 0.65),
+        };
+        let gold = (stop_dist / 22.0 + 4.8).max(11.5);
+        return (stop_dist, false, [gold, gold * 1.07, gold * 1.16]);
+    }
+    if arch == LicenseArchetype::ConeSlalom {
+        let slalom_dist = (380.0 + f32::from(tier) * 70.0).min(tl * 0.65);
+        let gold = (slalom_dist / 24.5 + 3.4).max(14.5);
+        return (slalom_dist, false, [gold, gold * 1.06, gold * 1.15]);
+    }
     let (target_dist_m, rolling_start) = match tier {
         0 => {
             // National B: starting/braking/cornering fundamentals.

@@ -188,6 +188,7 @@ struct GpuDraw {
     index_offset: usize,
     index_count: u32,
     texture: TextureId,
+    tex_sort_key: u32,
     is_wrapped: bool,
     max_grad: [f32; 2],
     alpha_mode: i32, // 0 = opaque, 1 = cutout, 2 = blend
@@ -445,7 +446,7 @@ impl EnvironmentStyle {
     }
 }
 
-const MAX_BATCH_QUADS: usize = 512;
+const MAX_BATCH_QUADS: usize = 1024;
 
 pub struct Renderer {
     gpu: GfxDevice,
@@ -2148,17 +2149,27 @@ impl Renderer {
                         let sky_model = Mat4::translation([eye[0], eye[1] * 0.15, eye[2]])
                             .mul(Mat4::scale([dome_scale, dome_scale, dome_scale]));
                         let sky_gain = if env.sky_mode == 0 { 1.18 } else { 1.0 };
-                        draw_sky_layer(&mut pass, pipes, sky, sky_model, shading, sky_gain, &mut stats);
+                        draw_sky_layer(&mut pass, pipes, sky, sky_model, shading, sky_gain, None, &mut stats);
                     }
                     if let Some(horizon) = &course.horizon {
                         let vp_hor = infinity_proj(proj, 0.99998).mul(view);
+                        let hor_frustum = Frustum::from_view_proj(vp_hor);
                         let mut hor_env = env;
                         hor_env.fog_max = hor_env.fog_max.min(0.28);
                         let hor_frame = make_frame_uniforms(vp_hor, eye, true, true, (1200.0, 4800.0), shading, hor_env);
                         pass.set_uniform(0, &hor_frame);
                         stats.ubo_uploads += 1;
                         let hor_gain = if env.sky_mode == 0 { 1.12 } else { 1.0 };
-                        draw_sky_layer(&mut pass, pipes, horizon, Mat4::IDENTITY, shading, hor_gain, &mut stats);
+                        draw_sky_layer(
+                            &mut pass,
+                            pipes,
+                            horizon,
+                            Mat4::IDENTITY,
+                            shading,
+                            hor_gain,
+                            Some(&hor_frustum),
+                            &mut stats,
+                        );
                     }
                     if use_fast_course {
                         draw_course_fast(
@@ -2606,7 +2617,8 @@ fn aabb_dist_sq(b: Aabb, p: Vec3) -> f32 {
 
 /// Ultra-fast world-space course renderer: updates slot-0 `FrameUniforms` only when the bound
 /// atlas page's `max_grad` changes (typically 1-3×/frame), vertex-lit split pipelines (Early-Z
-/// preserved for opaque), frustum + `Vls0` + AABB distance culling.
+/// preserved for opaque), frustum + `Vls0` + AABB distance culling, coarse front-to-back opaque /
+/// back-to-front blend ordering, and on-the-fly contiguous EBO index-run coalescing.
 #[allow(clippy::too_many_arguments)]
 fn draw_course_fast(
     pass: &mut Pass<'_>,
@@ -2621,13 +2633,21 @@ fn draw_course_fast(
     pass_mask: u8, // 1 = opaque+cutout, 2 = blend
     stats: &mut FrameStats,
 ) {
-    let mut cur_pipe = PipelineId::INVALID;
-    let mut cur_tex = TextureId::INVALID;
-    let mut cur_grad: Option<[u32; 2]> = None;
     let far_sq = draw_dist * draw_dist;
     let blend_sq = (draw_dist * if is_gles { 0.30 } else { 0.78 }).powi(2);
     let cutout_sq = (draw_dist * if is_gles { 0.48 } else { 0.88 }).powi(2);
-    for d in &mesh.draws {
+
+    struct VisibleDraw {
+        draw_idx: u32,
+        pipe_key: u8,
+        tex_key: u32,
+        dist_band: u16,
+        d2: f32,
+        index_offset: u32,
+    }
+
+    let mut visible: Vec<VisibleDraw> = Vec::with_capacity(mesh.draws.len().min(256));
+    for (i, d) in mesh.draws.iter().enumerate() {
         let is_blend = d.alpha_mode == 2;
         if (pass_mask == 1 && is_blend) || (pass_mask == 2 && !is_blend) {
             continue;
@@ -2661,6 +2681,57 @@ fn draw_course_fast(
             continue;
         }
         let use_wrap = d.is_wrapped && mesh.rect_vbo.is_some();
+        let pipe_key = ((d.alpha_mode.clamp(0, 2) as u8) << 1) | u8::from(use_wrap);
+        let dist_band = ((d2.sqrt() * (1.0 / 90.0)) as u32).min(u16::MAX as u32) as u16;
+        visible.push(VisibleDraw {
+            draw_idx: i as u32,
+            pipe_key,
+            tex_key: d.tex_sort_key,
+            dist_band,
+            d2,
+            index_offset: d.index_offset as u32,
+        });
+    }
+
+    if visible.is_empty() {
+        return;
+    }
+
+    if pass_mask == 1 {
+        // Group strictly by (pipeline, texture) for zero redundant state binds, with coarse
+        // 90 m front-to-back bands for Mali-G31 Early-Z while preserving adjacent EBO order for
+        // contiguous index-run coalescing.
+        visible.sort_unstable_by_key(|v| (v.pipe_key, v.tex_key, v.dist_band, v.index_offset));
+    } else {
+        // Transparent course geometry sorted strictly back-to-front.
+        visible.sort_unstable_by(|a, b| {
+            b.d2.total_cmp(&a.d2)
+                .then_with(|| a.pipe_key.cmp(&b.pipe_key))
+                .then_with(|| a.tex_key.cmp(&b.tex_key))
+                .then_with(|| a.index_offset.cmp(&b.index_offset))
+        });
+    }
+
+    let mut cur_pipe = PipelineId::INVALID;
+    let mut cur_tex = TextureId::INVALID;
+    let mut cur_grad: Option<[u32; 2]> = None;
+    let mut run_start = 0u32;
+    let mut run_count = 0u32;
+
+    let flush_run = |pass: &mut Pass<'_>, start: u32, count: u32, stats: &mut FrameStats| {
+        if count > 0 {
+            pass.draw_indexed(start, count, 1);
+            let tris = count / 3;
+            stats.draw_calls += 1;
+            stats.triangles += tris;
+            stats.course_draws += 1;
+            stats.course_tris += tris;
+        }
+    };
+
+    for vd in visible {
+        let d = &mesh.draws[vd.draw_idx as usize];
+        let use_wrap = d.is_wrapped && mesh.rect_vbo.is_some();
         let pipe = match (d.alpha_mode, use_wrap) {
             (1, false) => pipes.course_cutout,
             (1, true) => pipes.course_cutout_wrap,
@@ -2674,18 +2745,28 @@ fn draw_course_fast(
         } else {
             pipes.white_tex
         };
-        if pipe != cur_pipe {
-            pass.set_pipeline(pipe);
-            cur_pipe = pipe;
-            cur_tex = TextureId::INVALID;
-        }
         let need_grad = if use_wrap {
             d.max_grad
         } else {
             [1.0, 1.0]
         };
         let gbits = [need_grad[0].to_bits(), need_grad[1].to_bits()];
-        if cur_grad != Some(gbits) && (use_wrap || cur_grad.is_none()) {
+        let need_grad_upload = cur_grad != Some(gbits) && (use_wrap || cur_grad.is_none());
+        let state_changed = pipe != cur_pipe || tex != cur_tex || need_grad_upload;
+
+        if !state_changed && run_count > 0 && d.index_offset as u32 == run_start + run_count {
+            run_count += d.index_count;
+            continue;
+        }
+
+        flush_run(pass, run_start, run_count, stats);
+
+        if pipe != cur_pipe {
+            pass.set_pipeline(pipe);
+            cur_pipe = pipe;
+            cur_tex = TextureId::INVALID;
+        }
+        if need_grad_upload {
             frame.fog_range[3] = need_grad[0];
             frame.fog_color[3] = need_grad[1];
             pass.set_uniform(0, frame);
@@ -2703,13 +2784,10 @@ fn draw_course_fast(
             });
             cur_tex = tex;
         }
-        pass.draw_indexed(d.index_offset as u32, d.index_count, 1);
-        let tris = d.index_count / 3;
-        stats.draw_calls += 1;
-        stats.triangles += tris;
-        stats.course_draws += 1;
-        stats.course_tris += tris;
+        run_start = d.index_offset as u32;
+        run_count = d.index_count;
     }
+    flush_run(pass, run_start, run_count, stats);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2935,6 +3013,7 @@ fn infinity_proj(proj: Mat4, z_ndc_target: f32) -> Mat4 {
 
 /// Draw a sky dome or distant horizon mesh with `LEQUAL_READ` (`depth_write = false`),
 /// `CullMode::None`, unlit, alpha-blending textured silhouettes cleanly against the sky.
+#[allow(clippy::too_many_arguments)]
 fn draw_sky_layer(
     pass: &mut Pass<'_>,
     pipes: &Pipelines,
@@ -2942,12 +3021,20 @@ fn draw_sky_layer(
     model: Mat4,
     shading: ShadingMode,
     gain: f32,
+    frustum: Option<&Frustum>,
     stats: &mut FrameStats,
 ) {
     let wire = shading == ShadingMode::Wireframe;
     let mut cur_pipe = PipelineId::INVALID;
     let mut cur_tex = TextureId::INVALID;
     for d in &mesh.draws {
+        if let Some(f) = frustum {
+            if !f.intersects_aabb(d.bounds) {
+                stats.culled_draws += 1;
+                stats.culled_triangles += d.index_count / 3;
+                continue;
+            }
+        }
         let use_wrap = !wire && d.is_wrapped && mesh.rect_vbo.is_some();
         let use_fast_unlit = !wire && !use_wrap;
         let pipe = if wire {
@@ -3242,7 +3329,7 @@ fn nearest_vls_pair(
     if best0.0 == usize::MAX || best0.1 > limit {
         return None;
     }
-    let second = if tight_single && best0.1 < 22.0 * 22.0 {
+    let second = if tight_single && best0.1 < 15.0 * 15.0 {
         best0.0
     } else if best1.0 != usize::MAX && best1.1 <= limit {
         best1.0
@@ -3415,6 +3502,7 @@ fn upload_baked_mesh_with_handles(
             index_offset: d.index_offset as usize,
             index_count: d.index_count,
             texture: tex,
+            tex_sort_key: d.texture_index,
             is_wrapped,
             max_grad,
             alpha_mode: d.alpha_mode as i32,
@@ -3640,6 +3728,7 @@ fn build_procedural_wheel(gpu: &mut GfxDevice) -> GpuMesh {
         index_offset: 0,
         index_count: indices.len() as u32,
         texture: TextureId::INVALID,
+        tex_sort_key: u32::MAX,
         is_wrapped: false,
         max_grad: [1.0, 1.0],
         alpha_mode: 0,
@@ -3738,6 +3827,7 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
             index_offset: 0,
             index_count: lit_count,
             texture: TextureId::INVALID,
+            tex_sort_key: u32::MAX,
             is_wrapped: false,
             max_grad: [1.0, 1.0],
             alpha_mode: 0,
@@ -3753,6 +3843,7 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
             index_offset: led_offset,
             index_count: led_count,
             texture: TextureId::INVALID,
+            tex_sort_key: u32::MAX,
             is_wrapped: false,
             max_grad: [1.0, 1.0],
             alpha_mode: 0,
@@ -3768,6 +3859,7 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
             index_offset: glass_offset,
             index_count: glass_count,
             texture: TextureId::INVALID,
+            tex_sort_key: u32::MAX,
             is_wrapped: false,
             max_grad: [1.0, 1.0],
             alpha_mode: 2,

@@ -3,6 +3,7 @@
 
 mod gtmode;
 mod gtmode_ui;
+mod race_hud;
 mod save;
 mod ui;
 mod world_map;
@@ -52,6 +53,7 @@ use crate::gtmode::{
     GtModeController, KeyBindings, SC_PAGEDOWN, SC_PAGEUP,
 };
 use crate::gtmode_ui::{draw_gtmode_ui_with_art, GtSubPage};
+use crate::race_hud::RaceHudArt;
 use crate::save::SaveData;
 use crate::ui::{
     draw_bspec_hud, draw_intro_screen, draw_perf_overlay, draw_prize_reveal_screen, draw_race_hud,
@@ -1459,6 +1461,7 @@ fn run_game(
     let mut course_filter = CourseCategory::All;
     let mut contour_cache: HashMap<String, Vec<[f32; 2]>> = HashMap::new();
     let mut ui_art = UiArt::load_from_source(source, &mut renderer, 640, 480);
+    let mut race_hud_art = RaceHudArt::load_from_source(source, &mut renderer);
     let mut world_map = WorldMapData::load_from_source(source, &mut renderer);
     let mut map_state = WorldMapState::default();
     let mut screen_fade = ScreenFade::default();
@@ -1701,6 +1704,7 @@ fn run_game(
                     mirror_rect: mirror_drawn.then(|| mirror_rect_px(cfg.width, cfg.height)),
                     sun_screen,
                     hide_hud: false,
+                    race_hud: Some(&race_hud_art),
                 };
                 renderer.render_race_to_ppm(
                     cfg.width,
@@ -3233,6 +3237,7 @@ fn run_game(
                     mirror_rect: mirror_drawn.then(|| mirror_rect_px(dw, dh)),
                     sun_screen,
                     hide_hud: false,
+                    race_hud: Some(&race_hud_art),
                 };
                 last_frame_stats = renderer.render_race_frame(
                     dw,
@@ -3352,6 +3357,7 @@ fn run_game(
                                     paused,
                                     st_msg.as_deref(),
                                     zh,
+                                    Some(&race_hud_art),
                                 );
                             }
                         },
@@ -3363,6 +3369,7 @@ fn run_game(
     }
 
     world_map.destroy(&mut renderer);
+    race_hud_art.destroy(&mut renderer);
     ui_art.destroy(&mut renderer);
     input_host.stop_rumble();
     if let Some(dev) = audio_dev {
@@ -4925,8 +4932,10 @@ fn run_gtmode_shot(
     let (rcars, parts) = collect_race_render_ex(&sess, &handles, Some(&catalog.open_top_cars));
     let rview = sess.camera.view_matrix();
     let rproj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
+    let mut race_hud_art = RaceHudArt::load_from_source(source, &mut renderer);
     let extras = HudExtras {
         quality_label: renderer.quality.label(zh),
+        race_hud: Some(&race_hud_art),
         ..Default::default()
     };
     let cur_scale = renderer.render_scale;
@@ -4935,6 +4944,7 @@ fn run_gtmode_shot(
         draw_race_hud_ex(hud, w, h, &sess, 0, true, None, cur_scale, zh, &extras);
         draw_bspec_hud(hud, w, h, 4, true, 2, zh);
     })?;
+    race_hud_art.destroy(&mut renderer);
     println!("Saved {}", out_bs.display());
     Ok(())
 }
@@ -4973,8 +4983,10 @@ fn run_p4_shot(
         renderer.draw_dist = dd;
     }
     let cur_scale = renderer.render_scale;
+    let mut race_hud_art = RaceHudArt::load_from_source(source, &mut renderer);
     let extras = HudExtras {
         quality_label: renderer.quality.label(zh),
+        race_hud: Some(&race_hud_art),
         ..Default::default()
     };
 
@@ -5138,9 +5150,11 @@ fn run_p4_shot(
                 false,
                 None,
                 zh,
+                Some(&race_hud_art),
             );
         })?;
         println!("Saved {} (rep4_cams={rep4_cnt}, fov={fov:.1})", out.display());
     }
+    race_hud_art.destroy(&mut renderer);
     Ok(())
 }

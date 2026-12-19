@@ -14,9 +14,11 @@ use std::process;
 use std::time::Instant;
 
 use opengt4_formats::ads;
+use opengt4_formats::engn::{self, EngineSoundSet};
+use opengt4_formats::font::{Ft01Font, KnjiFont};
+use opengt4_formats::inst::InstBank;
 use opengt4_formats::math::{dot, length, sub, Aabb, Mat4};
 use opengt4_formats::mdls::{self, CarAsset, CourseAsset, SceneMesh, WheelPlacement};
-use opengt4_formats::engn::EngineSoundSet;
 use opengt4_formats::math::Mat4 as GfxMat4;
 use opengt4_formats::mot1::parse_gtrc_header;
 use opengt4_formats::pss::scan_iso_pss_streams;
@@ -1081,6 +1083,65 @@ fn load_car_engine_sound_ex(
     (set, is_turbo)
 }
 
+fn resolve_font_config(explicit: Option<&Path>) -> FontConfig {
+    if let Some(p) = explicit {
+        return FontConfig {
+            explicit_path: Some(p.to_path_buf()),
+            force_bitmap: false,
+        };
+    }
+    if let Ok(dir) = env::var("GIZLET_FONT_DIR") {
+        let regular = PathBuf::from(&dir).join("GizletSans-Regular.ttf");
+        if regular.is_file() {
+            return FontConfig {
+                explicit_path: Some(regular),
+                force_bitmap: false,
+            };
+        }
+    }
+    FontConfig {
+        explicit_path: None,
+        force_bitmap: false,
+    }
+}
+
+fn load_disc_fonts_from_source(source: &AssetSource, renderer: &mut Renderer) {
+    let race_fnt = source
+        .read_file("font/race.fnt")
+        .ok()
+        .and_then(|b| Ft01Font::parse(&b).ok());
+    let menu_fnt = source
+        .read_file("font/menu.fnt")
+        .ok()
+        .and_then(|b| Ft01Font::parse(&b).ok());
+    let knji = ["font/tw_menu.kf", "font/unicode.kf", "font/tw_race.kf"]
+        .iter()
+        .find_map(|p| source.read_file(p).ok().and_then(|b| KnjiFont::parse(&b).ok()));
+    if race_fnt.is_some() || menu_fnt.is_some() || knji.is_some() {
+        renderer.load_disc_fonts(race_fnt, menu_fnt, knji);
+    }
+}
+
+fn load_inst_banks_from_source(source: &AssetSource, mixer: &mut AudioMixer) {
+    let sys = source
+        .read_file("sound/gt4sys.ins")
+        .ok()
+        .and_then(|b| InstBank::parse(&b, 22_050).ok());
+    let count = source
+        .read_file("sound/gt4count.ins")
+        .ok()
+        .and_then(|b| InstBank::parse(&b, 22_050).ok());
+    let race = source
+        .read_file("sound/gt4race.ins")
+        .ok()
+        .and_then(|b| InstBank::parse(&b, 22_050).ok());
+    let road = source
+        .read_file("sound/roadnoiz.es")
+        .ok()
+        .and_then(|b| engn::parse_engn(&b).ok());
+    mixer.load_inst_banks(sys, count, race, road);
+}
+
 fn load_bgm_track(
     source: &AssetSource,
     playlist: &[String],
@@ -1290,15 +1351,14 @@ fn run_game(
     let mut mixer = AudioMixer::new();
     mixer.muted = cfg.no_audio || !audio_ok || save_data.muted.unwrap_or(false);
     mixer.bgm_enabled = !cfg.no_bgm;
+    load_inst_banks_from_source(source, &mut mixer);
     let mut bgm_menu_idx = 0usize;
     let mut bgm_race_idx = 0usize;
     let mut bgm_label: Option<String> = None;
 
-    let font_cfg = FontConfig {
-        explicit_path: cfg.font_path.clone(),
-        force_bitmap: false,
-    };
+    let font_cfg = resolve_font_config(cfg.font_path.as_deref());
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
+    load_disc_fonts_from_source(source, &mut renderer);
     let (init_dw, init_dh) = win.drawable_size();
     renderer.render_scale = cfg
         .render_scale
@@ -3040,11 +3100,11 @@ fn run_test_drive(
     let aspect = w as f32 / h as f32;
 
     let (_win, gpu) = open_window_and_gfx("opengt4-e2e", w, h, true, cfg.backend, Some(false))?;
-    let font_cfg = FontConfig {
-        explicit_path: cfg.font_path.clone(),
-        force_bitmap: false,
-    };
+    let font_cfg = resolve_font_config(cfg.font_path.as_deref());
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
+    load_disc_fonts_from_source(source, &mut renderer);
+    let mut test_mixer = AudioMixer::new();
+    load_inst_banks_from_source(source, &mut test_mixer);
     renderer.render_scale = cfg
         .render_scale
         .unwrap_or_else(|| default_render_scale(renderer.gpu().caps().is_gles, w, h));
@@ -3054,11 +3114,14 @@ fn run_test_drive(
     }
     renderer.max_tex_dim = cfg.max_tex_dim;
     println!(
-        "Renderer: backend={} gpu=\"{}\" etc2={} font=\"{}\" scale={:.2}",
+        "Renderer: backend={} gpu=\"{}\" etc2={} font=\"{}\" disc_race_fnt={} disc_knji={} disc_sfx={} scale={:.2}",
         renderer.backend_label(),
         renderer.gpu().caps().renderer_name,
         renderer.gpu().caps().supports_etc2,
         renderer.hud.font_name(),
+        renderer.hud.has_disc_race_font(),
+        renderer.hud.has_disc_knji(),
+        test_mixer.has_disc_sfx(),
         renderer.render_scale
     );
 
@@ -3431,11 +3494,9 @@ fn run_bench(
         cfg.backend,
         Some(false),
     )?;
-    let font_cfg = FontConfig {
-        explicit_path: cfg.font_path.clone(),
-        force_bitmap: false,
-    };
+    let font_cfg = resolve_font_config(cfg.font_path.as_deref());
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
+    load_disc_fonts_from_source(source, &mut renderer);
     let (init_dw, init_dh) = win.drawable_size();
     renderer.render_scale = cfg
         .render_scale
@@ -3913,6 +3974,42 @@ fn print_info(source: &AssetSource, catalog: &SimCatalog, specdb: Option<&SpecDa
     if !cam_summary.is_empty() {
         println!("GTRC cameras: {}", cam_summary.join(", "));
     }
+    let mut font_summary = Vec::new();
+    for fp in ["font/race.fnt", "font/menu.fnt"] {
+        if let Ok(b) = source.read_file(fp) {
+            if let Ok(f) = Ft01Font::parse(&b) {
+                let short = fp.strip_prefix("font/").unwrap_or(fp);
+                font_summary.push(format!("{short}:{}f", f.faces.len()));
+            }
+        }
+    }
+    for kp in ["font/tw_menu.kf", "font/unicode.kf", "font/tw_race.kf"] {
+        if let Ok(b) = source.read_file(kp) {
+            if let Ok(k) = KnjiFont::parse(&b) {
+                let short = kp.strip_prefix("font/").unwrap_or(kp);
+                font_summary.push(format!("{short}:{}g", k.glyph_count()));
+                break;
+            }
+        }
+    }
+    if !font_summary.is_empty() {
+        println!("Disc fonts: {}", font_summary.join(", "));
+    }
+    let mut inst_summary = Vec::new();
+    for ip in ["sound/gt4sys.ins", "sound/gt4count.ins", "sound/gt4race.ins"] {
+        if let Ok(b) = source.read_file(ip) {
+            if let Ok(bk) = InstBank::parse(&b, 22_050) {
+                let short = ip.strip_prefix("sound/").unwrap_or(ip);
+                inst_summary.push(format!("{short}:{}clips", bk.clips.len()));
+            }
+        }
+    }
+    if source.read_file("sound/roadnoiz.es").is_ok() {
+        inst_summary.push("roadnoiz.es".to_string());
+    }
+    if !inst_summary.is_empty() {
+        println!("Disc SFX banks: {}", inst_summary.join(", "));
+    }
     if let Some(d) = source.disc_info() {
         let l0 = u64::from(d.layer0_sectors);
         if d.layer1_sectors.is_some() && d.total_sectors > l0 {
@@ -4079,11 +4176,9 @@ fn run_gtmode_shot(
     let zh = cfg.lang.unwrap_or(UiLang::Zh).resolve_zh();
     let aspect = w as f32 / h as f32;
     let (_win, gpu) = open_window_and_gfx("opengt4-gtshot", w, h, true, cfg.backend, Some(false))?;
-    let font_cfg = FontConfig {
-        explicit_path: cfg.font_path.clone(),
-        force_bitmap: false,
-    };
+    let font_cfg = resolve_font_config(cfg.font_path.as_deref());
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
+    load_disc_fonts_from_source(source, &mut renderer);
     renderer.render_scale = cfg
         .render_scale
         .unwrap_or_else(|| default_render_scale(renderer.gpu().caps().is_gles, w, h));

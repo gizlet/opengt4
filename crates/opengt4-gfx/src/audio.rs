@@ -6,6 +6,7 @@
 
 use opengt4_formats::ads::AdsStream;
 use opengt4_formats::engn::{EngineBank, EngineSoundSet};
+use opengt4_formats::inst::{InstBank, InstClip};
 
 pub const SAMPLE_RATE: u32 = 44_100;
 
@@ -22,6 +23,13 @@ pub enum SfxEvent {
     TurboBov,
     PitStop,
     Penalty,
+}
+
+struct SampleVoice {
+    pcm: Vec<f32>,
+    pos: f64,
+    step: f64,
+    gain: f32,
 }
 
 struct Tone {
@@ -194,6 +202,11 @@ pub struct AudioMixer {
     reverb: TunnelReverb,
     reverb_mix: f32,
     tones: Vec<Tone>,
+    voices: Vec<SampleVoice>,
+    sys_bank: Option<InstBank>,
+    count_bank: Option<InstBank>,
+    race_bank: Option<InstBank>,
+    road_player: Option<BankPlayer>,
     scratch: Vec<i16>,
 }
 
@@ -237,8 +250,43 @@ impl AudioMixer {
             reverb: TunnelReverb::new(),
             reverb_mix: 0.0,
             tones: Vec::new(),
+            voices: Vec::new(),
+            sys_bank: None,
+            count_bank: None,
+            race_bank: None,
+            road_player: None,
             scratch: Vec::with_capacity(8192),
         }
+    }
+
+    pub fn load_inst_banks(
+        &mut self,
+        sys: Option<InstBank>,
+        count: Option<InstBank>,
+        race: Option<InstBank>,
+        road: Option<EngineBank>,
+    ) {
+        self.sys_bank = sys;
+        self.count_bank = count;
+        self.race_bank = race;
+        self.road_player = road.map(BankPlayer::new);
+    }
+
+    pub fn has_disc_sfx(&self) -> bool {
+        self.sys_bank.is_some() || self.count_bank.is_some() || self.race_bank.is_some()
+    }
+
+    fn push_clip(&mut self, clip: &InstClip, gain: f32, pitch: f32) {
+        if self.voices.len() >= 12 || clip.pcm.is_empty() {
+            return;
+        }
+        let step = (f64::from(clip.sample_rate) * f64::from(pitch.clamp(0.5, 2.0))) / f64::from(SAMPLE_RATE);
+        self.voices.push(SampleVoice {
+            pcm: clip.pcm.clone(),
+            pos: 0.0,
+            step,
+            gain,
+        });
     }
 
     pub fn set_engine_sound(&mut self, set: Option<EngineSoundSet>) {
@@ -303,18 +351,56 @@ impl AudioMixer {
         }
         let sr = SAMPLE_RATE as f32;
         match ev {
-            SfxEvent::CountdownLow => self.push_tone(440.0, (sr * 0.16) as usize, 0.28, false, 0.0),
-            SfxEvent::CountdownGo => self.push_tone(880.0, (sr * 0.36) as usize, 0.34, false, 0.0),
-            SfxEvent::LapChime => {
-                self.push_tone(660.0, (sr * 0.12) as usize, 0.22, false, 0.0);
-                self.push_tone(990.0, (sr * 0.24) as usize, 0.22, false, 0.0);
+            SfxEvent::CountdownLow => {
+                if let Some(c) = self.count_bank.as_ref().and_then(|b| b.pick_by_duration(0.12, 0.70, 0, 0)).cloned() {
+                    self.push_clip(&c, 0.36, 1.0);
+                } else {
+                    self.push_tone(440.0, (sr * 0.16) as usize, 0.28, false, 0.0);
+                }
             }
-            SfxEvent::UiMove => self.push_tone(520.0, (sr * 0.045) as usize, 0.14, false, 0.0),
-            SfxEvent::UiConfirm => self.push_tone(780.0, (sr * 0.09) as usize, 0.20, false, 0.0),
-            SfxEvent::Shift => self.push_tone(140.0, (sr * 0.06) as usize, 0.16, true, 0.0),
+            SfxEvent::CountdownGo => {
+                if let Some(c) = self.count_bank.as_ref().and_then(|b| b.pick_by_duration(0.25, 1.20, 1, 1)).cloned() {
+                    self.push_clip(&c, 0.42, 1.15);
+                } else {
+                    self.push_tone(880.0, (sr * 0.36) as usize, 0.34, false, 0.0);
+                }
+            }
+            SfxEvent::LapChime => {
+                if let Some(c) = self.count_bank.as_ref().and_then(|b| b.pick_by_duration(0.20, 1.0, 2, 2)).cloned() {
+                    self.push_clip(&c, 0.34, 1.0);
+                } else {
+                    self.push_tone(660.0, (sr * 0.12) as usize, 0.22, false, 0.0);
+                    self.push_tone(990.0, (sr * 0.24) as usize, 0.22, false, 0.0);
+                }
+            }
+            SfxEvent::UiMove => {
+                if let Some(c) = self.sys_bank.as_ref().and_then(|b| b.pick_by_duration(0.02, 0.18, 0, 2)).cloned() {
+                    self.push_clip(&c, 0.28, 1.0);
+                } else {
+                    self.push_tone(520.0, (sr * 0.045) as usize, 0.14, false, 0.0);
+                }
+            }
+            SfxEvent::UiConfirm => {
+                if let Some(c) = self.sys_bank.as_ref().and_then(|b| b.pick_by_duration(0.15, 0.65, 0, 1)).cloned() {
+                    self.push_clip(&c, 0.34, 1.0);
+                } else {
+                    self.push_tone(780.0, (sr * 0.09) as usize, 0.20, false, 0.0);
+                }
+            }
+            SfxEvent::Shift => {
+                if let Some(c) = self.race_bank.as_ref().and_then(|b| b.pick_by_duration(0.03, 0.25, 0, 2)).cloned() {
+                    self.push_clip(&c, 0.24, 1.05);
+                } else {
+                    self.push_tone(140.0, (sr * 0.06) as usize, 0.16, true, 0.0);
+                }
+            }
             SfxEvent::Impact(strength) => {
                 let g = (strength * 0.45).clamp(0.08, 0.48);
-                self.push_tone(95.0, (sr * 0.22) as usize, g, true, 0.0);
+                if let Some(c) = self.race_bank.as_ref().and_then(|b| b.pick_by_duration(0.12, 0.70, 0, 1)).cloned() {
+                    self.push_clip(&c, g * 0.95, 0.92 + strength * 0.14);
+                } else {
+                    self.push_tone(95.0, (sr * 0.22) as usize, g, true, 0.0);
+                }
             }
             SfxEvent::Backfire => {
                 self.push_tone(160.0, (sr * 0.075) as usize, 0.34, true, 0.0);
@@ -560,6 +646,16 @@ impl AudioMixer {
                     }
                 }
 
+                // Ambient road rolling bed (`sound/roadnoiz.es` ENGN bank when loaded).
+                if eng.speed_mps > 3.0 {
+                    if let Some(ref mut rp) = self.road_player {
+                        let road_rpm = (600.0 + eng.speed_mps * 75.0).clamp(600.0, 6000.0);
+                        let rs = rp.sample(road_rpm, inv_sr) * 0.065 * speed_norm.min(1.0) * sfx_vol;
+                        l += rs;
+                        r += rs;
+                    }
+                }
+
                 // Ambient rainfall hiss.
                 if eng.is_raining {
                     self.lp_rain += 0.36 * (n - self.lp_rain);
@@ -567,6 +663,21 @@ impl AudioMixer {
                     l += rain;
                     r += rain;
                 }
+            }
+
+            // Sampled PS2 `INST` VAG SFX clips (UI clicks, countdown, impacts, shifts).
+            for v in &mut self.voices {
+                let idx = v.pos as usize;
+                if idx >= v.pcm.len() {
+                    continue;
+                }
+                let a = v.pcm[idx];
+                let b = v.pcm.get(idx + 1).copied().unwrap_or(0.0);
+                let frac = (v.pos - idx as f64) as f32;
+                let s = (a + (b - a) * frac) * v.gain * sfx_vol;
+                l += s;
+                r += s;
+                v.pos += v.step;
             }
 
             // One-shot SFX tones (countdown, UI, shift, impact, backfire, BOV, pit, penalty).
@@ -626,6 +737,7 @@ impl AudioMixer {
         }
 
         self.tones.retain(|t| t.remaining > 0);
+        self.voices.retain(|v| (v.pos as usize) < v.pcm.len());
         &self.scratch
     }
 }

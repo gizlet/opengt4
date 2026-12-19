@@ -291,18 +291,18 @@ impl RaceCamera {
         let raw_fwd = car.forward();
         if matches!(self.mode, RaceCameraMode::Chase | RaceCameraMode::ChaseFar) && !self.look_back
         {
-            // Blend heading slightly toward travel velocity for subtle drift yaw-lag.
-            let goal = if car.speed_mps > 6.0 && car.forward_speed > 2.0 {
+            // Authentic GT4 tight, planted chase follow (minimal drift sway).
+            let goal = if car.speed_mps > 8.0 && car.forward_speed > 3.0 {
                 let vdir = normalize([car.vel[0], 0.0, car.vel[2]]);
                 normalize([
-                    raw_fwd[0] * 0.72 + vdir[0] * 0.28,
+                    raw_fwd[0] * 0.94 + vdir[0] * 0.06,
                     0.0,
-                    raw_fwd[2] * 0.72 + vdir[2] * 0.28,
+                    raw_fwd[2] * 0.94 + vdir[2] * 0.06,
                 ])
             } else {
                 raw_fwd
             };
-            let k_yaw = 1.0 - (-dt * 6.4).exp();
+            let k_yaw = 1.0 - (-dt * 18.0).exp();
             self.cam_fwd = normalize([
                 self.cam_fwd[0] + (goal[0] - self.cam_fwd[0]) * k_yaw,
                 0.0,
@@ -314,17 +314,17 @@ impl RaceCamera {
         let (d_eye, d_target, d_fov) = self.desired(car);
         let k_eye = match self.mode {
             RaceCameraMode::Hood | RaceCameraMode::Bumper => 1.0,
-            RaceCameraMode::Chase | RaceCameraMode::ChaseFar => 1.0 - (-dt * 9.5).exp(),
+            RaceCameraMode::Chase | RaceCameraMode::ChaseFar => 1.0 - (-dt * 36.0).exp(),
         };
         let k_tgt = match self.mode {
             RaceCameraMode::Hood | RaceCameraMode::Bumper => 1.0,
-            _ => 1.0 - (-dt * 13.0).exp(),
+            _ => 1.0 - (-dt * 40.0).exp(),
         };
         for i in 0..3 {
             self.eye[i] += (d_eye[i] - self.eye[i]) * k_eye;
             self.target[i] += (d_target[i] - self.target[i]) * k_tgt;
         }
-        self.fov_deg += (d_fov - self.fov_deg) * (1.0 - (-dt * 5.0).exp());
+        self.fov_deg += (d_fov - self.fov_deg) * (1.0 - (-dt * 6.5).exp());
     }
 
     fn desired(&self, car: &CarState) -> (Vec3, Vec3, f32) {
@@ -339,50 +339,51 @@ impl RaceCamera {
         let speed_k = (car.speed_mps / 75.0).clamp(0.0, 1.0);
         match self.mode {
             RaceCameraMode::Chase => {
-                let dist = 5.6 + speed_k * 0.9;
+                // Classic low, tight, telephoto-style chase perspective with consistent HUD clearance.
+                let dist = 5.35 + speed_k * 0.25;
                 let eye = [
                     car.pos[0] - fwd[0] * dist,
-                    car.pos[1] + 2.05 + speed_k * 0.2,
+                    car.pos[1] + 1.56 + speed_k * 0.05,
                     car.pos[2] - fwd[2] * dist,
                 ];
                 let tgt = [
-                    car.pos[0] + fwd[0] * 6.5,
-                    car.pos[1] + 1.05,
-                    car.pos[2] + fwd[2] * 6.5,
+                    car.pos[0] + fwd[0] * 9.0,
+                    car.pos[1] + 0.84,
+                    car.pos[2] + fwd[2] * 9.0,
                 ];
-                (eye, tgt, 52.0 + speed_k * 12.0)
+                (eye, tgt, 44.0 + speed_k * 4.5)
             }
             RaceCameraMode::ChaseFar => {
-                let dist = 7.4 + speed_k * 1.1;
+                let dist = 6.35 + speed_k * 0.45;
                 let eye = [
                     car.pos[0] - fwd[0] * dist,
-                    car.pos[1] + 2.75 + speed_k * 0.25,
+                    car.pos[1] + 1.88 + speed_k * 0.10,
                     car.pos[2] - fwd[2] * dist,
                 ];
                 let tgt = [
-                    car.pos[0] + fwd[0] * 7.5,
-                    car.pos[1] + 1.1,
-                    car.pos[2] + fwd[2] * 7.5,
+                    car.pos[0] + fwd[0] * 9.5,
+                    car.pos[1] + 1.02,
+                    car.pos[2] + fwd[2] * 9.5,
                 ];
-                (eye, tgt, 54.0 + speed_k * 12.0)
+                (eye, tgt, 47.0 + speed_k * 5.5)
             }
             RaceCameraMode::Hood => {
                 let eye = [
-                    car.pos[0] + fwd[0] * 0.55,
-                    car.pos[1] + 1.28,
-                    car.pos[2] + fwd[2] * 0.55,
+                    car.pos[0] + fwd[0] * 0.48,
+                    car.pos[1] + 1.18,
+                    car.pos[2] + fwd[2] * 0.48,
                 ];
-                let tgt = add(eye, scale_v3(fwd, 25.0));
-                (eye, tgt, 58.0 + speed_k * 10.0)
+                let tgt = add(eye, scale_v3(fwd, 26.0));
+                (eye, tgt, 48.0 + speed_k * 5.0)
             }
             RaceCameraMode::Bumper => {
                 let eye = [
-                    car.pos[0] + fwd[0] * 2.15,
-                    car.pos[1] + 0.68,
-                    car.pos[2] + fwd[2] * 2.15,
+                    car.pos[0] + fwd[0] * 2.05,
+                    car.pos[1] + 0.72,
+                    car.pos[2] + fwd[2] * 2.05,
                 ];
-                let tgt = add(eye, scale_v3(fwd, 30.0));
-                (eye, tgt, 60.0 + speed_k * 12.0)
+                let tgt = add(eye, scale_v3(fwd, 32.0));
+                (eye, tgt, 50.0 + speed_k * 6.0)
             }
         }
     }

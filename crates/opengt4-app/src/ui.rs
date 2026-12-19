@@ -601,6 +601,9 @@ pub fn draw_race_hud(
     let (surf_txt, surf_col) = match st.surface {
         SurfaceKind::Asphalt => (tr(zh, "ASPHALT", "柏油"), [0.35, 0.82, 0.52, 0.95]),
         SurfaceKind::Curb => (tr(zh, "CURB", "路肩"), [0.98, 0.74, 0.22, 0.95]),
+        SurfaceKind::Wet => (tr(zh, "WET", "湿地"), [0.36, 0.76, 0.98, 0.95]),
+        SurfaceKind::Dirt => (tr(zh, "DIRT", "砂石"), [0.84, 0.62, 0.36, 0.95]),
+        SurfaceKind::Snow => (tr(zh, "SNOW", "冰雪"), [0.82, 0.92, 1.00, 0.95]),
         SurfaceKind::OffTrack => (tr(zh, "OFF-TRACK", "草地"), [0.96, 0.38, 0.26, 0.95]),
     };
     let pill_y = fh - 56.0 * s;

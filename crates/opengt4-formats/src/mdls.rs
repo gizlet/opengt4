@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use crate::math::{cross, normalize, sub, Aabb, Mat4, Vec2, Vec3, Vec4};
-use crate::runway::Runway;
+use crate::runway::{Runway, TrackCondition};
 use crate::tex1::{self, TextureSet};
 use crate::{Error, Result};
 
@@ -1163,9 +1163,10 @@ pub fn parse_course_asset(name: &str, data: &[u8]) -> Result<CourseAsset> {
     };
 
     // Slot 55 (fallback 32..64): RNW4 runway (collision mesh, starting grid, ribbon, walls).
-    let runway = extract_course_rnw4_bytes(data)
+    let mut runway = extract_course_rnw4_bytes(data)
         .and_then(|slice| Runway::parse(slice).ok())
         .unwrap_or_else(|| Runway::fallback_from_bounds(bounds));
+    runway.set_condition(TrackCondition::from_course_name(name));
 
     Ok(CourseAsset {
         name: name.to_string(),

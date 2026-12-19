@@ -108,6 +108,11 @@ pub struct CarRender {
     pub steer_rad: f32,
     pub wheel_spin_rad: f32,
     pub braking: bool,
+    pub reversing: bool,
+    /// Exhaust afterfire flame intensity (`0.0..=1.0`).
+    pub afterfire: f32,
+    /// When `true`, renders the vehicle as a translucent Time Trial ghost car.
+    pub ghost: bool,
     pub hidden: bool,
 }
 
@@ -1353,6 +1358,9 @@ impl Renderer {
 
             for &(ci, gpu, dist_sq) in &visible_cars {
                 let inst = &cars[ci];
+                if inst.ghost {
+                    continue;
+                }
                 let wp = gpu.wheels;
                 let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
                 let body_xform = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
@@ -1482,7 +1490,12 @@ impl Renderer {
                 } else {
                     &gpu.body
                 };
-                draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, 2, true, &mut stats);
+                if inst.ghost {
+                    let gmesh = gpu.body_lod1.as_ref().unwrap_or(&gpu.body);
+                    draw_gpu_mesh_ghost(&mut pass, pipes, gmesh, body_xform, [0.58, 0.88, 1.0, 0.36], &mut stats);
+                } else {
+                    draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, 2, true, &mut stats);
+                }
             }
 
             let brake_first = skid_quads + shadow_quads;
@@ -1912,6 +1925,61 @@ fn draw_gpu_mesh(
             stats.ubo_uploads += 1;
             cur_ukey = Some(ukey);
         }
+        pass.draw_indexed(d.index_offset as u32, d.index_count, 1);
+        stats.draw_calls += 1;
+        stats.triangles += d.index_count / 3;
+    }
+}
+
+fn draw_gpu_mesh_ghost(
+    pass: &mut Pass<'_>,
+    pipes: &Pipelines,
+    mesh: &GpuMesh,
+    model: Mat4,
+    tint: [f32; 4],
+    stats: &mut FrameStats,
+) {
+    let mut cur_pipe = PipelineId::INVALID;
+    let mut cur_tex = TextureId::INVALID;
+    for d in &mesh.draws {
+        if d.alpha_mode == 2 {
+            continue;
+        }
+        let use_wrap = d.is_wrapped && mesh.rect_vbo.is_some();
+        let pipe = if use_wrap { pipes.mesh_blend_wrap } else { pipes.mesh_blend };
+        let tex = if d.texture.is_valid() { d.texture } else { pipes.white_tex };
+        if pipe != cur_pipe {
+            pass.set_pipeline(pipe);
+            cur_pipe = pipe;
+            cur_tex = TextureId::INVALID;
+        }
+        if tex != cur_tex {
+            let vbs_one = [mesh.vbo];
+            let vbs_two = [mesh.vbo, mesh.rect_vbo.unwrap_or(BufferId::INVALID)];
+            pass.set_bindings(&Bindings {
+                vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
+                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                textures: &[tex],
+                ..Default::default()
+            });
+            cur_tex = tex;
+        }
+        pass.set_uniform(
+            1,
+            &DrawUniforms {
+                model: model.0,
+                diffuse: [
+                    d.diffuse[0] * tint[0],
+                    d.diffuse[1] * tint[1],
+                    d.diffuse[2] * tint[2],
+                    tint[3],
+                ],
+                specular: [0.2, 0.5, 0.7, d.max_grad[1]],
+                emissive: [0.12, 0.24, 0.34, d.max_grad[0]],
+                flags: [i32::from(d.texture.is_valid()), 2, 0, 0],
+            },
+        );
+        stats.ubo_uploads += 1;
         pass.draw_indexed(d.index_offset as u32, d.index_count, 1);
         stats.draw_calls += 1;
         stats.triangles += d.index_count / 3;

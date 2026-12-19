@@ -14,6 +14,7 @@ use std::time::Instant;
 use opengt4_formats::ads;
 use opengt4_formats::math::{dot, length, sub, Aabb, Mat4};
 use opengt4_formats::mdls::{self, CarAsset, CourseAsset, SceneMesh, WheelPlacement};
+use opengt4_formats::engn::EngineSoundSet;
 use opengt4_formats::runway::{Runway, SurfaceKind};
 use opengt4_formats::specdb::{title_case_code, SpecDatabase};
 use opengt4_formats::AssetSource;
@@ -1016,6 +1017,20 @@ fn build_race_session(
     Ok((session, handles))
 }
 
+fn load_car_engine_sound(
+    source: &AssetSource,
+    specdb: Option<&SpecDatabase>,
+    car_id: &str,
+    muffler_stage: u8,
+) -> (Option<EngineSoundSet>, bool) {
+    let Some(rec) = specdb.and_then(|db| db.cars.get(car_id)) else {
+        return (None, false);
+    };
+    let is_turbo = rec.aspiration.to_ascii_uppercase().contains("TURBO");
+    let set = EngineSoundSet::load_from_source(source, rec.sound_id, is_turbo, muffler_stage);
+    (set, is_turbo)
+}
+
 fn load_bgm_track(
     source: &AssetSource,
     playlist: &[String],
@@ -1218,11 +1233,19 @@ fn run_game(
         }
         _ => Screen::Showroom,
     };
+    let mut player_is_turbo = false;
     let mut bgm_in_race = matches!(screen, Screen::Race(..));
-    if audio_ok && !cfg.no_bgm {
-        let pl = catalog.bgm_playlist(bgm_in_race);
-        if !pl.is_empty() {
-            bgm_label = load_bgm_track(source, pl, 0, &mut mixer);
+    if audio_ok {
+        if let Screen::Race(ref sess, _) = screen {
+            let (eset, turbo) = load_car_engine_sound(source, specdb, &sess.player().car_id, 0);
+            mixer.set_engine_sound(eset);
+            player_is_turbo = turbo;
+        }
+        if !cfg.no_bgm {
+            let pl = catalog.bgm_playlist(bgm_in_race);
+            if !pl.is_empty() {
+                bgm_label = load_bgm_track(source, pl, 0, &mut mixer);
+            }
         }
     }
 
@@ -1755,6 +1778,13 @@ fn run_game(
                                     _ => {}
                                 }
                             }
+                            let surf_code = match pr.state.surface {
+                                SurfaceKind::Asphalt => {
+                                    if renderer.env.sky_mode == 3 { 3 } else { 0 }
+                                }
+                                SurfaceKind::Curb => 1,
+                                SurfaceKind::OffTrack => 2,
+                            };
                             eng_audio = EngineAudioState {
                                 active: true,
                                 rpm: pr.state.rpm,
@@ -1764,6 +1794,14 @@ fn run_game(
                                 tire_slip: pr.state.tire_slip,
                                 off_track: pr.state.surface == SurfaceKind::OffTrack,
                                 cylinders: pr.specs.cylinders,
+                                surface: surf_code,
+                                is_turbo: player_is_turbo,
+                                is_raining: renderer.env.sky_mode == 3,
+                                in_tunnel: false,
+                                doppler: 1.0,
+                                gear: pr.state.gear,
+                                braking: pr.state.braking,
+                                afterfire: false,
                             };
                         }
                     }
@@ -1821,6 +1859,12 @@ fn run_game(
                     sess.camera.snap_to(&p_state);
                     let car_lbl = car_display_name(specdb, &catalog.cars[car_idx], zh, true);
                     win.set_title(&format!("opengt4 — {} @ {}", car_lbl, sess.course_name));
+                    if audio_ok {
+                        let (eset, turbo) =
+                            load_car_engine_sound(source, specdb, &sess.player().car_id, 0);
+                        mixer.set_engine_sound(eset);
+                        player_is_turbo = turbo;
+                    }
                     screen = Screen::Race(Box::new(sess), handles);
                 }
                 Err(e) => {
@@ -1832,6 +1876,8 @@ fn run_game(
             renderer.clear_course();
             renderer.clear_cars();
             sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
+            mixer.set_engine_sound(None);
+            player_is_turbo = false;
             win.set_title("opengt4");
             screen = Screen::Showroom;
         }
@@ -2446,6 +2492,17 @@ fn run_test_drive(
         &out_dir.join("08_rearview.ppm"),
         |hud| draw_race_hud(hud, w, h, &sess, 0, false, None, cur_scale, zh),
     )?;
+
+    // Verify decoding the player car's authentic `ENGN` VAG ADPCM bank if present.
+    let (eng_set, _) = load_car_engine_sound(source, specdb, &sess.player().car_id, 0);
+    if let Some(es) = eng_set {
+        let n_in = es.intake.as_ref().map_or(0, |b| b.layers.len());
+        let n_ex = es.exhaust.as_ref().map_or(0, |b| b.layers.len());
+        println!(
+            "Engine sound OK: {:05} (intake={} layers, exhaust={} layers)",
+            es.sound_id, n_in, n_ex
+        );
+    }
 
     // Also verify decoding a real `.ads` race BGM file if available.
     if let Some(first_bgm) = catalog.bgm_playlist(true).first() {

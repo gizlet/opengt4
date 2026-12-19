@@ -692,7 +692,7 @@ impl Renderer {
             label: "quad_stream_ibo",
         })?;
         let is_gles = gpu.caps().is_gles;
-        let default_draw_dist = if is_gles { 650.0 } else { 1100.0 };
+        let default_draw_dist = if is_gles { 520.0 } else { 1100.0 };
         let default_quality = if is_gles { QualityPreset::Handheld } else { QualityPreset::High };
 
         Ok(Self {
@@ -749,7 +749,7 @@ impl Renderer {
     pub fn set_quality(&mut self, q: QualityPreset) {
         self.quality = q;
         self.draw_dist = match q {
-            QualityPreset::Handheld => 650.0,
+            QualityPreset::Handheld => 520.0,
             QualityPreset::Balanced => 860.0,
             QualityPreset::High => 1100.0,
         };
@@ -1335,11 +1335,11 @@ impl Renderer {
 
         let vp = proj.mul(view);
         let frustum = Frustum::from_view_proj(vp);
-        let max_wheel_dist_sq = if low_q { 62.0 * 62.0 } else { 95.0 * 95.0 };
-        let simple_wheel_dist_sq = if low_q { 22.0 * 22.0 } else { 48.0 * 48.0 };
-        let lod_dist_sq = if low_q { 42.0 * 42.0 } else { 72.0 * 72.0 };
-        let max_shadow_dist_sq = if low_q { 58.0 * 58.0 } else { 95.0 * 95.0 };
-        let max_part_dist_sq = if low_q { 65.0 * 65.0 } else { 240.0 * 240.0 };
+        let max_wheel_dist_sq = if low_q { 52.0 * 52.0 } else { 95.0 * 95.0 };
+        let simple_wheel_dist_sq = if low_q { 14.0 * 14.0 } else { 48.0 * 48.0 };
+        let lod_dist_sq = if low_q { 18.0 * 18.0 } else { 72.0 * 72.0 };
+        let max_shadow_dist_sq = if low_q { 52.0 * 52.0 } else { 95.0 * 95.0 };
+        let max_part_dist_sq = if low_q { 72.0 * 72.0 } else { 240.0 * 240.0 };
 
         // Pre-filter visible cars against the world-space frustum before building batched quads.
         let mut visible_idx: Vec<(usize, f32)> = Vec::with_capacity(cars.len());
@@ -1764,7 +1764,12 @@ impl Renderer {
             }
 
             // Sky at z = 1.0 (LEQUAL_READ): Early-Z skips ~65% of screen pixels already covered.
-            draw_sky(&mut pass, pipes, view, proj, !is_showroom, is_showroom, env, low_q, &mut stats);
+            // Skip procedural `cloud_noise` when the authentic disc sky dome is about to draw over it.
+            let mut sky_bg_env = env;
+            if !is_showroom && course_opt.as_ref().is_some_and(|c| c.sky.is_some()) {
+                sky_bg_env.cloud_amount = 0.0;
+            }
+            draw_sky(&mut pass, pipes, view, proj, !is_showroom, is_showroom, sky_bg_env, low_q, &mut stats);
 
             // Pass B: authentic course sky dome (slot 21) & distant horizon (slot 22) behind world,
             // followed by alpha-blended course decals, shadows, car glass, brake lights, particles.
@@ -2149,8 +2154,8 @@ fn draw_course_fast(
     let mut cur_tex = TextureId::INVALID;
     let mut cur_grad: Option<[u32; 2]> = None;
     let far_sq = draw_dist * draw_dist;
-    let blend_sq = (draw_dist * if is_gles { 0.36 } else { 0.78 }).powi(2);
-    let cutout_sq = (draw_dist * if is_gles { 0.62 } else { 0.88 }).powi(2);
+    let blend_sq = (draw_dist * if is_gles { 0.34 } else { 0.78 }).powi(2);
+    let cutout_sq = (draw_dist * if is_gles { 0.56 } else { 0.88 }).powi(2);
     for d in &mesh.draws {
         let is_blend = d.alpha_mode == 2;
         if (pass_mask == 1 && is_blend) || (pass_mask == 2 && !is_blend) {

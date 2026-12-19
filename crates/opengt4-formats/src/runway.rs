@@ -29,15 +29,68 @@ pub struct RibbonPoint {
     pub road_half_width: f32,
     /// Horizontal forward tangent `(tx, 0, tz)`.
     pub tangent: Vec3,
-    /// Estimated curvature (`1/R`, rad/m) for AI cornering speed.
+    /// Estimated unsigned curvature (`1/R`, rad/m) for AI cornering speed.
     pub curvature: f32,
+    /// Signed curvature (`+` = right turn, `-` = left turn, rad/m).
+    pub signed_curvature: f32,
+    /// Suggested lateral racing-line offset along `rp_right` (meters, clamped inside tarmac).
+    pub racing_offset: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceKind {
     Asphalt,
     Curb,
+    Wet,
+    Dirt,
+    Snow,
     OffTrack,
+}
+
+impl SurfaceKind {
+    #[inline]
+    pub fn is_off_track(self) -> bool {
+        matches!(self, Self::OffTrack)
+    }
+
+    #[inline]
+    pub fn is_drivable(self) -> bool {
+        !self.is_off_track()
+    }
+}
+
+/// Course-wide weather / surface modifier applied to `RNW4` triangles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackCondition {
+    #[default]
+    Dry,
+    Wet,
+    Dirt,
+    Snow,
+}
+
+impl TrackCondition {
+    pub fn from_course_name(name: &str) -> Self {
+        let low = name.to_ascii_lowercase();
+        if low.contains("wet") {
+            Self::Wet
+        } else if low.contains("snow") || low.contains("ice") {
+            Self::Snow
+        } else if low.contains("dirt") || low.contains("canyon") || low.contains("maze") {
+            Self::Dirt
+        } else {
+            Self::Dry
+        }
+    }
+
+    pub fn grip_multiplier(self) -> f32 {
+        match self {
+            Self::Dry => 1.0,
+            Self::Wet => 0.78,
+            Self::Dirt => 0.74,
+            Self::Snow => 0.58,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +127,7 @@ pub struct Runway {
     pub road_tris: Vec<RoadTri>,
     pub wall_segments: Vec<WallSegment>,
     pub is_circuit: bool,
+    pub condition: TrackCondition,
     tri_grid: HashMap<(i32, i32), Vec<u32>>,
     wall_grid: HashMap<(i32, i32), Vec<u32>>,
 }
@@ -291,6 +345,8 @@ impl Runway {
                     road_half_width: hw.clamp(3.5, 9.0),
                     tangent: [1.0, 0.0, 0.0],
                     curvature: 0.0,
+                    signed_curvature: 0.0,
+                    racing_offset: 0.0,
                 });
             }
         }
@@ -323,6 +379,7 @@ impl Runway {
             road_tris,
             wall_segments,
             is_circuit,
+            condition: TrackCondition::Dry,
             tri_grid,
             wall_grid,
         };
@@ -353,6 +410,11 @@ impl Runway {
         }
 
         Ok(runway)
+    }
+
+    /// Apply a course-level surface condition (`Wet`/`Dirt`/`Snow`/`Dry`).
+    pub fn set_condition(&mut self, cond: TrackCondition) {
+        self.condition = cond;
     }
 
     fn finalize_ribbon(&mut self) {
@@ -440,11 +502,17 @@ impl Runway {
                 let p_next = self.ribbon[next].center;
                 *rt = normalize([p_next[0] - p_prev[0], 0.0, p_next[2] - p_prev[2]]);
             }
+            let loose_tris = self.road_tris.iter().filter(|t| t.surface == 5).count();
+            let paved_tris = self.road_tris.iter().filter(|t| t.surface <= 1).count();
+            let track_is_loose = loose_tris > paved_tris;
             let is_paved = |x: f32, z: f32, y_ref: f32| -> Option<f32> {
                 let h = self.sample_ground(x, z, y_ref + 4.0)?;
-                if (h.y - y_ref).abs() < 6.0
-                    && matches!(h.surface, SurfaceKind::Asphalt | SurfaceKind::Curb)
-                {
+                let ok = if track_is_loose {
+                    h.surface.is_drivable()
+                } else {
+                    matches!(h.surface, SurfaceKind::Asphalt | SurfaceKind::Curb | SurfaceKind::Wet)
+                };
+                if (h.y - y_ref).abs() < 6.0 && ok {
                     Some(h.y)
                 } else {
                     None
@@ -509,7 +577,10 @@ impl Runway {
                             if let Some(py) = is_paved(px, pz, c[1]) {
                                 let dc = (px - c[0]).powi(2) + (pz - c[2]).powi(2);
                                 let dp = (px - prev_c[0]).powi(2) + (pz - prev_c[2]).powi(2);
-                                let score = dc + dp * 0.25;
+                                // Strongly prefer continuity with the preceding ribbon node so
+                                // hairpins never jump across gravel onto an outer service road.
+                                let jump_pen = if dp > 28.0 * 28.0 { 2500.0 } else { 0.0 };
+                                let score = dc * 0.45 + dp * 1.15 + jump_pen;
                                 if score < best_d2 {
                                     best_d2 = score;
                                     found = Some([px, py, pz]);
@@ -524,6 +595,39 @@ impl Runway {
                         widths[i] = rhw;
                     } else {
                         widths[i] = max_d.min(6.5);
+                    }
+                }
+            }
+            // Despike isolated nodes that jumped off onto an adjacent access road across gravel.
+            for _ in 0..2 {
+                let snap = centers.clone();
+                for i in 0..n {
+                    if !self.is_circuit && (i == 0 || i + 1 == n) {
+                        continue;
+                    }
+                    let pa = snap[(i + n - 1) % n];
+                    let pb = snap[i];
+                    let pc = snap[(i + 1) % n];
+                    let mx = (pa[0] + pc[0]) * 0.5;
+                    let my = (pa[1] + pc[1]) * 0.5;
+                    let mz = (pa[2] + pc[2]) * 0.5;
+                    let dm = length([pb[0] - mx, 0.0, pb[2] - mz]);
+                    let d_ac = length([pc[0] - pa[0], 0.0, pc[2] - pa[2]]);
+                    let d_ab = length([pb[0] - pa[0], 0.0, pb[2] - pa[2]]);
+                    let d_bc = length([pc[0] - pb[0], 0.0, pc[2] - pb[2]]);
+                    if dm > 9.0 && d_ab + d_bc > d_ac + 10.0 {
+                        if let Some(sy) = is_paved(mx, mz, my) {
+                            centers[i] = [mx, sy, mz];
+                            widths[i] = widths[i].max(4.5);
+                        } else {
+                            // Pull back halfway along the spike toward the midpoint.
+                            let gx = mx * 0.75 + pb[0] * 0.25;
+                            let gz = mz * 0.75 + pb[2] * 0.25;
+                            let gy = self
+                                .sample_ground(gx, gz, my + 4.0)
+                                .map_or(my, |h| h.y);
+                            centers[i] = [gx, gy, gz];
+                        }
                     }
                 }
             }
@@ -582,7 +686,48 @@ impl Runway {
             } else {
                 1.0
             };
-            self.ribbon[i].curvature = (ang / seg_len * coarse_boost).min(0.14);
+            // Signed 2D turn rate: positive = right turn (along rp_right = (-tz, 0, tx)).
+            // For v1=(0,0,1) -> v2=(-1,0,0) (right), v1.x*v2.z - v1.z*v2.x = +1 > 0.
+            let cross_y = v1[0] * v2[2] - v1[2] * v2[0];
+            let k_mag = (ang / seg_len * coarse_boost).min(0.14);
+            self.ribbon[i].curvature = k_mag;
+            self.ribbon[i].signed_curvature = if cross_y > 0.0 { k_mag } else { -k_mag };
+        }
+        // Compute a smooth outside-inside-outside racing-line offset from signed curvature.
+        let mut raw_off = vec![0.0f32; n];
+        for i in 0..n {
+            let mut k_sum = 0.0f32;
+            for d in -2isize..=2 {
+                let j = if self.is_circuit {
+                    ((i as isize + d).rem_euclid(n as isize)) as usize
+                } else {
+                    (i as isize + d).clamp(0, n as isize - 1) as usize
+                };
+                let w = match d.abs() {
+                    0 => 0.34,
+                    1 => 0.23,
+                    _ => 0.10,
+                };
+                k_sum += self.ribbon[j].signed_curvature * w;
+            }
+            let rhw = self.ribbon[i].road_half_width;
+            let margin = if rhw < 4.2 { 0.0 } else { (rhw - 1.9).clamp(0.0, 3.6) };
+            // Positive signed_curvature turns right; hug right (+margin) at apex.
+            let frac = (k_sum / 0.018).clamp(-1.0, 1.0);
+            raw_off[i] = frac * margin;
+        }
+        for _ in 0..3 {
+            let prev = raw_off.clone();
+            for i in 0..n {
+                let a = prev[(i + n - 1) % n];
+                let b = prev[i];
+                let c = prev[(i + 1) % n];
+                raw_off[i] = b * 0.5 + (a + c) * 0.25;
+            }
+        }
+        for i in 0..n {
+            let lim = (self.ribbon[i].road_half_width - 1.8).clamp(0.0, 3.6);
+            self.ribbon[i].racing_offset = raw_off[i].clamp(-lim, lim);
         }
     }
 
@@ -601,8 +746,16 @@ impl Runway {
             let c = self.road_verts[tri.v[2] as usize];
             if let Some(y) = barycentric_y(x, z, a, b, c) {
                 let surf = match tri.surface {
-                    0 => SurfaceKind::Asphalt,
+                    0 => match self.condition {
+                        TrackCondition::Wet => SurfaceKind::Wet,
+                        TrackCondition::Snow => SurfaceKind::Snow,
+                        TrackCondition::Dry | TrackCondition::Dirt => SurfaceKind::Asphalt,
+                    },
                     1 => SurfaceKind::Curb,
+                    5 => match self.condition {
+                        TrackCondition::Snow => SurfaceKind::Snow,
+                        _ => SurfaceKind::Dirt,
+                    },
                     _ => SurfaceKind::OffTrack,
                 };
                 let hit = GroundHit {
@@ -761,6 +914,8 @@ impl Runway {
             road_half_width: a.road_half_width + (b.road_half_width - a.road_half_width) * t,
             tangent: normalize(lerp3(a.tangent, b.tangent)),
             curvature: a.curvature + (b.curvature - a.curvature) * t,
+            signed_curvature: a.signed_curvature + (b.signed_curvature - a.signed_curvature) * t,
+            racing_offset: a.racing_offset + (b.racing_offset - a.racing_offset) * t,
         })
     }
 
@@ -789,6 +944,8 @@ impl Runway {
                 road_half_width: 8.0,
                 tangent: [-a.sin(), 0.0, a.cos()],
                 curvature: 1.0 / r,
+                signed_curvature: -1.0 / r,
+                racing_offset: 0.0,
             });
             acc += std::f32::consts::TAU * r / segs as f32;
         }
@@ -802,6 +959,7 @@ impl Runway {
             road_tris: Vec::new(),
             wall_segments: Vec::new(),
             is_circuit: true,
+            condition: TrackCondition::Dry,
             tri_grid: HashMap::new(),
             wall_grid: HashMap::new(),
         };

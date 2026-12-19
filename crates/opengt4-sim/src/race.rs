@@ -4,8 +4,9 @@
 use std::collections::VecDeque;
 
 use opengt4_formats::math::{add, dot, length, normalize, scale_v3, sub, Mat4, Vec3, Vec4};
-use opengt4_formats::runway::{Runway, SurfaceKind};
+use opengt4_formats::runway::{Runway, SurfaceKind, TrackCondition};
 
+use crate::ghost::{GhostRecording, GhostSample, GHOST_SAMPLE_DT};
 use crate::physics::{CarSpecs, CarState, DriveInput};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +200,9 @@ pub struct RaceEvents {
     pub player_finished: bool,
     pub player_shifted: bool,
     pub player_impact: f32,
+    pub player_penalty: bool,
+    pub player_pit_stop: bool,
+    pub new_best_ghost: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -432,6 +436,28 @@ pub struct RaceSession {
     pub rng: u32,
     pub race_clock: f32,
     pub runway: Runway,
+    /// Optional wall-hit / corner-cut penalty enforcement.
+    pub penalties_enabled: bool,
+    /// Optional tire wear & fuel consumption toggle (mirrors onto cars).
+    pub wear_fuel_enabled: bool,
+    /// Pending player pit-stop request (fulfilled when slowing near start/finish).
+    pub pit_requested: bool,
+    pit_cooldown: f32,
+    penalty_cooldown: f32,
+    /// Optional B-Spec director control `(pace 1..=5, overtake)` for the player's car.
+    pub bspec_order: Option<(u8, bool)>,
+    /// 3-sector boundary distances along the lap (meters).
+    pub sector_splits: [f32; 2],
+    pub current_sector: usize,
+    sector_start_t: f32,
+    pub sector_times: [Option<f32>; 3],
+    pub best_sector_times: [Option<f32>; 3],
+    pub last_sector_delta: Option<f32>,
+    pub sector_delta_timer: f32,
+    /// Time Trial ghost recorder & loaded reference ghost.
+    pub active_ghost: Vec<GhostSample>,
+    pub best_ghost: Option<GhostRecording>,
+    ghost_accum: f32,
 }
 
 impl RaceSession {
@@ -449,6 +475,11 @@ impl RaceSession {
         tcs_enabled: bool,
         skip_countdown: bool,
     ) -> Self {
+        let mut runway = runway;
+        let cond = TrackCondition::from_course_name(&course_id);
+        if cond != TrackCondition::Dry {
+            runway.set_condition(cond);
+        }
         let total_n = entries.len().max(1);
         let mut racers = Vec::with_capacity(entries.len());
         let mut player_idx = 0usize;
@@ -513,6 +544,23 @@ impl RaceSession {
             (RacePhase::Countdown, 3.2, 4)
         };
 
+        let sector_splits = if runway.checkpoints.len() >= 2 {
+            let mut cps: Vec<f32> = runway
+                .checkpoints
+                .iter()
+                .copied()
+                .filter(|&v| v > track_len * 0.1 && v < track_len * 0.9)
+                .collect();
+            cps.sort_by(f32::total_cmp);
+            if cps.len() >= 2 {
+                [cps[0], cps[cps.len() - 1]]
+            } else {
+                [track_len / 3.0, track_len * 2.0 / 3.0]
+            }
+        } else {
+            [track_len / 3.0, track_len * 2.0 / 3.0]
+        };
+
         Self {
             course_id,
             course_name,
@@ -537,7 +585,64 @@ impl RaceSession {
             rng: 0x9E37_79B9,
             race_clock: 0.0,
             runway,
+            penalties_enabled: false,
+            wear_fuel_enabled: false,
+            pit_requested: false,
+            pit_cooldown: 0.0,
+            penalty_cooldown: 0.0,
+            bspec_order: None,
+            sector_splits,
+            current_sector: 0,
+            sector_start_t: 0.0,
+            sector_times: [None; 3],
+            best_sector_times: [None; 3],
+            last_sector_delta: None,
+            sector_delta_timer: 0.0,
+            active_ghost: Vec::with_capacity(1024),
+            best_ghost: None,
+            ghost_accum: 0.0,
         }
+    }
+
+    pub fn set_wear_fuel_enabled(&mut self, enabled: bool) {
+        self.wear_fuel_enabled = enabled;
+        for r in &mut self.racers {
+            r.specs.wear_fuel_enabled = enabled;
+        }
+    }
+
+    /// Estimate A-Spec points (`10..=200`) comparing player PS/ton to the AI field average.
+    pub fn compute_aspec_points(&self) -> u32 {
+        let p = &self.racers[self.player_idx];
+        let p_pwr = p.specs.peak_power_kw / (p.specs.mass_kg.max(300.0) / 1000.0);
+        let mut ai_sum = 0.0f32;
+        let mut ai_cnt = 0usize;
+        for (i, r) in self.racers.iter().enumerate() {
+            if i != self.player_idx {
+                ai_sum += r.specs.peak_power_kw / (r.specs.mass_kg.max(300.0) / 1000.0);
+                ai_cnt += 1;
+            }
+        }
+        if ai_cnt == 0 || p_pwr <= 1.0 {
+            return 10;
+        }
+        let ratio = (ai_sum / ai_cnt as f32) / p_pwr;
+        let diff_bonus = match self.difficulty {
+            AiDifficulty::Easy => -15.0,
+            AiDifficulty::Normal => 0.0,
+            AiDifficulty::Hard => 25.0,
+        };
+        (60.0 * ratio.powf(1.8) + diff_bonus).round().clamp(10.0, 200.0) as u32
+    }
+
+    /// Return the interpolated Time Trial ghost pose for the player's current lap clock.
+    pub fn ghost_pose(&self) -> Option<GhostSample> {
+        if self.mode != RaceMode::TimeTrial || self.phase == RacePhase::Countdown {
+            return None;
+        }
+        let g = self.best_ghost.as_ref()?;
+        let t = self.racers[self.player_idx].lap_time;
+        g.sample_at(t)
     }
 
     pub fn player(&self) -> &Racer {
@@ -624,6 +729,16 @@ impl RaceSession {
         self.last_lap_delta = None;
         self.last_lap_was_record = false;
         self.lap_delta_timer = 0.0;
+        self.pit_requested = false;
+        self.pit_cooldown = 0.0;
+        self.penalty_cooldown = 0.0;
+        self.current_sector = 0;
+        self.sector_start_t = 0.0;
+        self.sector_times = [None; 3];
+        self.last_sector_delta = None;
+        self.sector_delta_timer = 0.0;
+        self.active_ghost.clear();
+        self.ghost_accum = 0.0;
         self.camera.look_back = false;
         if self.mode == RaceMode::FreeRun {
             self.phase = RacePhase::Racing;
@@ -650,6 +765,15 @@ impl RaceSession {
         }
         if self.lap_delta_timer > 0.0 {
             self.lap_delta_timer = (self.lap_delta_timer - dt).max(0.0);
+        }
+        if self.sector_delta_timer > 0.0 {
+            self.sector_delta_timer = (self.sector_delta_timer - dt).max(0.0);
+        }
+        if self.pit_cooldown > 0.0 {
+            self.pit_cooldown = (self.pit_cooldown - dt).max(0.0);
+        }
+        if self.penalty_cooldown > 0.0 {
+            self.penalty_cooldown = (self.penalty_cooldown - dt).max(0.0);
         }
 
         let locked = match self.phase {
@@ -700,10 +824,23 @@ impl RaceSession {
                     }
                 }
             } else if is_player && !self.racers[i].finished {
-                player_input
+                if let Some(order) = self.bspec_order {
+                    let (inp, next_offset) = compute_ai_input(
+                        &self.racers[i],
+                        i,
+                        dt,
+                        &snapshot,
+                        &self.runway,
+                        Some(order),
+                    );
+                    self.racers[i].ai_lane_offset = next_offset;
+                    inp
+                } else {
+                    player_input
+                }
             } else {
                 let (inp, next_offset) =
-                    compute_ai_input(&self.racers[i], i, dt, &snapshot, &self.runway);
+                    compute_ai_input(&self.racers[i], i, dt, &snapshot, &self.runway, None);
                 self.racers[i].ai_lane_offset = next_offset;
                 inp
             };
@@ -744,6 +881,59 @@ impl RaceSession {
             if is_player {
                 events.player_impact = self.racers[i].state.last_impact;
                 events.player_shifted = self.racers[i].state.shifted_this_step;
+                // Optional wall-hit / corner-cut 5-second speed-cap penalty.
+                if !locked && self.penalties_enabled && self.penalty_cooldown <= 0.0 {
+                    let hard_wall = self.racers[i].state.last_impact > 0.68;
+                    let cut = self.racers[i].state.off_track_timer > 2.2
+                        && self.racers[i].state.speed_mps > 18.0;
+                    if hard_wall || cut {
+                        self.racers[i].state.penalty_timer = 5.0;
+                        self.penalty_cooldown = 7.0;
+                        events.player_penalty = true;
+                        self.banner_text = "PENALTY 5.0s".to_string();
+                        self.banner_timer = 2.0;
+                    }
+                }
+                // Pit stop: when slowing through the start/finish zone with a pit request
+                // (or critically low fuel/tires when wear is enabled).
+                if !locked && self.pit_cooldown <= 0.0 {
+                    let v = self.racers[i].v_coord;
+                    let in_zone = v < 120.0 || v > track_len - 180.0;
+                    let low_res = self.wear_fuel_enabled
+                        && (self.racers[i].state.fuel < 0.15
+                            || self.racers[i]
+                                .state
+                                .tire_wear
+                                .iter()
+                                .copied()
+                                .fold(1.0f32, f32::min)
+                                < 0.25);
+                    if in_zone
+                        && self.racers[i].state.speed_mps < 22.0
+                        && (self.pit_requested || low_res)
+                    {
+                        self.racers[i].state.refuel_and_change_tires();
+                        self.pit_requested = false;
+                        self.pit_cooldown = 25.0;
+                        events.player_pit_stop = true;
+                        self.banner_text = "PIT STOP OK".to_string();
+                        self.banner_timer = 2.0;
+                    }
+                }
+                // Time Trial 10 Hz ghost recorder.
+                if !locked && self.mode == RaceMode::TimeTrial && !self.racers[i].finished {
+                    self.ghost_accum += dt;
+                    if self.ghost_accum >= GHOST_SAMPLE_DT && self.active_ghost.len() < 18_000 {
+                        self.ghost_accum -= GHOST_SAMPLE_DT;
+                        let st = self.racers[i].state;
+                        self.active_ghost.push(GhostSample {
+                            t: self.racers[i].lap_time,
+                            pos: st.pos,
+                            yaw: st.yaw,
+                            steer: st.steer_angle,
+                        });
+                    }
+                }
             } else if !locked {
                 if self.racers[i].state.speed_mps < 1.8 {
                     self.racers[i].ai_stuck_timer += dt;
@@ -787,6 +977,26 @@ impl RaceSession {
                 self.racers[i].total_time += dt;
                 let new_lap =
                     1 + (self.racers[i].total_progress / track_len).floor().max(0.0) as u32;
+                // Sector split tracking for player HUD.
+                if is_player && self.current_sector < 2 {
+                    let boundary = self.sector_splits[self.current_sector];
+                    if self.racers[i].v_coord >= boundary && self.racers[i].lap_time > 2.0 {
+                        let s_idx = self.current_sector;
+                        let stime = self.racers[i].lap_time - self.sector_start_t;
+                        self.sector_times[s_idx] = Some(stime);
+                        if let Some(best) = self.best_sector_times[s_idx] {
+                            self.last_sector_delta = Some(stime - best);
+                            self.sector_delta_timer = 3.5;
+                            if stime < best {
+                                self.best_sector_times[s_idx] = Some(stime);
+                            }
+                        } else {
+                            self.best_sector_times[s_idx] = Some(stime);
+                        }
+                        self.sector_start_t = self.racers[i].lap_time;
+                        self.current_sector += 1;
+                    }
+                }
                 if new_lap > self.racers[i].lap && self.racers[i].lap_time > 5.0 {
                     let lt = self.racers[i].lap_time;
                     let prev_best = self.racers[i].best_lap.or(if is_player {
@@ -809,6 +1019,28 @@ impl RaceSession {
                             events.new_course_record = true;
                             self.new_record_this_race = true;
                         }
+                        let s3 = lt - self.sector_start_t;
+                        self.sector_times[2] = Some(s3);
+                        if self.best_sector_times[2].is_none_or(|b| s3 < b) {
+                            self.best_sector_times[2] = Some(s3);
+                        }
+                        self.current_sector = 0;
+                        self.sector_start_t = 0.0;
+                        if self.mode == RaceMode::TimeTrial
+                            && self.active_ghost.len() >= 10
+                            && self.best_ghost.as_ref().is_none_or(|g| lt < g.lap_time)
+                        {
+                            self.best_ghost = Some(GhostRecording {
+                                course_id: self.course_id.clone(),
+                                car_id: self.racers[i].car_id.clone(),
+                                lap_time: lt,
+                                samples: std::mem::take(&mut self.active_ghost),
+                            });
+                            events.new_best_ghost = true;
+                        } else if self.mode == RaceMode::TimeTrial {
+                            self.active_ghost.clear();
+                        }
+                        self.ghost_accum = 0.0;
                         if self.mode == RaceMode::ArcadeRace && new_lap > self.total_laps {
                             self.racers[i].finished = true;
                             self.racers[i].finish_time = self.racers[i].total_time;
@@ -831,48 +1063,85 @@ impl RaceSession {
             }
         }
 
-        // Mass-weighted car-to-car horizontal collision separation & impulse.
+        // 2D OBB SAT car-to-car collision with positional separation, normal impulse,
+        // damped yaw-rate impulse, and tangential scrape friction.
         let n = self.racers.len();
-        let min_dist = 2.15f32;
         for a in 0..n {
             for b in (a + 1)..n {
-                let dx = self.racers[b].state.pos[0] - self.racers[a].state.pos[0];
-                let dz = self.racers[b].state.pos[2] - self.racers[a].state.pos[2];
-                let dy = (self.racers[b].state.pos[1] - self.racers[a].state.pos[1]).abs();
-                if dy > 2.0 {
+                let pa = self.racers[a].state.pos;
+                let pb = self.racers[b].state.pos;
+                if (pb[1] - pa[1]).abs() > 2.0 {
                     continue;
                 }
-                let d2 = dx * dx + dz * dz;
-                if d2 < min_dist * min_dist && d2 > 1e-6 {
-                    let d = d2.sqrt();
-                    let nx = dx / d;
-                    let nz = dz / d;
-                    let inv_a = 1.0 / self.racers[a].specs.mass_kg.max(400.0);
-                    let inv_b = 1.0 / self.racers[b].specs.mass_kg.max(400.0);
-                    let inv_sum = inv_a + inv_b;
-                    let wa = inv_a / inv_sum;
-                    let wb = inv_b / inv_sum;
+                let hwa = self.racers[a].specs.half_width * 0.90;
+                let hla = self.racers[a].specs.half_length * 0.92;
+                let hwb = self.racers[b].specs.half_width * 0.90;
+                let hlb = self.racers[b].specs.half_length * 0.92;
+                let Some(([nx, nz], depth, [cx, cz])) = resolve_obb_2d(
+                    [pa[0], pa[2]],
+                    self.racers[a].state.yaw,
+                    hwa,
+                    hla,
+                    [pb[0], pb[2]],
+                    self.racers[b].state.yaw,
+                    hwb,
+                    hlb,
+                ) else {
+                    continue;
+                };
+                let ma = self.racers[a].specs.mass_kg.max(400.0);
+                let mb = self.racers[b].specs.mass_kg.max(400.0);
+                let inv_a = 1.0 / ma;
+                let inv_b = 1.0 / mb;
+                let inv_sum = inv_a + inv_b;
+                let wa = inv_a / inv_sum;
+                let wb = inv_b / inv_sum;
 
-                    let pen = (min_dist - d) * 1.04;
-                    self.racers[a].state.pos[0] -= nx * pen * wa;
-                    self.racers[a].state.pos[2] -= nz * pen * wa;
-                    self.racers[b].state.pos[0] += nx * pen * wb;
-                    self.racers[b].state.pos[2] += nz * pen * wb;
+                let pen = depth * 1.04;
+                self.racers[a].state.pos[0] -= nx * pen * wa;
+                self.racers[a].state.pos[2] -= nz * pen * wa;
+                self.racers[b].state.pos[0] += nx * pen * wb;
+                self.racers[b].state.pos[2] += nz * pen * wb;
 
-                    let rvx = self.racers[b].state.vel[0] - self.racers[a].state.vel[0];
-                    let rvz = self.racers[b].state.vel[2] - self.racers[a].state.vel[2];
-                    let vn = rvx * nx + rvz * nz;
-                    if vn < 0.0 {
-                        let restitution = 0.28;
-                        let j = -(1.0 + restitution) * vn / inv_sum;
-                        self.racers[a].state.vel[0] -= nx * j * inv_a;
-                        self.racers[a].state.vel[2] -= nz * j * inv_a;
-                        self.racers[b].state.vel[0] += nx * j * inv_b;
-                        self.racers[b].state.vel[2] += nz * j * inv_b;
-                        if self.racers[a].is_player || self.racers[b].is_player {
-                            events.player_impact =
-                                events.player_impact.max((-vn / 14.0).clamp(0.1, 1.0));
-                        }
+                let rvx = self.racers[b].state.vel[0] - self.racers[a].state.vel[0];
+                let rvz = self.racers[b].state.vel[2] - self.racers[a].state.vel[2];
+                let vn = rvx * nx + rvz * nz;
+                if vn < 0.0 {
+                    let restitution = 0.24;
+                    let j = -(1.0 + restitution) * vn / inv_sum;
+                    self.racers[a].state.vel[0] -= nx * j * inv_a;
+                    self.racers[a].state.vel[2] -= nz * j * inv_a;
+                    self.racers[b].state.vel[0] += nx * j * inv_b;
+                    self.racers[b].state.vel[2] += nz * j * inv_b;
+
+                    // Tangential scrape friction.
+                    let tx = -nz;
+                    let tz = nx;
+                    let vt = rvx * tx + rvz * tz;
+                    let jt = (-vt / inv_sum * 0.22).clamp(-j * 0.16, j * 0.16);
+                    self.racers[a].state.vel[0] -= tx * jt * inv_a;
+                    self.racers[a].state.vel[2] -= tz * jt * inv_a;
+                    self.racers[b].state.vel[0] += tx * jt * inv_b;
+                    self.racers[b].state.vel[2] += tz * jt * inv_b;
+
+                    // Gentle angular yaw-rate impulse from contact lever arm (clamped to keep
+                    // door-to-door racing fair without instant spinouts).
+                    let iz_a = (ma * self.racers[a].specs.wheelbase.powi(2) * 0.65).max(800.0);
+                    let iz_b = (mb * self.racers[b].specs.wheelbase.powi(2) * 0.65).max(800.0);
+                    let rax = cx - pa[0];
+                    let raz = cz - pa[2];
+                    let rbx = cx - pb[0];
+                    let rbz = cz - pb[2];
+                    let tau_a = (rax * (-nz * j) - raz * (-nx * j)) / iz_a;
+                    let tau_b = (rbx * (nz * j) - rbz * (nx * j)) / iz_b;
+                    self.racers[a].state.yaw_rate =
+                        (self.racers[a].state.yaw_rate - tau_a.clamp(-0.65, 0.65)).clamp(-2.8, 2.8);
+                    self.racers[b].state.yaw_rate =
+                        (self.racers[b].state.yaw_rate - tau_b.clamp(-0.65, 0.65)).clamp(-2.8, 2.8);
+
+                    if self.racers[a].is_player || self.racers[b].is_player {
+                        events.player_impact =
+                            events.player_impact.max((-vn / 14.0).clamp(0.1, 1.0));
                     }
                 }
             }
@@ -1013,11 +1282,19 @@ impl RaceSession {
                 self.racers[i].prev_skid_rear = None;
             }
 
-            let dust = st.surface == SurfaceKind::OffTrack && st.speed_mps > 5.0;
-            let smoke = st.tire_slip > 0.28 && st.speed_mps > 4.0;
-            if (dust || smoke) && self.particles.len() < 200 {
+            let dust = matches!(st.surface, SurfaceKind::OffTrack | SurfaceKind::Dirt)
+                && st.speed_mps > 5.0;
+            let snow = st.surface == SurfaceKind::Snow && st.speed_mps > 5.0;
+            let spray = st.surface == SurfaceKind::Wet && st.speed_mps > 12.0;
+            let smoke = st.surface == SurfaceKind::Asphalt && st.tire_slip > 0.28 && st.speed_mps > 4.0;
+            if (dust || snow || spray || smoke) && self.particles.len() < 200 {
                 let (rgb, peak_alpha, size0, grow, carry) = if dust {
                     ([0.64, 0.55, 0.40], 0.30, 0.34, 1.30, 0.30)
+                } else if snow {
+                    ([0.92, 0.95, 0.99], 0.28, 0.32, 1.25, 0.34)
+                } else if spray {
+                    let s_k = ((st.speed_mps - 12.0) / 48.0).clamp(0.18, 1.0);
+                    ([0.78, 0.84, 0.90], 0.10 + s_k * 0.14, 0.24, 1.45, 0.45)
                 } else {
                     let s_int = ((st.tire_slip - 0.25) / 0.65).clamp(0.35, 1.0);
                     ([0.88, 0.90, 0.94], 0.14 + s_int * 0.10, 0.28, 1.12, 0.40)
@@ -1060,12 +1337,63 @@ impl RaceSession {
     }
 }
 
+/// 2D Separating Axis Theorem intersection test between two oriented vehicle boxes.
+/// Returns `Some((normal_a_to_b, penetration_depth, contact_xz))` when overlapping.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_obb_2d(
+    pa: [f32; 2],
+    yaw_a: f32,
+    hwa: f32,
+    hla: f32,
+    pb: [f32; 2],
+    yaw_b: f32,
+    hwb: f32,
+    hlb: f32,
+) -> Option<([f32; 2], f32, [f32; 2])> {
+    let dx = pb[0] - pa[0];
+    let dz = pb[1] - pa[1];
+    let max_r = (hwa * hwa + hla * hla).sqrt() + (hwb * hwb + hlb * hlb).sqrt();
+    if dx * dx + dz * dz >= max_r * max_r {
+        return None;
+    }
+    let axes = [
+        [yaw_a.sin(), yaw_a.cos()],
+        [-yaw_a.cos(), yaw_a.sin()],
+        [yaw_b.sin(), yaw_b.cos()],
+        [-yaw_b.cos(), yaw_b.sin()],
+    ];
+    let mut best_pen = f32::INFINITY;
+    let mut best_axis = [1.0f32, 0.0];
+    for &[ax, az] in &axes {
+        let ra = hwa * (axes[1][0] * ax + axes[1][1] * az).abs()
+            + hla * (axes[0][0] * ax + axes[0][1] * az).abs();
+        let rb = hwb * (axes[3][0] * ax + axes[3][1] * az).abs()
+            + hlb * (axes[2][0] * ax + axes[2][1] * az).abs();
+        let dist = dx * ax + dz * az;
+        let overlap = ra + rb - dist.abs();
+        if overlap <= 0.0 {
+            return None;
+        }
+        if overlap < best_pen {
+            best_pen = overlap;
+            let s = if dist >= 0.0 { 1.0 } else { -1.0 };
+            best_axis = [ax * s, az * s];
+        }
+    }
+    let contact = [
+        pa[0] + dx * 0.5 - best_axis[0] * (best_pen * 0.25),
+        pa[1] + dz * 0.5 - best_axis[1] * (best_pen * 0.25),
+    ];
+    Some((best_axis, best_pen, contact))
+}
+
 fn compute_ai_input(
     r: &Racer,
     my_idx: usize,
     dt: f32,
     snapshot: &[(Vec3, f32)],
     runway: &Runway,
+    bspec_order: Option<(u8, bool)>,
 ) -> (DriveInput, f32) {
     if runway.ribbon.len() < 2 {
         return (DriveInput::default(), 0.0);
@@ -1073,14 +1401,31 @@ fn compute_ai_input(
     let st = r.state;
     let speed = st.speed_mps;
 
-    // Dense kinematic hairpin braking scan across 6..198 m ahead matched to `physics.rs` grip.
-    let grip = r.specs.grip_scale.clamp(1.0, 1.45);
-    let a_lat_max = 6.8 * grip * (0.78 + 0.22 * r.ai_skill);
-    let a_brake = (7.2 * grip * (0.80 + 0.20 * r.ai_skill)).clamp(6.0, 10.8);
-    let mut v_target = 110.0 * r.ai_skill;
+    let (pace_mul, allow_overtake) = match bspec_order {
+        Some((pace, ov)) => {
+            let p = match pace.clamp(1, 5) {
+                1 => 0.78,
+                2 => 0.88,
+                3 => 0.96,
+                4 => 1.03,
+                _ => 1.08,
+            };
+            (p, ov)
+        }
+        None => (1.0, true),
+    };
+    let eff_skill = (r.ai_skill * pace_mul).clamp(0.65, 1.15);
+
+    // Dense kinematic hairpin braking scan across 6..210 m ahead matched to physics grip & slope.
+    let cond_grip = runway.condition.grip_multiplier();
+    let grip = (r.specs.grip_scale * cond_grip).clamp(0.55, 1.45);
+    let a_lat_max = 6.0 * grip * (0.76 + 0.24 * eff_skill);
+    let base_brake = (6.3 * grip * (0.78 + 0.22 * eff_skill)).clamp(4.2, 9.6);
+    let mut v_target = 112.0 * eff_skill;
     let mut near_curv = 0.0f32;
+    let cur_y = st.pos[1];
     let scan_steps = [
-        6.0f32, 12.0, 19.0, 27.0, 36.0, 46.0, 58.0, 72.0, 88.0, 106.0, 126.0, 148.0, 172.0, 198.0,
+        6.0f32, 12.0, 19.0, 27.0, 36.0, 46.0, 58.0, 72.0, 88.0, 106.0, 126.0, 148.0, 172.0, 200.0,
     ];
     for &ds in &scan_steps {
         if let Some(rp) = runway.sample_ribbon_at(r.v_coord + ds) {
@@ -1095,76 +1440,88 @@ fn compute_ai_input(
                 let arc_curv = d.acos() / 28.0;
                 curv = curv.max(arc_curv);
             }
-            if ds <= 36.0 {
+            if ds <= 40.0 {
                 near_curv = near_curv.max(curv);
             }
+            // Account for downhill braking zones (e.g. corkscrew / Andretti hairpin).
+            let slope = ((rp.center[1] - cur_y) / ds.max(8.0)).clamp(-0.18, 0.18);
+            let a_brake = (base_brake + slope * 6.5).clamp(3.6, 10.5);
             let v_corner = (a_lat_max / curv).sqrt();
-            let brake_dist = (ds - 12.0).max(0.0);
+            let brake_dist = (ds - 14.0).max(0.0);
             let v_allow = (v_corner * v_corner + 2.0 * a_brake * brake_dist).sqrt();
             v_target = v_target.min(v_allow);
         }
     }
     if st.surface == SurfaceKind::OffTrack {
-        // Rejoin asphalt safely instead of blasting through gravel into outer barriers.
-        v_target = v_target.min(18.0);
+        v_target = v_target.min(16.0);
     }
-    v_target = v_target.max(8.5);
+    v_target = v_target.max(7.5);
 
-    let lookahead = (8.5 + speed * 0.36).clamp(8.5, 42.0);
+    let lookahead = (8.0 + speed * 0.34).clamp(8.0, 40.0);
     let Some(tgt_rp) = runway.sample_ribbon_at(r.v_coord + lookahead) else {
         return (DriveInput::default(), r.ai_lane_offset);
     };
 
-    // Clamp lateral lane to actual paved asphalt (never the wide gravel-trap `half_width`).
-    let corner_tight = if near_curv > 0.015 { 0.68 } else { 1.0 };
-    let lane_lim = ((tgt_rp.road_half_width - 1.45) * corner_tight).clamp(1.0, 4.8);
+    // Clamp lateral lane strictly to paved road width, blending the optimal racing line.
+    let corner_tight = if near_curv > 0.014 { 0.62 } else { 1.0 };
+    let lane_lim = ((tgt_rp.road_half_width - 1.55) * corner_tight).clamp(0.8, 4.6);
     let base_lane = if st.surface == SurfaceKind::OffTrack {
         0.0
     } else {
-        r.ai_lane.clamp(-lane_lim * 0.72, lane_lim * 0.72)
+        (tgt_rp.racing_offset * 0.65 + r.ai_lane * 0.35).clamp(-lane_lim * 0.78, lane_lim * 0.78)
     };
     let fwd = st.forward();
     let right = st.right();
 
-    // Smooth overtaking: look for the closest slower/blocking car ahead and pick the clearer/wider side.
+    // Smooth overtaking + longitudinal separation to avoid rear-ending in corners.
     let mut target_offset = 0.0f32;
     let mut closest_fwd = 26.0f32;
     let mut blocking_lat: Option<f32> = None;
+    let mut ahead_speed: Option<f32> = None;
     let mut left_blocked = false;
     let mut right_blocked = false;
-    for (j, &(opos, _)) in snapshot.iter().enumerate() {
+    for (j, &(opos, ospd)) in snapshot.iter().enumerate() {
         if j == my_idx {
             continue;
         }
         let rel = sub(opos, st.pos);
         let d_fwd = dot(rel, fwd);
         let d_lat = dot(rel, right);
-        if d_fwd > -1.5 && d_fwd < 20.0 {
+        if d_fwd > -2.5 && d_fwd < 20.0 {
             if d_lat < -1.4 && d_lat > -5.0 {
                 left_blocked = true;
             } else if d_lat > 1.4 && d_lat < 5.0 {
                 right_blocked = true;
             }
         }
-        if d_fwd > 2.0 && d_fwd < closest_fwd && d_lat.abs() < 3.0 {
+        if d_fwd > 1.5 && d_fwd < closest_fwd && d_lat.abs() < 2.8 {
             closest_fwd = d_fwd;
             blocking_lat = Some(d_lat);
+            ahead_speed = Some(ospd);
         }
     }
     if let Some(d_lat) = blocking_lat {
-        let cur_lane = base_lane + r.ai_lane_offset;
-        let room_left = lane_lim + cur_lane;
-        let room_right = lane_lim - cur_lane;
-        let go_left = if left_blocked && !right_blocked {
-            false
-        } else if right_blocked && !left_blocked {
-            true
-        } else if d_lat.abs() > 0.6 {
-            d_lat > 0.0
-        } else {
-            room_left >= room_right
-        };
-        target_offset = if go_left { -2.8 } else { 2.8 };
+        let can_pass = allow_overtake && !(left_blocked && right_blocked) && near_curv < 0.022;
+        if can_pass {
+            let cur_lane = base_lane + r.ai_lane_offset;
+            let room_left = lane_lim + cur_lane;
+            let room_right = lane_lim - cur_lane;
+            let go_left = if left_blocked && !right_blocked {
+                false
+            } else if right_blocked && !left_blocked {
+                true
+            } else if d_lat.abs() > 0.6 {
+                d_lat > 0.0
+            } else {
+                room_left >= room_right
+            };
+            target_offset = if go_left { -2.6 } else { 2.6 };
+        }
+        if closest_fwd < 9.5 && d_lat.abs() < 2.1 && (!can_pass || closest_fwd < 6.0) {
+            if let Some(os) = ahead_speed {
+                v_target = v_target.min((os * 0.90).max(5.0));
+            }
+        }
     }
 
     let rate = if target_offset != 0.0 { 2.4 } else { 1.1 };
@@ -1319,5 +1676,14 @@ mod tests {
         assert!((sk.alpha() - 0.5).abs() < 1e-4);
         sk.age = 10.0;
         assert_eq!(sk.alpha(), 0.0);
+    }
+
+    #[test]
+    fn obb_2d_detects_side_and_separated_boxes() {
+        assert!(resolve_obb_2d([0.0, 0.0], 0.0, 0.9, 2.2, [0.0, 5.0], 0.0, 0.9, 2.2).is_none());
+        let (n, depth, _) =
+            resolve_obb_2d([0.0, 0.0], 0.0, 0.9, 2.2, [1.5, 0.0], 0.0, 0.9, 2.2).expect("hit");
+        assert!((n[0] - 1.0).abs() < 1e-4 && n[1].abs() < 1e-4);
+        assert!((depth - 0.3).abs() < 1e-3, "depth={depth}");
     }
 }

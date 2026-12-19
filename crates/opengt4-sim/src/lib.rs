@@ -4,6 +4,7 @@
 //! Contains zero hardcoded vehicles, courses, or progression rows; everything is
 //! populated from the user-supplied [`AssetSource`].
 
+pub mod ghost;
 pub mod physics;
 pub mod race;
 

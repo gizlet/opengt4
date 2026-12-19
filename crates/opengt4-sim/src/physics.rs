@@ -58,6 +58,161 @@ impl Drivetrain {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TireCompound {
+    Comfort,
+    SportsHard,
+    #[default]
+    SportsMedium,
+    SportsSoft,
+    RacingHard,
+    RacingMedium,
+    RacingSoft,
+    Dirt,
+    Snow,
+}
+
+impl TireCompound {
+    pub fn from_index(i: u8) -> Self {
+        match i {
+            0 => Self::Comfort,
+            1 => Self::SportsHard,
+            2 => Self::SportsMedium,
+            3 => Self::SportsSoft,
+            4 => Self::RacingHard,
+            5 => Self::RacingMedium,
+            6 => Self::RacingSoft,
+            7 => Self::Dirt,
+            8 => Self::Snow,
+            _ => Self::SportsMedium,
+        }
+    }
+
+    pub fn index(self) -> u8 {
+        match self {
+            Self::Comfort => 0,
+            Self::SportsHard => 1,
+            Self::SportsMedium => 2,
+            Self::SportsSoft => 3,
+            Self::RacingHard => 4,
+            Self::RacingMedium => 5,
+            Self::RacingSoft => 6,
+            Self::Dirt => 7,
+            Self::Snow => 8,
+        }
+    }
+
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::Comfort, false) => "COMFORT",
+            (Self::Comfort, true) => "舒适胎",
+            (Self::SportsHard, false) => "SPORTS H",
+            (Self::SportsHard, true) => "运动硬胎",
+            (Self::SportsMedium, false) => "SPORTS M",
+            (Self::SportsMedium, true) => "运动中胎",
+            (Self::SportsSoft, false) => "SPORTS S",
+            (Self::SportsSoft, true) => "运动软胎",
+            (Self::RacingHard, false) => "RACING H",
+            (Self::RacingHard, true) => "赛用硬胎",
+            (Self::RacingMedium, false) => "RACING M",
+            (Self::RacingMedium, true) => "赛用中胎",
+            (Self::RacingSoft, false) => "RACING S",
+            (Self::RacingSoft, true) => "赛用软胎",
+            (Self::Dirt, false) => "DIRT",
+            (Self::Dirt, true) => "沙地胎",
+            (Self::Snow, false) => "SNOW",
+            (Self::Snow, true) => "雪地胎",
+        }
+    }
+
+    pub fn grip_mul(self, surface: SurfaceKind) -> f32 {
+        match surface {
+            SurfaceKind::Dirt => match self {
+                Self::Dirt => 1.32,
+                Self::Snow => 1.05,
+                Self::Comfort | Self::SportsHard => 0.96,
+                _ => 0.78,
+            },
+            SurfaceKind::Snow => match self {
+                Self::Snow => 1.48,
+                Self::Dirt => 1.12,
+                _ => 0.72,
+            },
+            SurfaceKind::Wet => match self {
+                Self::RacingSoft => 0.92,
+                Self::RacingMedium => 0.96,
+                Self::RacingHard => 0.98,
+                Self::SportsSoft => 1.06,
+                Self::SportsMedium => 1.04,
+                Self::SportsHard => 1.00,
+                Self::Comfort => 0.94,
+                Self::Dirt => 0.88,
+                Self::Snow => 0.82,
+            },
+            _ => match self {
+                Self::Comfort => 0.90,
+                Self::SportsHard => 0.96,
+                Self::SportsMedium => 1.00,
+                Self::SportsSoft => 1.05,
+                Self::RacingHard => 1.12,
+                Self::RacingMedium => 1.18,
+                Self::RacingSoft => 1.24,
+                Self::Dirt => 0.82,
+                Self::Snow => 0.74,
+            },
+        }
+    }
+
+    pub fn wear_rate(self) -> f32 {
+        match self {
+            Self::Comfort | Self::SportsHard => 0.55,
+            Self::SportsMedium => 0.75,
+            Self::SportsSoft | Self::Dirt | Self::Snow => 0.95,
+            Self::RacingHard => 0.85,
+            Self::RacingMedium => 1.25,
+            Self::RacingSoft => 1.85,
+        }
+    }
+}
+
+/// Composable tuning & setup modifiers applied on top of factory [`CarSpecs`].
+#[derive(Debug, Clone, Copy)]
+pub struct TuningSetup {
+    pub power_mul: f32,
+    pub mass_mul: f32,
+    pub brake_mul: f32,
+    pub downforce_front: f32,
+    pub downforce_rear: f32,
+    pub final_drive_override: Option<f32>,
+    pub spring_stiffness: f32,
+    pub lsd_lock: f32,
+    pub nos_boost_n: f32,
+    pub tire_compound: TireCompound,
+    pub muffler_stage: u8,
+    pub is_turbo: bool,
+    pub wear_fuel_enabled: bool,
+}
+
+impl Default for TuningSetup {
+    fn default() -> Self {
+        Self {
+            power_mul: 1.0,
+            mass_mul: 1.0,
+            brake_mul: 1.0,
+            downforce_front: 0.0,
+            downforce_rear: 0.0,
+            final_drive_override: None,
+            spring_stiffness: 1.0,
+            lsd_lock: 0.25,
+            nos_boost_n: 0.0,
+            tire_compound: TireCompound::SportsMedium,
+            muffler_stage: 0,
+            is_turbo: false,
+            wear_fuel_enabled: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CarSpecs {
     pub mass_kg: f32,
@@ -74,11 +229,20 @@ pub struct CarSpecs {
     pub reverse_ratio: f32,
     pub wheelbase: f32,
     pub half_track: f32,
+    pub half_width: f32,
+    pub half_length: f32,
     pub wheel_radius: f32,
     pub drag_area: f32,
     pub downforce: f32,
+    pub downforce_front: f32,
+    pub downforce_rear: f32,
     pub max_brake_n: f32,
     pub grip_scale: f32,
+    pub spring_stiffness: f32,
+    pub lsd_lock: f32,
+    pub nos_boost_n: f32,
+    pub tire_compound: TireCompound,
+    pub wear_fuel_enabled: bool,
     /// Optional dyno curve `(rpm, torque_nm)` sorted ascending by RPM.
     pub torque_curve: [(f32, f32); MAX_TORQUE_POINTS],
     pub torque_curve_len: u8,
@@ -103,11 +267,20 @@ impl Default for CarSpecs {
             reverse_ratio: 3.25,
             wheelbase: 2.55,
             half_track: 0.78,
+            half_width: 0.90,
+            half_length: 2.22,
             wheel_radius: 0.315,
             drag_area: 0.64,
             downforce: 0.55,
+            downforce_front: 0.22,
+            downforce_rear: 0.33,
             max_brake_n: 19_500.0,
             grip_scale: 1.18,
+            spring_stiffness: 1.0,
+            lsd_lock: 0.25,
+            nos_boost_n: 0.0,
+            tire_compound: TireCompound::SportsMedium,
+            wear_fuel_enabled: false,
             torque_curve: [(0.0, 0.0); MAX_TORQUE_POINTS],
             torque_curve_len: 0,
             from_db: false,
@@ -155,6 +328,8 @@ impl CarSpecs {
             drivetrain,
             wheelbase: wb,
             half_track: wheels.half_track.clamp(0.55, 1.05),
+            half_width: (wid * 0.5).clamp(0.68, 1.12),
+            half_length: (len * 0.5).clamp(1.45, 2.75),
             wheel_radius: wr,
             max_brake_n: mass_kg * 15.2,
             grip_scale: match drivetrain {
@@ -171,6 +346,31 @@ impl CarSpecs {
 
     /// Build vehicle specs directly from a decoded `SpecDB` record combined with
     /// mesh geometry, with safe guards for missing/vintage database fields.
+    pub fn with_tuning(&self, setup: &TuningSetup) -> Self {
+        let mut s = *self;
+        let pm = setup.power_mul.clamp(0.75, 2.8);
+        s.peak_power_kw *= pm;
+        s.peak_torque_nm *= pm;
+        for pt in s.torque_curve.iter_mut().take(s.torque_curve_len as usize) {
+            pt.1 *= pm;
+        }
+        s.mass_kg = (s.mass_kg * setup.mass_mul.clamp(0.72, 1.25)).max(360.0);
+        s.max_brake_n *= setup.brake_mul.clamp(0.8, 1.65);
+        s.downforce_front = (s.downforce_front + setup.downforce_front).clamp(0.0, 2.2);
+        s.downforce_rear = (s.downforce_rear + setup.downforce_rear).clamp(0.0, 2.6);
+        s.downforce = s.downforce_front + s.downforce_rear;
+        s.drag_area += (setup.downforce_front + setup.downforce_rear) * 0.08;
+        if let Some(fd) = setup.final_drive_override {
+            s.final_drive = fd.clamp(2.2, 6.2);
+        }
+        s.spring_stiffness = setup.spring_stiffness.clamp(0.65, 1.85);
+        s.lsd_lock = setup.lsd_lock.clamp(0.0, 1.0);
+        s.nos_boost_n = setup.nos_boost_n.clamp(0.0, 6500.0);
+        s.tire_compound = setup.tire_compound;
+        s.wear_fuel_enabled = setup.wear_fuel_enabled;
+        s
+    }
+
     pub fn from_specdb(rec: &CarSpecRecord, bounds: Aabb, wheels: WheelPlacement) -> Self {
         let mut s = Self::derive(&rec.model_code, bounds, wheels);
         s.from_db = true;
@@ -180,6 +380,9 @@ impl CarSpecs {
         }
         if rec.wheelbase_mm > 0 {
             s.wheelbase = (rec.wheelbase_mm as f32 * 0.001).clamp(1.6, 3.8);
+        }
+        if rec.length_mm > 0 {
+            s.half_length = (rec.length_mm as f32 * 0.0005).clamp(1.45, 2.85);
         }
         s.cylinders = infer_cylinders(&rec.layout);
 
@@ -351,6 +554,7 @@ pub struct DriveInput {
     pub handbrake: bool,
     pub shift_up: bool,
     pub shift_down: bool,
+    pub nos: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -386,6 +590,24 @@ pub struct CarState {
     pub last_impact: f32,
     pub shifted_this_step: bool,
     pub off_track_timer: f32,
+    /// Per-corner tire remaining tread `[FL, FR, RL, RR]` in `0.0..=1.0`.
+    pub tire_wear: [f32; 4],
+    /// Per-corner tire core temperature (`°C`) `[FL, FR, RL, RR]`.
+    pub tire_temp_c: [f32; 4],
+    /// Remaining fuel fraction in `0.0..=1.0`.
+    pub fuel: f32,
+    /// Remaining NOS charge fraction in `0.0..=1.0`.
+    pub nos_remaining: f32,
+    pub nos_active: bool,
+    /// Longitudinal & lateral acceleration in multiples of `g` (for HUD G-meter).
+    pub g_long: f32,
+    pub g_lat: f32,
+    /// Countdown timer for exhaust backfire flame & pop after high-RPM lift/downshift.
+    pub afterfire_timer: f32,
+    /// Active speed-cap penalty seconds (wall hit / corner cut).
+    pub penalty_timer: f32,
+    /// 4-corner suspension compression estimate `[FL, FR, RL, RR]` (meters).
+    pub susp_travel: [f32; 4],
 }
 
 impl CarState {
@@ -419,7 +641,23 @@ impl CarState {
             last_impact: 0.0,
             shifted_this_step: false,
             off_track_timer: 0.0,
+            tire_wear: [1.0; 4],
+            tire_temp_c: [52.0; 4],
+            fuel: 1.0,
+            nos_remaining: 1.0,
+            nos_active: false,
+            g_long: 0.0,
+            g_lat: 0.0,
+            afterfire_timer: 0.0,
+            penalty_timer: 0.0,
+            susp_travel: [0.0; 4],
         }
+    }
+
+    pub fn refuel_and_change_tires(&mut self) {
+        self.tire_wear = [1.0; 4];
+        self.tire_temp_c = [68.0; 4];
+        self.fuel = 1.0;
     }
 
     pub fn forward(&self) -> Vec3 {
@@ -581,8 +819,12 @@ impl CarState {
                 self.shifted_this_step = true;
             } else if self.gear > 1 && self.rpm < specs.redline_rpm * 0.44 && v_fwd > 2.0 {
                 self.gear -= 1;
+                self.rpm = (self.rpm + 950.0).min(rev_cap * 0.96);
                 self.shift_timer = 0.20;
                 self.shifted_this_step = true;
+                if self.rpm > specs.redline_rpm * 0.68 {
+                    self.afterfire_timer = 0.16;
+                }
             }
         }
 
@@ -596,25 +838,58 @@ impl CarState {
         let (surf_grip, surf_drag) = match self.surface {
             SurfaceKind::Asphalt => (1.0, 1.0),
             SurfaceKind::Curb => (0.90, 1.15),
-            SurfaceKind::OffTrack => (0.64, 3.2),
+            SurfaceKind::Wet => (0.76, 1.18),
+            SurfaceKind::Dirt => (0.72, 1.65),
+            SurfaceKind::Snow => (0.56, 1.85),
+            SurfaceKind::OffTrack => (0.62, 3.2),
         };
-        let aero_down = 0.5 * 1.225 * specs.downforce * speed * speed;
+        let avg_wear = 0.25
+            * (self.tire_wear[0] + self.tire_wear[1] + self.tire_wear[2] + self.tire_wear[3]);
+        let avg_temp = 0.25
+            * (self.tire_temp_c[0] + self.tire_temp_c[1] + self.tire_temp_c[2] + self.tire_temp_c[3]);
+        let wear_mul = 0.72 + 0.28 * avg_wear.clamp(0.0, 1.0);
+        let temp_mul = (1.0 - ((avg_temp - 82.0).abs() / 160.0).min(0.14)).clamp(0.86, 1.02);
+        let comp_mul = specs.tire_compound.grip_mul(self.surface);
+        let aero_f = 0.5 * 1.225 * specs.downforce_front * speed * speed;
+        let aero_r = 0.5 * 1.225 * specs.downforce_rear * speed * speed;
+        let aero_down = aero_f + aero_r;
         let normal_load = specs.mass_kg * GRAVITY + aero_down;
-        let mu = specs.grip_scale * surf_grip;
+        let mu = specs.grip_scale * surf_grip * comp_mul * wear_mul * temp_mul;
 
-        // Longitudinal force with toggleable TCS.
-        let drive_cut = if self.shift_timer > 0.05 { 0.25 } else { 1.0 };
+        // Longitudinal force with toggleable TCS, LSD lock bonus, NOS boost, fuel & penalty cap.
+        if self.penalty_timer > 0.0 {
+            self.penalty_timer = (self.penalty_timer - dt).max(0.0);
+        }
+        if self.afterfire_timer > 0.0 {
+            self.afterfire_timer = (self.afterfire_timer - dt).max(0.0);
+        }
+        let fuel_limp = if specs.wear_fuel_enabled && self.fuel <= 0.001 { 0.35 } else { 1.0 };
+        let pen_cut = if self.penalty_timer > 0.0 { 0.38 } else { 1.0 };
+        let drive_cut = (if self.shift_timer > 0.05 { 0.25 } else { 1.0 }) * fuel_limp * pen_cut;
         let engine_torque = specs.torque_at_rpm(self.rpm) * throttle * drive_cut;
         let drive_dir = if self.gear == -1 { -1.0 } else { 1.0 };
-        let drive_frac = match specs.drivetrain {
+        let base_drive_frac = match specs.drivetrain {
             Drivetrain::Awd => 0.96,
             Drivetrain::Rr => 0.76,
             Drivetrain::Mr => 0.72,
             Drivetrain::Fr => 0.66,
             Drivetrain::Ff => 0.58,
         };
+        let drive_frac = (base_drive_frac + (specs.lsd_lock - 0.25) * 0.14).clamp(0.45, 1.0);
         let max_drive_n = normal_load * mu * drive_frac;
-        let raw_drive_n = (engine_torque * total_ratio * 0.88 / specs.wheel_radius).max(0.0);
+        self.nos_active = input.nos
+            && specs.nos_boost_n > 1.0
+            && self.nos_remaining > 0.001
+            && throttle > 0.5
+            && self.gear >= 1
+            && self.penalty_timer <= 0.0;
+        let nos_n = if self.nos_active {
+            self.nos_remaining = (self.nos_remaining - dt * 0.085).max(0.0);
+            specs.nos_boost_n
+        } else {
+            0.0
+        };
+        let raw_drive_n = (engine_torque * total_ratio * 0.88 / specs.wheel_radius).max(0.0) + nos_n;
         let mut extra_slip = 0.0f32;
         let applied_drive = if raw_drive_n > max_drive_n * 0.98 && throttle > 0.25 {
             if self.tcs_enabled {
@@ -682,8 +957,9 @@ impl CarState {
         let cg_h = 0.48f32;
         let long_shift = (-a_long * specs.mass_kg * cg_h / specs.wheelbase.max(1.2))
             .clamp(-normal_load * 0.20, normal_load * 0.22);
-        let load_f = (normal_load * static_f + long_shift).clamp(normal_load * 0.26, normal_load * 0.76);
-        let load_r = (normal_load - load_f).max(normal_load * 0.24);
+        let load_f = (specs.mass_kg * GRAVITY * static_f + aero_f + long_shift)
+            .clamp(normal_load * 0.24, normal_load * 0.78);
+        let load_r = (normal_load - load_f).max(normal_load * 0.22);
 
         let track = (specs.half_track * 2.0).max(1.0);
         let lat_shift_total = (self.prev_a_lat * specs.mass_kg * cg_h / track)
@@ -827,11 +1103,33 @@ impl CarState {
             ]);
         }
 
-        // Visual body pitch/roll & wheel spin.
-        let target_pitch = (-a_long * 0.0042).clamp(-0.048, 0.042);
-        let target_roll = (-a_lat * 0.0055).clamp(-0.068, 0.068);
+        // Visual body pitch/roll & 4-corner suspension compression.
+        let inv_stiff = 1.0 / specs.spring_stiffness.clamp(0.65, 1.85);
+        let target_pitch = (-a_long * 0.0042 * inv_stiff).clamp(-0.048, 0.042);
+        let target_roll = (-a_lat * 0.0055 * inv_stiff).clamp(-0.068, 0.068);
         self.pitch_visual += (target_pitch - self.pitch_visual) * (dt * 9.0).min(1.0);
         self.roll_visual += (target_roll - self.roll_visual) * (dt * 9.0).min(1.0);
+        let p_c = self.pitch_visual * 0.9;
+        let r_c = self.roll_visual * 0.6;
+        self.susp_travel = [
+            (p_c - r_c).clamp(-0.08, 0.08),
+            (p_c + r_c).clamp(-0.08, 0.08),
+            (-p_c - r_c).clamp(-0.08, 0.08),
+            (-p_c + r_c).clamp(-0.08, 0.08),
+        ];
+        self.g_long += (a_long / GRAVITY - self.g_long) * (dt * 12.0).min(1.0);
+        self.g_lat += (a_lat / GRAVITY - self.g_lat) * (dt * 12.0).min(1.0);
+
+        // Penalty speed cap (~50 km/h while serving a wall/cut penalty).
+        if self.penalty_timer > 0.0 {
+            let cap = 14.5f32;
+            let spd_p = (self.vel[0] * self.vel[0] + self.vel[2] * self.vel[2]).sqrt();
+            if spd_p > cap {
+                let drag = (cap / spd_p).max(1.0 - dt * 1.4);
+                self.vel[0] *= drag;
+                self.vel[2] *= drag;
+            }
+        }
         self.wheel_spin = (self.wheel_spin - (v_fwd / specs.wheel_radius) * dt)
             .rem_euclid(std::f32::consts::TAU);
 
@@ -851,8 +1149,50 @@ impl CarState {
             .max(extra_slip)
             .max(wheelspin)
             .max(if input.handbrake && speed > 4.0 { 0.8 } else { 0.0 });
+        if self.throttle_applied - throttle > 0.55 && self.rpm > specs.redline_rpm * 0.72 {
+            self.afterfire_timer = self.afterfire_timer.max(0.14);
+        }
         self.braking = brake > 0.12 || input.handbrake;
         self.throttle_applied = throttle;
+
+        // Per-corner tire thermal model & optional endurance wear / fuel consumption.
+        let ambient = match self.surface {
+            SurfaceKind::Snow => 18.0,
+            SurfaceKind::Wet => 34.0,
+            _ => 42.0,
+        };
+        let lat_bias = (self.g_lat * 0.35).clamp(-0.4, 0.4);
+        let f_bias = if self.braking { 1.35 } else { 0.85 };
+        let r_bias = match specs.drivetrain {
+            Drivetrain::Ff => 0.72,
+            Drivetrain::Awd => 1.05,
+            _ => 1.15 + throttle * 0.35,
+        };
+        let corner_w = [
+            f_bias * (1.0 + lat_bias),
+            f_bias * (1.0 - lat_bias),
+            r_bias * (1.0 + lat_bias),
+            r_bias * (1.0 - lat_bias),
+        ];
+        let work = (self.tire_slip * 1.4 + (self.g_lat.abs() + self.g_long.abs()) * 0.22)
+            * (self.speed_mps / 30.0).clamp(0.0, 2.0);
+        let cool = 0.045 + (self.speed_mps / 120.0).clamp(0.0, 0.08);
+        let wr = specs.tire_compound.wear_rate();
+        for c in 0..4 {
+            let heat = work * corner_w[c] * 14.0 * dt;
+            let drop = (self.tire_temp_c[c] - ambient) * cool * dt;
+            self.tire_temp_c[c] = (self.tire_temp_c[c] + heat - drop).clamp(ambient, 145.0);
+            if specs.wear_fuel_enabled {
+                let wear = (0.00018 + work * corner_w[c] * 0.00095) * wr * dt;
+                self.tire_wear[c] = (self.tire_wear[c] - wear).max(0.0);
+            }
+        }
+        if specs.wear_fuel_enabled && throttle > 0.02 {
+            let rpm_f = (self.rpm / specs.redline_rpm.max(3000.0)).clamp(0.15, 1.2);
+            let burn = (0.00012 + throttle * rpm_f * 0.00085) * dt;
+            self.fuel = (self.fuel - burn).max(0.0);
+        }
+
         if self.surface == SurfaceKind::OffTrack {
             self.off_track_timer += dt;
         } else {

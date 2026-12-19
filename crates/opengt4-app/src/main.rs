@@ -15,6 +15,7 @@ use opengt4_formats::ads;
 use opengt4_formats::math::{dot, length, sub, Aabb, Mat4};
 use opengt4_formats::mdls::{self, CarAsset, CourseAsset, SceneMesh, WheelPlacement};
 use opengt4_formats::engn::EngineSoundSet;
+use opengt4_formats::math::Mat4 as GfxMat4;
 use opengt4_formats::runway::{Runway, SurfaceKind};
 use opengt4_formats::specdb::{title_case_code, SpecDatabase};
 use opengt4_formats::AssetSource;
@@ -28,6 +29,7 @@ use opengt4_gfx::{
 };
 use opengt4_pack::v2::{BakedCarAsset, PackV2Reader};
 use opengt4_pack::{self, PackFormat, PackMode, PackOptions};
+use opengt4_sim::ghost::GhostRecording;
 use opengt4_sim::physics::{CarSpecs, DriveInput};
 use opengt4_sim::race::{AiDifficulty, RaceCameraMode, RaceEntry, RaceMode, RacePhase, RaceSession};
 use opengt4_sim::{CameraMode, SimCatalog, ViewerCamera};
@@ -1059,6 +1061,30 @@ enum Screen {
     Race(Box<RaceSession>, Vec<CarGpuHandle>),
 }
 
+fn ghost_file_path(save_path: Option<&Path>, course_id: &str) -> Option<PathBuf> {
+    let dir = save_path?.parent()?.join("ghosts");
+    let safe: String = course_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    Some(dir.join(format!("{safe}.og4g")))
+}
+
+fn load_ghost_for_course(save_path: Option<&Path>, course_id: &str) -> Option<GhostRecording> {
+    let p = ghost_file_path(save_path, course_id)?;
+    let bytes = std::fs::read(p).ok()?;
+    GhostRecording::from_bytes(&bytes)
+}
+
+fn save_ghost_for_course(save_path: Option<&Path>, ghost: &GhostRecording) {
+    if let Some(p) = ghost_file_path(save_path, &ghost.course_id) {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, ghost.to_bytes());
+    }
+}
+
 fn persist_save(path: Option<&Path>, data: &SaveData) {
     if let Some(p) = path {
         if let Err(e) = data.save(p) {
@@ -1226,6 +1252,9 @@ fn run_game(
             sess.set_initial_best_lap(
                 save_data.best_laps.get(&catalog.courses[course_idx]).map(|r| r.seconds),
             );
+            if rm == RaceMode::TimeTrial {
+                sess.best_ghost = load_ghost_for_course(save_writes, &catalog.courses[course_idx]);
+            }
             sess.camera.mode = camera_mode;
             let p_state = sess.player().state;
             sess.camera.snap_to(&p_state);
@@ -1711,11 +1740,18 @@ fn run_game(
                                     .max(if m.down(Button::X) || m.down(Button::L2) { 1.0 } else { 0.0 });
                                 let dpad_str = (if m.down(Button::Right) { 1.0 } else { 0.0 })
                                     - (if m.down(Button::Left) { 1.0 } else { 0.0 });
-                                let str_x = if m.sticks[0].0.abs() > 0.01 { m.sticks[0].0 } else { dpad_str };
+                                let raw_sx = m.sticks[0].0;
+                                let stick_x = if raw_sx.abs() > 0.08 {
+                                    (raw_sx.abs() - 0.08) / 0.92 * raw_sx.signum()
+                                } else {
+                                    0.0
+                                };
+                                let str_x = if stick_x != 0.0 { stick_x } else { dpad_str };
                                 (thr, brk, str_x, m.down(Button::B))
                             } else {
                                 (0.0, 0.0, 0.0, false)
                             };
+                            let gc_nos = has_pad && auto_tx && pad_frame.mapped.down(Button::L1);
                             let input = DriveInput {
                                 throttle: kb_thr.max(gc_thr),
                                 brake: kb_brk.max(gc_brk),
@@ -1723,6 +1759,7 @@ fn run_game(
                                 handbrake: keys[SCANCODE_SPACE] || gc_hb,
                                 shift_up,
                                 shift_down,
+                                nos: keys[SCANCODE_LSHIFT] || gc_nos,
                             };
                             let ev = sess.update(dt, input);
                             if let Some(tick) = ev.countdown_tick {
@@ -1741,6 +1778,17 @@ fn run_game(
                             }
                             if ev.player_lap_completed || ev.player_finished {
                                 mixer.trigger(SfxEvent::LapChime);
+                            }
+                            if ev.new_best_ghost {
+                                if let Some(g) = &sess.best_ghost {
+                                    save_ghost_for_course(save_writes, g);
+                                }
+                            }
+                            if ev.player_penalty {
+                                mixer.trigger(SfxEvent::Penalty);
+                            }
+                            if ev.player_pit_stop {
+                                mixer.trigger(SfxEvent::PitStop);
                             }
                             if ev.player_shifted {
                                 mixer.trigger(SfxEvent::Shift);
@@ -1784,6 +1832,8 @@ fn run_game(
                                 }
                                 SurfaceKind::Curb => 1,
                                 SurfaceKind::OffTrack => 2,
+                                SurfaceKind::Wet => 3,
+                                SurfaceKind::Dirt | SurfaceKind::Snow => 4,
                             };
                             eng_audio = EngineAudioState {
                                 active: true,
@@ -1801,7 +1851,7 @@ fn run_game(
                                 doppler: 1.0,
                                 gear: pr.state.gear,
                                 braking: pr.state.braking,
-                                afterfire: false,
+                                afterfire: pr.state.afterfire_timer > 0.10,
                             };
                         }
                     }
@@ -1854,6 +1904,9 @@ fn run_game(
                     sess.set_initial_best_lap(
                         save_data.best_laps.get(&cid).map(|r| r.seconds),
                     );
+                    if sess.mode == RaceMode::TimeTrial {
+                        sess.best_ghost = load_ghost_for_course(save_writes, &cid);
+                    }
                     sess.camera.mode = camera_mode;
                     let p_state = sess.player().state;
                     sess.camera.snap_to(&p_state);
@@ -2084,6 +2137,9 @@ fn showroom_frame_params(
         steer_rad: -0.16,
         wheel_spin_rad: 0.0,
         braking: false,
+        reversing: false,
+        afterfire: 0.0,
+        ghost: false,
         hidden: false,
     };
     (view, proj, eye, [inst])
@@ -2094,7 +2150,7 @@ fn collect_race_render(
     handles: &[CarGpuHandle],
 ) -> (Vec<CarRender>, Vec<ParticleRender>) {
     let hide_player = matches!(sess.camera.mode, RaceCameraMode::Hood | RaceCameraMode::Bumper);
-    let cars = sess
+    let mut cars: Vec<CarRender> = sess
         .racers
         .iter()
         .map(|r| CarRender {
@@ -2104,9 +2160,29 @@ fn collect_race_render(
             steer_rad: -r.state.steer_angle,
             wheel_spin_rad: r.state.wheel_spin,
             braking: r.state.braking,
+            reversing: r.state.gear < 0,
+            afterfire: (r.state.afterfire_timer / 0.16).clamp(0.0, 1.0),
+            ghost: false,
             hidden: r.is_player && hide_player,
         })
         .collect();
+    if let Some(gp) = sess.ghost_pose() {
+        if let Some(&ph) = handles.get(sess.player().gpu_slot) {
+            let gmat = GfxMat4::translation(gp.pos).mul(GfxMat4::rotation_y(gp.yaw));
+            cars.push(CarRender {
+                handle: ph,
+                body_matrix: gmat,
+                shadow_matrix: gmat,
+                steer_rad: -gp.steer,
+                wheel_spin_rad: 0.0,
+                braking: false,
+                reversing: false,
+                afterfire: 0.0,
+                ghost: true,
+                hidden: false,
+            });
+        }
+    }
     let mut parts: Vec<ParticleRender> =
         Vec::with_capacity(sess.skidmarks.len() + sess.particles.len());
     for sk in &sess.skidmarks {

@@ -14,6 +14,8 @@ use opengt4_sim::race::{
     format_lap_time, ordinal, AiDifficulty, RaceMode, RacePhase, RaceSession, PIT_FUEL_FRACS,
 };
 
+use crate::race_hud::{draw_authentic_gauge_cluster, draw_authentic_top_headers, RaceHudArt};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiLang {
     #[default]
@@ -481,13 +483,14 @@ pub fn draw_showroom_ui(hud: &mut Hud2D, w: i32, h: i32, st: &ShowroomUiState<'_
     hud.text_center(&hint, fw * 0.5, fh - 24.0 * s, 1.4 * s, [0.74, 0.80, 0.88, 0.92]);
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct HudExtras<'a> {
     pub quality_label: &'a str,
     pub mirror_on: bool,
     pub mirror_rect: Option<(i32, i32, i32, i32)>,
     pub sun_screen: Option<[f32; 3]>,
     pub hide_hud: bool,
+    pub race_hud: Option<&'a RaceHudArt>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -564,39 +567,41 @@ pub fn draw_race_hud_ex(
         return;
     }
 
-    // === Authentic GT4 Race HUD Layout ===
-    // Top-left: Position + Lap (in disc `race.fnt` italic numerals) + Course name.
+    // === Authentic Disc Race HUD (`race_display/gt4/*/display.gpb`) when available ===
+    let auth_hud = extras.race_hud.filter(|a| a.is_loaded());
     let tl_x = 18.0 * s;
     let tl_y = 14.0 * s;
     let tl_w = 248.0 * s;
-    hud.rect(tl_x, tl_y, tl_w, 78.0 * s, [0.03, 0.05, 0.10, 0.72]);
-    hud.rect(tl_x, tl_y, 4.5 * s, 78.0 * s, [0.92, 0.18, 0.18, 0.98]);
-    if race.mode == RaceMode::ArcadeRace {
-        hud.text_shadow(tr(zh, "POS", "名次"), tl_x + 12.0 * s, tl_y + 8.0 * s, 1.3 * s, [0.70, 0.78, 0.90, 0.95]);
-        let pos_num = format!("{}", p.rank);
-        let pos_den = format!("/{}", race.racers.len());
-        hud.race_num(1, &pos_num, tl_x + 12.0 * s, tl_y + 24.0 * s, 28.0 * s, [1.0, 0.88, 0.28, 1.0]);
-        let pw = hud.race_num_width(1, &pos_num, 28.0 * s);
-        hud.race_num(0, &pos_den, tl_x + 14.0 * s + pw, tl_y + 34.0 * s, 16.0 * s, [0.80, 0.86, 0.94, 0.92]);
-
-        hud.text_shadow(tr(zh, "LAP", "圈数"), tl_x + 126.0 * s, tl_y + 8.0 * s, 1.3 * s, [0.70, 0.78, 0.90, 0.95]);
-        let lap_disp = p.lap.min(race.total_laps);
-        let lap_num = format!("{lap_disp}");
-        let lap_den = format!("/{}", race.total_laps);
-        hud.race_num(1, &lap_num, tl_x + 126.0 * s, tl_y + 24.0 * s, 28.0 * s, [0.98, 0.99, 1.0, 1.0]);
-        let lw = hud.race_num_width(1, &lap_num, 28.0 * s);
-        hud.race_num(0, &lap_den, tl_x + 128.0 * s + lw, tl_y + 34.0 * s, 16.0 * s, [0.80, 0.86, 0.94, 0.92]);
+    let mut left_sub_y = if let Some(rh) = auth_hud {
+        draw_authentic_top_headers(hud, fw, fh, race, rh, zh, muted, bgm_label)
     } else {
-        hud.text_shadow(mode_label(race.mode, zh), tl_x + 12.0 * s, tl_y + 10.0 * s, 1.35 * s, [0.64, 0.82, 1.0, 1.0]);
-        let lap_s = format!("LAP {}", p.lap);
-        hud.race_num(1, &lap_s, tl_x + 12.0 * s, tl_y + 26.0 * s, 24.0 * s, [0.98, 0.99, 1.0, 1.0]);
-    }
-    let crs_raw = format!("{} ({:.2} KM)", race.course_name, race.runway.track_length / 1000.0);
-    let crs_line = hud.truncate_text(&crs_raw, 1.25 * s, tl_w - 20.0 * s);
-    hud.text_shadow(&crs_line, tl_x + 12.0 * s, tl_y + 57.0 * s, 1.25 * s, [0.76, 0.84, 0.94, 0.92]);
+        hud.rect(tl_x, tl_y, tl_w, 78.0 * s, [0.03, 0.05, 0.10, 0.72]);
+        hud.rect(tl_x, tl_y, 4.5 * s, 78.0 * s, [0.92, 0.18, 0.18, 0.98]);
+        if race.mode == RaceMode::ArcadeRace {
+            hud.text_shadow(tr(zh, "POS", "名次"), tl_x + 12.0 * s, tl_y + 8.0 * s, 1.3 * s, [0.70, 0.78, 0.90, 0.95]);
+            let pos_num = format!("{}", p.rank);
+            let pos_den = format!("/{}", race.racers.len());
+            hud.race_num(1, &pos_num, tl_x + 12.0 * s, tl_y + 24.0 * s, 28.0 * s, [1.0, 0.88, 0.28, 1.0]);
+            let pw = hud.race_num_width(1, &pos_num, 28.0 * s);
+            hud.race_num(0, &pos_den, tl_x + 14.0 * s + pw, tl_y + 34.0 * s, 16.0 * s, [0.80, 0.86, 0.94, 0.92]);
 
-    // Live gap & sector/lap delta toasts under Top-Left (freeing Top-Right for the GT4 minimap).
-    let mut left_sub_y = tl_y + 84.0 * s;
+            hud.text_shadow(tr(zh, "LAP", "圈数"), tl_x + 126.0 * s, tl_y + 8.0 * s, 1.3 * s, [0.70, 0.78, 0.90, 0.95]);
+            let lap_disp = p.lap.min(race.total_laps);
+            let lap_num = format!("{lap_disp}");
+            let lap_den = format!("/{}", race.total_laps);
+            hud.race_num(1, &lap_num, tl_x + 126.0 * s, tl_y + 24.0 * s, 28.0 * s, [0.98, 0.99, 1.0, 1.0]);
+            let lw = hud.race_num_width(1, &lap_num, 28.0 * s);
+            hud.race_num(0, &lap_den, tl_x + 128.0 * s + lw, tl_y + 34.0 * s, 16.0 * s, [0.80, 0.86, 0.94, 0.92]);
+        } else {
+            hud.text_shadow(mode_label(race.mode, zh), tl_x + 12.0 * s, tl_y + 10.0 * s, 1.35 * s, [0.64, 0.82, 1.0, 1.0]);
+            let lap_s = format!("LAP {}", p.lap);
+            hud.race_num(1, &lap_s, tl_x + 12.0 * s, tl_y + 26.0 * s, 24.0 * s, [0.98, 0.99, 1.0, 1.0]);
+        }
+        let crs_raw = format!("{} ({:.2} KM)", race.course_name, race.runway.track_length / 1000.0);
+        let crs_line = hud.truncate_text(&crs_raw, 1.25 * s, tl_w - 20.0 * s);
+        hud.text_shadow(&crs_line, tl_x + 12.0 * s, tl_y + 57.0 * s, 1.25 * s, [0.76, 0.84, 0.94, 0.92]);
+        tl_y + 84.0 * s
+    };
     if race.mode == RaceMode::ArcadeRace {
         if let Some((ref_rank, gap)) = race.gap_to_ahead_seconds(race.player_idx) {
             let (gap_s, gap_col) = if gap < 0.0 {
@@ -655,48 +660,51 @@ pub fn draw_race_hud_ex(
         }
     }
 
-    // Top-right: Lap timers (`race.fnt`) + classic GT4 top-right 2D track minimap.
+    // Top-right: fallback timer card when `display.gpb` is absent + Top-right track minimap.
     let tr_w = 248.0 * s;
     let tr_x = fw - tr_w - 18.0 * s;
     let tr_y = 14.0 * s;
-    hud.rect(tr_x, tr_y, tr_w, 68.0 * s, [0.03, 0.05, 0.10, 0.72]);
-    hud.rect(tr_x + tr_w - 4.5 * s, tr_y, 4.5 * s, 68.0 * s, [0.18, 0.62, 0.98, 1.0]);
-    hud.text_shadow(tr(zh, "TIME", "本圈"), tr_x + 10.0 * s, tr_y + 10.0 * s, 1.28 * s, [0.66, 0.76, 0.88, 0.95]);
-    hud.race_num_right(
-        0,
-        &format_lap_time(p.lap_time),
-        tr_x + tr_w - 12.0 * s,
-        tr_y + 6.0 * s,
-        19.0 * s,
-        [1.0, 1.0, 1.0, 1.0],
-    );
-    hud.text_shadow(tr(zh, "BEST", "最快"), tr_x + 10.0 * s, tr_y + 33.0 * s, 1.28 * s, [0.66, 0.76, 0.88, 0.95]);
-    let best_s = p
-        .best_lap
-        .map(format_lap_time)
-        .unwrap_or_else(|| "-:--.---".to_string());
-    hud.race_num_right(
-        0,
-        &best_s,
-        tr_x + tr_w - 12.0 * s,
-        tr_y + 30.0 * s,
-        16.5 * s,
-        [0.42, 0.94, 0.58, 1.0],
-    );
-    let meta = format!(
-        "{} | {} | {}",
-        cam_label(race, zh),
-        if st.auto_transmission { "AT" } else { "MT" },
-        if muted { tr(zh, "MUTE", "静音") } else { "SFX" }
-    );
-    hud.text_right(&meta, tr_x + tr_w - 12.0 * s, tr_y + 51.0 * s, 1.15 * s, [0.74, 0.82, 0.92, 0.9]);
+    if auth_hud.is_none() {
+        hud.rect(tr_x, tr_y, tr_w, 68.0 * s, [0.03, 0.05, 0.10, 0.72]);
+        hud.rect(tr_x + tr_w - 4.5 * s, tr_y, 4.5 * s, 68.0 * s, [0.18, 0.62, 0.98, 1.0]);
+        hud.text_shadow(tr(zh, "TIME", "本圈"), tr_x + 10.0 * s, tr_y + 10.0 * s, 1.28 * s, [0.66, 0.76, 0.88, 0.95]);
+        hud.race_num_right(
+            0,
+            &format_lap_time(p.lap_time),
+            tr_x + tr_w - 12.0 * s,
+            tr_y + 6.0 * s,
+            19.0 * s,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        hud.text_shadow(tr(zh, "BEST", "最快"), tr_x + 10.0 * s, tr_y + 33.0 * s, 1.28 * s, [0.66, 0.76, 0.88, 0.95]);
+        let best_s = p
+            .best_lap
+            .map(format_lap_time)
+            .unwrap_or_else(|| "-:--.---".to_string());
+        hud.race_num_right(
+            0,
+            &best_s,
+            tr_x + tr_w - 12.0 * s,
+            tr_y + 30.0 * s,
+            16.5 * s,
+            [0.42, 0.94, 0.58, 1.0],
+        );
+        let meta = format!(
+            "{} | {} | {}",
+            cam_label(race, zh),
+            if st.auto_transmission { "AT" } else { "MT" },
+            if muted { tr(zh, "MUTE", "静音") } else { "SFX" }
+        );
+        hud.text_right(&meta, tr_x + tr_w - 12.0 * s, tr_y + 51.0 * s, 1.15 * s, [0.74, 0.82, 0.92, 0.9]);
+    }
 
-    // GT4 Signature Top-Right Track Minimap directly beneath the timer card.
-    let map_sz = 148.0 * s;
-    draw_minimap(hud, fw - map_sz - 18.0 * s, tr_y + 76.0 * s, map_sz, race);
+    // Top-Right Track Minimap directly beneath the timer cluster.
+    let map_sz = 144.0 * s;
+    let map_y = if auth_hud.is_some() { tr_y + 68.0 * s } else { tr_y + 76.0 * s };
+    draw_minimap(hud, fw - map_sz - 16.0 * s, map_y, map_sz, race, auth_hud);
     if let Some(track) = bgm_label {
         if !muted {
-            hud.text_right(track, fw - 20.0 * s, tr_y + 76.0 * s + map_sz + 4.0 * s, 1.1 * s, [0.80, 0.86, 0.94, 0.72]);
+            hud.text_right(track, fw - 20.0 * s, map_y + map_sz + 4.0 * s, 1.1 * s, [0.80, 0.86, 0.94, 0.72]);
         }
     }
 
@@ -731,210 +739,193 @@ pub fn draw_race_hud_ex(
         hud.text_center(tr(zh, "PIT IN", "准备进站"), fw * 0.5, py + 6.0 * s, 1.4 * s, [0.76, 0.94, 1.0, 1.0]);
     }
 
-    // === Bottom-Center Iconic GT4 Symmetrical Instrument Cluster ===
-    let cluster_w = if fw <= 700.0 { 472.0 * s } else { 520.0 * s };
-    let cluster_h = 98.0 * s;
-    let cl_x = (fw - cluster_w) * 0.5;
-    let cl_y = fh - cluster_h - 22.0 * s;
-    hud.rect(cl_x, cl_y, cluster_w, cluster_h, [0.02, 0.04, 0.08, 0.78]);
-    hud.rect(cl_x, cl_y, cluster_w, 2.5 * s, [0.88, 0.20, 0.20, 0.92]);
-    hud.rect_outline(cl_x, cl_y, cluster_w, cluster_h, 1.2, [0.34, 0.46, 0.64, 0.55]);
-
-    // Left pod: 4-tire temp/wear icons + fuel + TCS/ABS + surface + Speedometer (`race.fnt`).
-    let tire_x = cl_x + 12.0 * s;
-    let tire_y = cl_y + 10.0 * s;
-    let offsets = [(0.0, 0.0), (16.0, 0.0), (0.0, 22.0), (16.0, 22.0)];
-    for (c, &(ox, oy)) in offsets.iter().enumerate() {
-        let tc = st.tire_temp_c[c];
-        let col = if tc < 55.0 {
-            [0.34, 0.72, 1.0, 0.95]
-        } else if tc < 98.0 {
-            [0.32, 0.92, 0.48, 0.95]
-        } else if tc < 116.0 {
-            [1.0, 0.74, 0.18, 0.95]
-        } else {
-            [1.0, 0.24, 0.20, 0.98]
-        };
-        let tw = 11.0 * s;
-        let th = 16.0 * s;
-        let fill = if race.wear_fuel_enabled {
-            th * st.tire_wear[c].clamp(0.0, 1.0)
-        } else {
-            th
-        };
-        hud.rect(tire_x + ox * s, tire_y + oy * s, tw, th, [0.12, 0.16, 0.22, 0.92]);
-        hud.rect(tire_x + ox * s, tire_y + oy * s + (th - fill), tw, fill, col);
-    }
-    if race.wear_fuel_enabled {
-        let fx = tire_x + 34.0 * s;
-        let fh_b = 38.0 * s;
-        let ffill = fh_b * st.fuel.clamp(0.0, 1.0);
-        let fcol = if st.fuel < 0.18 { [1.0, 0.26, 0.20, 0.98] } else { [1.0, 0.78, 0.22, 0.95] };
-        hud.rect(fx, tire_y, 7.0 * s, fh_b, [0.12, 0.16, 0.22, 0.92]);
-        hud.rect(fx, tire_y + (fh_b - ffill), 7.0 * s, ffill, fcol);
-    }
-    let (surf_txt, surf_col) = match st.surface {
-        SurfaceKind::Asphalt => (tr(zh, "ASPHALT", "柏油"), [0.35, 0.84, 0.54, 0.95]),
-        SurfaceKind::Curb => (tr(zh, "CURB", "路肩"), [0.98, 0.74, 0.22, 0.95]),
-        SurfaceKind::Wet => (tr(zh, "WET", "湿地"), [0.36, 0.76, 0.98, 0.95]),
-        SurfaceKind::Dirt => (tr(zh, "DIRT", "砂石"), [0.84, 0.62, 0.36, 0.95]),
-        SurfaceKind::Snow => (tr(zh, "SNOW", "冰雪"), [0.82, 0.92, 1.00, 0.95]),
-        SurfaceKind::OffTrack => (tr(zh, "OFF", "草地"), [0.96, 0.38, 0.26, 0.95]),
-    };
-    hud.text_shadow(surf_txt, tire_x, cl_y + 56.0 * s, 1.15 * s, surf_col);
-    draw_assist_pill(hud, tire_x, cl_y + 73.0 * s, 36.0 * s, 17.0 * s, s * 0.85, "TCS", st.tcs_enabled, st.tcs_active);
-    draw_assist_pill(hud, tire_x + 40.0 * s, cl_y + 73.0 * s, 36.0 * s, 17.0 * s, s * 0.85, "ABS", st.abs_enabled, st.abs_active);
-
-    // Speedometer (left-center) with GT4 italic `race.fnt` numerals + segmented speed bar.
-    let spd_rx = cl_x + cluster_w * 0.41;
-    let kmh = st.speed_kmh().round() as i32;
-    let kmh_s = format!("{kmh}");
-    hud.race_num_right(1, &kmh_s, spd_rx, cl_y + 16.0 * s, 40.0 * s, [1.0, 1.0, 1.0, 1.0]);
-    hud.text_right("KM/H", spd_rx, cl_y + 60.0 * s, 1.2 * s, [0.66, 0.76, 0.88, 0.95]);
-    let sbar_w = 104.0 * s;
-    let sbar_x = spd_rx - sbar_w;
-    let sbar_y = cl_y + 78.0 * s;
-    let spd_frac = (kmh as f32 / 320.0).clamp(0.0, 1.0);
-    hud.rect(sbar_x, sbar_y, sbar_w, 7.0 * s, [0.12, 0.16, 0.24, 0.95]);
-    hud.rect(sbar_x, sbar_y, sbar_w * spd_frac, 7.0 * s, [0.24, 0.80, 1.0, 0.98]);
-
-    // Center pod: Iconic GT4 Crimson/Dark Gear Indicator Box (`race.fnt` face 5).
-    let gbox_w = 64.0 * s;
-    let gbox_h = 68.0 * s;
-    let gbox_x = cl_x + (cluster_w - gbox_w) * 0.5;
-    let gbox_y = cl_y + 10.0 * s;
-    let near_redline = st.rpm >= p.specs.redline_rpm * 0.96
-        && st.gear >= 1
-        && st.gear < p.specs.max_gear() as i8
-        && race.phase == RacePhase::Racing;
-    let shift_flash = near_redline && ((race.race_clock * 10.0) as u32) % 2 == 0;
-    hud.rect(
-        gbox_x,
-        gbox_y,
-        gbox_w,
-        gbox_h,
-        if shift_flash { [0.68, 0.12, 0.10, 0.96] } else { [0.08, 0.04, 0.06, 0.94] },
-    );
-    hud.rect_outline(
-        gbox_x,
-        gbox_y,
-        gbox_w,
-        gbox_h,
-        1.8,
-        if shift_flash { [1.0, 0.92, 0.32, 1.0] } else { [0.92, 0.22, 0.20, 0.92] },
-    );
-    hud.race_num_center(
-        5,
-        st.gear_label(),
-        gbox_x + gbox_w * 0.5,
-        gbox_y + 8.0 * s,
-        46.0 * s,
-        if shift_flash { [1.0, 0.98, 0.88, 1.0] } else { [1.0, 0.26, 0.22, 1.0] },
-    );
-    let gear_sub = if near_redline {
-        tr(zh, "SHIFT!", "升挡!")
-    } else if st.auto_transmission {
-        "AT"
+    // === Bottom-Center Instrument Cluster (authentic disc twin-pod gauges when loaded) ===
+    let cl_y = if let Some(rh) = auth_hud {
+        draw_authentic_gauge_cluster(hud, fw, fh, race, rh, zh)
     } else {
-        "MT"
-    };
-    hud.text_center(
-        gear_sub,
-        gbox_x + gbox_w * 0.5,
-        gbox_y + gbox_h + 4.0 * s,
-        1.15 * s,
-        if near_redline { [1.0, 0.36, 0.24, 1.0] } else { [0.76, 0.84, 0.94, 0.9] },
-    );
+        let cluster_w = if fw <= 700.0 { 472.0 * s } else { 520.0 * s };
+        let cluster_h = 98.0 * s;
+        let cl_x = (fw - cluster_w) * 0.5;
+        let cy_box = fh - cluster_h - 22.0 * s;
+        hud.rect(cl_x, cy_box, cluster_w, cluster_h, [0.02, 0.04, 0.08, 0.78]);
+        hud.rect(cl_x, cy_box, cluster_w, 2.5 * s, [0.88, 0.20, 0.20, 0.92]);
+        hud.rect_outline(cl_x, cy_box, cluster_w, cluster_h, 1.2, [0.34, 0.46, 0.64, 0.55]);
 
-    // Right pod: GT4 Tachometer arc + needle + RPM digits + Throttle/Brake/NOS vertical bars + G-dot.
-    let dial_r = 40.0 * s;
-    let cx = cl_x + cluster_w * 0.72;
-    let cy = cl_y + cluster_h * 0.54;
-    let a0 = std::f32::consts::PI * 0.75;
-    let span = std::f32::consts::PI * 1.50;
-    let max_rpm = p.specs.rev_limit_rpm.max(p.specs.redline_rpm).max(3000.0);
-    let red_t = (p.specs.redline_rpm / max_rpm).clamp(0.70, 0.96);
-    let rpm_t = (st.rpm / max_rpm).clamp(0.0, 1.0);
-    hud.circle(cx, cy, dial_r + 3.0 * s, 32, [0.03, 0.05, 0.09, 0.92]);
-    hud.arc_ring(cx, cy, dial_r - 9.0 * s, dial_r + 1.0 * s, a0, a0 + span, 28, [0.16, 0.20, 0.28, 0.95]);
-    hud.arc_ring(cx, cy, dial_r - 9.0 * s, dial_r + 1.0 * s, a0 + span * red_t, a0 + span, 10, [0.80, 0.14, 0.14, 0.92]);
-    let rpm_col = if st.rpm >= p.specs.redline_rpm * 0.96 {
-        [1.0, 0.22, 0.18, 1.0]
-    } else if rpm_t > 0.72 {
-        [1.0, 0.78, 0.20, 1.0]
-    } else {
-        [0.92, 0.96, 1.0, 0.98]
-    };
-    hud.arc_ring(cx, cy, dial_r - 8.5 * s, dial_r, a0, a0 + span * rpm_t, 24, rpm_col);
-    let tick_step = if max_rpm > 12_000.0 { 2000.0 } else { 1000.0 };
-    let tick_count = (max_rpm / tick_step).floor() as usize;
-    for k in 0..=tick_count {
-        let rpm = k as f32 * tick_step;
-        let ta = a0 + span * (rpm / max_rpm);
-        let is_red = rpm >= p.specs.redline_rpm * 0.99;
-        let (sa, ca) = ta.sin_cos();
-        hud.line(
-            cx + ca * (dial_r - 12.0 * s),
-            cy + sa * (dial_r - 12.0 * s),
-            cx + ca * (dial_r - 7.5 * s),
-            cy + sa * (dial_r - 7.5 * s),
-            1.4 * s,
-            if is_red { [1.0, 0.32, 0.26, 0.96] } else { [0.84, 0.90, 0.98, 0.85] },
+        let tire_x = cl_x + 12.0 * s;
+        let tire_y = cy_box + 10.0 * s;
+        let offsets = [(0.0, 0.0), (16.0, 0.0), (0.0, 22.0), (16.0, 22.0)];
+        for (c, &(ox, oy)) in offsets.iter().enumerate() {
+            let tc = st.tire_temp_c[c];
+            let col = if tc < 55.0 {
+                [0.34, 0.72, 1.0, 0.95]
+            } else if tc < 98.0 {
+                [0.32, 0.92, 0.48, 0.95]
+            } else if tc < 116.0 {
+                [1.0, 0.74, 0.18, 0.95]
+            } else {
+                [1.0, 0.24, 0.20, 0.98]
+            };
+            let tw = 11.0 * s;
+            let th = 16.0 * s;
+            let fill = if race.wear_fuel_enabled {
+                th * st.tire_wear[c].clamp(0.0, 1.0)
+            } else {
+                th
+            };
+            hud.rect(tire_x + ox * s, tire_y + oy * s, tw, th, [0.12, 0.16, 0.22, 0.92]);
+            hud.rect(tire_x + ox * s, tire_y + oy * s + (th - fill), tw, fill, col);
+        }
+        if race.wear_fuel_enabled {
+            let fx = tire_x + 34.0 * s;
+            let fh_b = 38.0 * s;
+            let ffill = fh_b * st.fuel.clamp(0.0, 1.0);
+            let fcol = if st.fuel < 0.18 { [1.0, 0.26, 0.20, 0.98] } else { [1.0, 0.78, 0.22, 0.95] };
+            hud.rect(fx, tire_y, 7.0 * s, fh_b, [0.12, 0.16, 0.22, 0.92]);
+            hud.rect(fx, tire_y + (fh_b - ffill), 7.0 * s, ffill, fcol);
+        }
+        let (surf_txt, surf_col) = match st.surface {
+            SurfaceKind::Asphalt => (tr(zh, "ASPHALT", "柏油"), [0.35, 0.84, 0.54, 0.95]),
+            SurfaceKind::Curb => (tr(zh, "CURB", "路肩"), [0.98, 0.74, 0.22, 0.95]),
+            SurfaceKind::Wet => (tr(zh, "WET", "湿地"), [0.36, 0.76, 0.98, 0.95]),
+            SurfaceKind::Dirt => (tr(zh, "DIRT", "砂石"), [0.84, 0.62, 0.36, 0.95]),
+            SurfaceKind::Snow => (tr(zh, "SNOW", "冰雪"), [0.82, 0.92, 1.00, 0.95]),
+            SurfaceKind::OffTrack => (tr(zh, "OFF", "草地"), [0.96, 0.38, 0.26, 0.95]),
+        };
+        hud.text_shadow(surf_txt, tire_x, cy_box + 56.0 * s, 1.15 * s, surf_col);
+        draw_assist_pill(hud, tire_x, cy_box + 73.0 * s, 36.0 * s, 17.0 * s, s * 0.85, "TCS", st.tcs_enabled, st.tcs_active);
+        draw_assist_pill(hud, tire_x + 40.0 * s, cy_box + 73.0 * s, 36.0 * s, 17.0 * s, s * 0.85, "ABS", st.abs_enabled, st.abs_active);
+
+        let spd_rx = cl_x + cluster_w * 0.41;
+        let kmh = st.speed_kmh().round() as i32;
+        let kmh_s = format!("{kmh}");
+        hud.race_num_right(1, &kmh_s, spd_rx, cy_box + 16.0 * s, 40.0 * s, [1.0, 1.0, 1.0, 1.0]);
+        hud.text_right("KM/H", spd_rx, cy_box + 60.0 * s, 1.2 * s, [0.66, 0.76, 0.88, 0.95]);
+        let sbar_w = 104.0 * s;
+        let sbar_x = spd_rx - sbar_w;
+        let sbar_y = cy_box + 78.0 * s;
+        let spd_frac = (kmh as f32 / 320.0).clamp(0.0, 1.0);
+        hud.rect(sbar_x, sbar_y, sbar_w, 7.0 * s, [0.12, 0.16, 0.24, 0.95]);
+        hud.rect(sbar_x, sbar_y, sbar_w * spd_frac, 7.0 * s, [0.24, 0.80, 1.0, 0.98]);
+
+        let gbox_w = 64.0 * s;
+        let gbox_h = 68.0 * s;
+        let gbox_x = cl_x + (cluster_w - gbox_w) * 0.5;
+        let gbox_y = cy_box + 10.0 * s;
+        let near_redline = st.rpm >= p.specs.redline_rpm * 0.96
+            && st.gear >= 1
+            && st.gear < p.specs.max_gear() as i8
+            && race.phase == RacePhase::Racing;
+        let shift_flash = near_redline && ((race.race_clock * 10.0) as u32) % 2 == 0;
+        hud.rect(
+            gbox_x,
+            gbox_y,
+            gbox_w,
+            gbox_h,
+            if shift_flash { [0.68, 0.12, 0.10, 0.96] } else { [0.08, 0.04, 0.06, 0.94] },
         );
-    }
-    let na = a0 + span * rpm_t;
-    hud.line(cx, cy, cx + na.cos() * (dial_r - 4.0 * s), cy + na.sin() * (dial_r - 4.0 * s), 2.2 * s, [1.0, 0.26, 0.18, 1.0]);
-    hud.circle(cx, cy, 4.5 * s, 12, [0.85, 0.88, 0.92, 0.95]);
-    hud.text_center(&format!("{:.0}", st.rpm), cx, cy + 16.0 * s, 1.1 * s, [0.88, 0.94, 1.0, 0.92]);
+        hud.rect_outline(
+            gbox_x,
+            gbox_y,
+            gbox_w,
+            gbox_h,
+            1.8,
+            if shift_flash { [1.0, 0.92, 0.32, 1.0] } else { [0.92, 0.22, 0.20, 0.92] },
+        );
+        hud.race_num_center(
+            5,
+            st.gear_label(),
+            gbox_x + gbox_w * 0.5,
+            gbox_y + 8.0 * s,
+            46.0 * s,
+            if shift_flash { [1.0, 0.98, 0.88, 1.0] } else { [1.0, 0.26, 0.22, 1.0] },
+        );
+        let gear_sub = if near_redline {
+            tr(zh, "SHIFT!", "升挡!")
+        } else if st.auto_transmission {
+            "AT"
+        } else {
+            "MT"
+        };
+        hud.text_center(
+            gear_sub,
+            gbox_x + gbox_w * 0.5,
+            gbox_y + gbox_h + 4.0 * s,
+            1.15 * s,
+            if near_redline { [1.0, 0.36, 0.24, 1.0] } else { [0.76, 0.84, 0.94, 0.9] },
+        );
 
-    // GT4 Vertical Brake (red), Throttle (cyan-white), Optional NOS (blue), + compact G-dot.
-    let bar_h = 74.0 * s;
-    let bar_w = 10.0 * s;
-    let bar_y = cl_y + 12.0 * s;
-    let brk_x = cx + dial_r + 14.0 * s;
-    let thr_x = brk_x + 14.0 * s;
-    hud.rect(brk_x, bar_y, bar_w, bar_h, [0.10, 0.14, 0.20, 0.92]);
-    let bh = if st.braking { bar_h * 0.92 } else { 0.0 };
-    hud.rect(brk_x + 1.0, bar_y + bar_h - bh, bar_w - 2.0, bh, [0.98, 0.22, 0.18, 0.98]);
-    hud.rect(thr_x, bar_y, bar_w, bar_h, [0.10, 0.14, 0.20, 0.92]);
-    let th = bar_h * st.throttle_applied.clamp(0.0, 1.0);
-    hud.rect(thr_x + 1.0, bar_y + bar_h - th, bar_w - 2.0, th, [0.36, 0.92, 0.54, 0.98]);
-    if p.specs.nos_boost_n > 1.0 {
-        let nx = thr_x + 14.0 * s;
-        hud.rect(nx, bar_y, 8.0 * s, bar_h, [0.10, 0.14, 0.20, 0.92]);
-        let nh = bar_h * st.nos_remaining.clamp(0.0, 1.0);
-        let nc = if st.nos_active { [0.54, 0.98, 1.0, 1.0] } else { [0.18, 0.64, 0.98, 0.94] };
-        hud.rect(nx + 1.0, bar_y + bar_h - nh, 6.0 * s, nh, nc);
-    }
-    let gr = 17.0 * s;
-    let gx = cl_x + cluster_w - gr - 10.0 * s;
-    let gy = cl_y + cluster_h * 0.5;
-    if gx - gr > thr_x + 14.0 * s {
-        hud.circle(gx, gy, gr, 18, [0.05, 0.08, 0.14, 0.85]);
-        hud.arc_ring(gx, gy, gr - 1.0, gr, 0.0, std::f32::consts::TAU, 18, [0.36, 0.50, 0.68, 0.60]);
-        hud.line(gx - gr, gy, gx + gr, gy, 1.0, [0.36, 0.50, 0.68, 0.35]);
-        hud.line(gx, gy - gr, gx, gy + gr, 1.0, [0.36, 0.50, 0.68, 0.35]);
-        let gdx = (st.g_lat / 1.5).clamp(-1.0, 1.0) * (gr - 3.0 * s);
-        let gdy = (-st.g_long / 1.5).clamp(-1.0, 1.0) * (gr - 3.0 * s);
-        hud.circle(gx + gdx, gy + gdy, 3.2 * s, 10, [1.0, 0.78, 0.22, 0.96]);
-    }
+        let dial_r = 40.0 * s;
+        let cx = cl_x + cluster_w * 0.72;
+        let cy = cy_box + cluster_h * 0.54;
+        let a0 = std::f32::consts::PI * 0.75;
+        let span = std::f32::consts::PI * 1.50;
+        let max_rpm = p.specs.rev_limit_rpm.max(p.specs.redline_rpm).max(3000.0);
+        let red_t = (p.specs.redline_rpm / max_rpm).clamp(0.70, 0.96);
+        let rpm_t = (st.rpm / max_rpm).clamp(0.0, 1.0);
+        hud.circle(cx, cy, dial_r + 3.0 * s, 32, [0.03, 0.05, 0.09, 0.92]);
+        hud.arc_ring(cx, cy, dial_r - 9.0 * s, dial_r + 1.0 * s, a0, a0 + span, 28, [0.16, 0.20, 0.28, 0.95]);
+        hud.arc_ring(cx, cy, dial_r - 9.0 * s, dial_r + 1.0 * s, a0 + span * red_t, a0 + span, 10, [0.80, 0.14, 0.14, 0.92]);
+        let rpm_col = if st.rpm >= p.specs.redline_rpm * 0.96 {
+            [1.0, 0.22, 0.18, 1.0]
+        } else if rpm_t > 0.72 {
+            [1.0, 0.78, 0.20, 1.0]
+        } else {
+            [0.92, 0.96, 1.0, 0.98]
+        };
+        hud.arc_ring(cx, cy, dial_r - 8.5 * s, dial_r, a0, a0 + span * rpm_t, 24, rpm_col);
+        let na = a0 + span * rpm_t;
+        hud.line(cx, cy, cx + na.cos() * (dial_r - 4.0 * s), cy + na.sin() * (dial_r - 4.0 * s), 2.2 * s, [1.0, 0.26, 0.18, 1.0]);
+        hud.circle(cx, cy, 4.5 * s, 12, [0.85, 0.88, 0.92, 0.95]);
+        hud.text_center(&format!("{:.0}", st.rpm), cx, cy + 16.0 * s, 1.1 * s, [0.88, 0.94, 1.0, 0.92]);
 
-    // Subtle bottom bar controls legend below the cluster.
-    let hint_raw = tr(
-        zh,
-        "WASD: DRIVE  SPACE: DRIFT  C: CAM  V: REAR  F: PIT  ESC: PAUSE",
-        "A/R2: 油门  X/L2: 刹车  Y: 视角  SELECT: 后视  START: 暂停",
-    );
-    let hint_fit = hud.truncate_text(hint_raw, 1.12 * s, fw - 24.0 * s);
-    hud.text_center(&hint_fit, fw * 0.5, fh - 16.0 * s, 1.12 * s, [0.80, 0.86, 0.94, 0.80]);
+        let bar_h = 74.0 * s;
+        let bar_w = 10.0 * s;
+        let bar_y = cy_box + 12.0 * s;
+        let brk_x = cx + dial_r + 14.0 * s;
+        let thr_x = brk_x + 14.0 * s;
+        hud.rect(brk_x, bar_y, bar_w, bar_h, [0.10, 0.14, 0.20, 0.92]);
+        let bh = if st.braking { bar_h * 0.92 } else { 0.0 };
+        hud.rect(brk_x + 1.0, bar_y + bar_h - bh, bar_w - 2.0, bh, [0.98, 0.22, 0.18, 0.98]);
+        hud.rect(thr_x, bar_y, bar_w, bar_h, [0.10, 0.14, 0.20, 0.92]);
+        let th = bar_h * st.throttle_applied.clamp(0.0, 1.0);
+        hud.rect(thr_x + 1.0, bar_y + bar_h - th, bar_w - 2.0, th, [0.36, 0.92, 0.54, 0.98]);
+        if p.specs.nos_boost_n > 1.0 {
+            let nx = thr_x + 14.0 * s;
+            hud.rect(nx, bar_y, 8.0 * s, bar_h, [0.10, 0.14, 0.20, 0.92]);
+            let nh = bar_h * st.nos_remaining.clamp(0.0, 1.0);
+            let nc = if st.nos_active { [0.54, 0.98, 1.0, 1.0] } else { [0.18, 0.64, 0.98, 0.94] };
+            hud.rect(nx + 1.0, bar_y + bar_h - nh, 6.0 * s, nh, nc);
+        }
+        let gr = 17.0 * s;
+        let gx = cl_x + cluster_w - gr - 10.0 * s;
+        let gy = cy_box + cluster_h * 0.5;
+        if gx - gr > thr_x + 14.0 * s {
+            hud.circle(gx, gy, gr, 18, [0.05, 0.08, 0.14, 0.85]);
+            hud.arc_ring(gx, gy, gr - 1.0, gr, 0.0, std::f32::consts::TAU, 18, [0.36, 0.50, 0.68, 0.60]);
+            let gdx = (st.g_lat / 1.5).clamp(-1.0, 1.0) * (gr - 3.0 * s);
+            let gdy = (-st.g_long / 1.5).clamp(-1.0, 1.0) * (gr - 3.0 * s);
+            hud.circle(gx + gdx, gy + gdy, 3.2 * s, 10, [1.0, 0.78, 0.22, 0.96]);
+        }
+        cy_box
+    };
+
+    if auth_hud.is_none() {
+        let hint_raw = tr(
+            zh,
+            "WASD: DRIVE  SPACE: DRIFT  C: CAM  V: REAR  F: PIT  ESC: PAUSE",
+            "A/R2: 油门  X/L2: 刹车  Y: 视角  SELECT: 后视  START: 暂停",
+        );
+        let hint_fit = hud.truncate_text(hint_raw, 1.12 * s, fw - 24.0 * s);
+        hud.text_center(&hint_fit, fw * 0.5, fh - 16.0 * s, 1.12 * s, [0.80, 0.86, 0.94, 0.80]);
+    }
 
     // Center: countdown lights / GO! / lap banner / wrong way.
     if race.phase == RacePhase::Countdown {
         let ci = race.countdown.ceil() as i32;
         let lx = fw * 0.5;
         let ly = fh * 0.26;
-        hud.rect(lx - 96.0 * s, ly - 32.0 * s, 192.0 * s, 64.0 * s, [0.04, 0.05, 0.08, 0.90]);
-        hud.rect_outline(lx - 96.0 * s, ly - 32.0 * s, 192.0 * s, 64.0 * s, 2.0 * s, [0.22, 0.56, 0.96, 0.75]);
+        hud.rect(lx - 96.0 * s, ly - 32.0 * s, 192.0 * s, 64.0 * s, [0.05, 0.05, 0.07, 0.84]);
+        hud.rect_outline(lx - 96.0 * s, ly - 32.0 * s, 192.0 * s, 64.0 * s, 1.6 * s, [0.74, 0.76, 0.80, 0.72]);
         for i in 0..3 {
             let lcx = lx + (i as f32 - 1.0) * 56.0 * s;
             let lit = (3 - i) >= ci;
@@ -955,9 +946,9 @@ pub fn draw_race_hud_ex(
             let gh = 68.0 * s;
             let gx = 18.0 * s;
             let gy = (cl_y - gh - 14.0 * s).max(110.0 * s);
-            hud.rect(gx, gy, gw, gh, [0.03, 0.06, 0.12, 0.86]);
-            hud.rect(gx, gy, 5.0 * s, gh, [0.98, 0.72, 0.16, 1.0]);
-            hud.rect_outline(gx, gy, gw, gh, 1.3, [0.32, 0.58, 0.92, 0.72]);
+            hud.rect(gx, gy, gw, gh, [0.05, 0.05, 0.07, 0.78]);
+            hud.rect(gx, gy, 4.0 * s, gh, [0.92, 0.68, 0.14, 1.0]);
+            hud.rect_outline(gx, gy, gw, gh, 1.1, [0.74, 0.76, 0.80, 0.58]);
             let hdr = if zh {
                 format!("发车格  P{}/{}  ·  {} 圈", p.rank, race.racers.len().max(1), race.total_laps)
             } else {
@@ -1003,8 +994,15 @@ pub fn draw_race_hud_ex(
     }
 
     if p.wrong_way && race.phase == RacePhase::Racing {
-        hud.rect(fw * 0.5 - 150.0 * s, fh * 0.16, 300.0 * s, 44.0 * s, [0.76, 0.10, 0.10, 0.88]);
-        hud.text_center(tr(zh, "WRONG WAY!", "逆行!"), fw * 0.5, fh * 0.16 + 11.0 * s, 3.0 * s, [1.0, 1.0, 1.0, 1.0]);
+        if let Some(ww) = auth_hud.and_then(|a| a.wrongway) {
+            let sz = 58.0 * s;
+            let pulse = 0.65 + 0.35 * (race.race_clock * 9.0).sin().abs();
+            hud.sprite(ww.tex, fw * 0.5 - sz * 0.5, fh * 0.14, sz, sz, 0.0, 0.0, 1.0, 1.0, [1.0, 1.0, 1.0, pulse]);
+            hud.text_center(tr(zh, "WRONG WAY!", "逆行!"), fw * 0.5, fh * 0.14 + sz + 4.0 * s, 2.2 * s, [1.0, 0.32, 0.24, pulse]);
+        } else {
+            hud.rect(fw * 0.5 - 150.0 * s, fh * 0.16, 300.0 * s, 44.0 * s, [0.76, 0.10, 0.10, 0.88]);
+            hud.text_center(tr(zh, "WRONG WAY!", "逆行!"), fw * 0.5, fh * 0.16 + 11.0 * s, 3.0 * s, [1.0, 1.0, 1.0, 1.0]);
+        }
     }
 
     // Interactive GT4 Pit Stop Strategy Popup (tire compound + fuel top-up).
@@ -1247,7 +1245,14 @@ pub fn draw_perf_overlay(hud: &mut Hud2D, w: i32, h: i32, p: &PerfOverlay<'_>) {
     hud.text_shadow(&line, bx + pad, by + 6.0 * s, ts, fps_col);
 }
 
-fn draw_minimap(hud: &mut Hud2D, x: f32, y: f32, size: f32, race: &RaceSession) {
+fn draw_minimap(
+    hud: &mut Hud2D,
+    x: f32,
+    y: f32,
+    size: f32,
+    race: &RaceSession,
+    art: Option<&RaceHudArt>,
+) {
     let ribbon = &race.runway.ribbon;
     if ribbon.len() < 2 {
         return;
@@ -1271,16 +1276,18 @@ fn draw_minimap(hud: &mut Hud2D, x: f32, y: f32, size: f32, race: &RaceSession) 
         (ox + (wx - min_x) / span * inner, oz + (wz - min_z) / span * inner)
     };
 
-    hud.rect(x, y, size, size, [0.03, 0.05, 0.09, 0.56]);
-    hud.rect_outline(x, y, size, size, 1.0, [0.30, 0.44, 0.64, 0.45]);
+    if art.is_none() {
+        hud.rect(x, y, size, size, [0.03, 0.05, 0.09, 0.56]);
+        hud.rect_outline(x, y, size, size, 1.0, [0.30, 0.44, 0.64, 0.45]);
+    }
 
     let n = ribbon.len();
     let segs = if race.runway.is_circuit { n } else { n - 1 };
     for i in 0..segs {
         let a = map_pt(ribbon[i].center[0], ribbon[i].center[2]);
         let b = map_pt(ribbon[(i + 1) % n].center[0], ribbon[(i + 1) % n].center[2]);
-        hud.line(a.0, a.1, b.0, b.1, 6.0, [0.0, 0.0, 0.0, 0.55]);
-        hud.line(a.0, a.1, b.0, b.1, 3.2, [0.76, 0.80, 0.86, 0.88]);
+        hud.line(a.0, a.1, b.0, b.1, 5.2, [0.0, 0.0, 0.0, 0.52]);
+        hud.line(a.0, a.1, b.0, b.1, 2.8, [0.92, 0.94, 0.98, 0.88]);
     }
     let ms = (size / 145.0).clamp(0.72, 1.15);
     // Perpendicular start/finish line tick at ribbon[0].
@@ -1297,35 +1304,46 @@ fn draw_minimap(hud: &mut Hud2D, x: f32, y: f32, size: f32, race: &RaceSession) 
             continue;
         }
         let pt = map_pt(r.state.pos[0], r.state.pos[2]);
-        hud.circle(pt.0, pt.1, 3.6 * ms, 12, [0.22, 0.78, 1.0, 0.96]);
+        if let Some(rv) = art.and_then(|a| a.point_rival) {
+            let rw = rv.w as f32 * 0.72 * ms;
+            let rh = rv.h as f32 * 0.72 * ms;
+            hud.sprite(rv.tex, pt.0 - rw * 0.5, pt.1 - rh * 0.5, rw, rh, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
+        } else {
+            hud.circle(pt.0, pt.1, 3.6 * ms, 12, [0.22, 0.78, 1.0, 0.96]);
+        }
     }
-    // Heading-oriented player chevron arrow.
     let p = race.player();
     let pp = map_pt(p.state.pos[0], p.state.pos[2]);
-    let pf = p.state.forward();
-    let pfl = (pf[0] * pf[0] + pf[2] * pf[2]).sqrt().max(1e-4);
-    let fx = pf[0] / pfl;
-    let fz = pf[2] / pfl;
-    let rx = -fz;
-    let rz = fx;
-    hud.tri(
-        pp.0 + fx * 8.6 * ms,
-        pp.1 + fz * 8.6 * ms,
-        pp.0 - fx * 5.0 * ms + rx * 5.6 * ms,
-        pp.1 - fz * 5.0 * ms + rz * 5.6 * ms,
-        pp.0 - fx * 5.0 * ms - rx * 5.6 * ms,
-        pp.1 - fz * 5.0 * ms - rz * 5.6 * ms,
-        [1.0, 1.0, 1.0, 1.0],
-    );
-    hud.tri(
-        pp.0 + fx * 6.0 * ms,
-        pp.1 + fz * 6.0 * ms,
-        pp.0 - fx * 3.4 * ms + rx * 3.6 * ms,
-        pp.1 - fz * 3.4 * ms + rz * 3.6 * ms,
-        pp.0 - fx * 3.4 * ms - rx * 3.6 * ms,
-        pp.1 - fz * 3.4 * ms - rz * 3.6 * ms,
-        [1.0, 0.22, 0.18, 1.0],
-    );
+    if let Some(pl) = art.and_then(|a| a.point_player) {
+        let pw = pl.w as f32 * 0.75 * ms;
+        let ph = pl.h as f32 * 0.75 * ms;
+        hud.sprite(pl.tex, pp.0 - pw * 0.5, pp.1 - ph * 0.5, pw, ph, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
+    } else {
+        let pf = p.state.forward();
+        let pfl = (pf[0] * pf[0] + pf[2] * pf[2]).sqrt().max(1e-4);
+        let fx = pf[0] / pfl;
+        let fz = pf[2] / pfl;
+        let rx = -fz;
+        let rz = fx;
+        hud.tri(
+            pp.0 + fx * 8.6 * ms,
+            pp.1 + fz * 8.6 * ms,
+            pp.0 - fx * 5.0 * ms + rx * 5.6 * ms,
+            pp.1 - fz * 5.0 * ms + rz * 5.6 * ms,
+            pp.0 - fx * 5.0 * ms - rx * 5.6 * ms,
+            pp.1 - fz * 5.0 * ms - rz * 5.6 * ms,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        hud.tri(
+            pp.0 + fx * 6.0 * ms,
+            pp.1 + fz * 6.0 * ms,
+            pp.0 - fx * 3.4 * ms + rx * 3.6 * ms,
+            pp.1 - fz * 3.4 * ms + rz * 3.6 * ms,
+            pp.0 - fx * 3.4 * ms - rx * 3.6 * ms,
+            pp.1 - fz * 3.4 * ms - rz * 3.6 * ms,
+            [1.0, 0.22, 0.18, 1.0],
+        );
+    }
 }
 
 /// Interactive GT4-style Pit Strategy Popup overlay (tire compound & fuel top-up selector).
@@ -1450,7 +1468,7 @@ fn draw_pit_menu_overlay(
     );
 }
 
-/// Minimal broadcast-style replay playback transport overlay.
+/// Minimal broadcast-style replay playback transport overlay with authentic disc watermarks.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_replay_hud(
     hud: &mut Hud2D,
@@ -1467,21 +1485,38 @@ pub fn draw_replay_hud(
     paused: bool,
     status: Option<&str>,
     zh: bool,
+    art: Option<&RaceHudArt>,
 ) {
     let fw = w as f32;
     let fh = h as f32;
     let s = (fh / 720.0).clamp(0.60, 1.5);
+    let ui_s = (fh / 480.0).clamp(0.85, 2.2);
 
-    hud.rect(20.0 * s, 18.0 * s, 290.0 * s, 54.0 * s, [0.04, 0.06, 0.11, 0.78]);
-    hud.rect(20.0 * s, 18.0 * s, 5.0 * s, 54.0 * s, [0.96, 0.24, 0.22, 0.96]);
-    let tag = format!("{}  |  {cam_label}", tr(zh, "REPLAY", "回放"));
-    hud.text_shadow(&tag, 34.0 * s, 25.0 * s, 1.55 * s, [1.0, 0.88, 0.34, 1.0]);
-    let sub = hud.truncate_text(
-        &format!("[{}/{}] {} — {}", car_idx + 1, car_count.max(1), car_name, course_name),
-        1.3 * s,
-        266.0 * s,
-    );
-    hud.text_shadow(&sub, 34.0 * s, 48.0 * s, 1.3 * s, [0.88, 0.92, 0.98, 0.95]);
+    if let Some(rp) = art.and_then(|a| a.replay_badge) {
+        hud.sprite(rp.tex, 16.0 * ui_s, 14.0 * ui_s, rp.w as f32 * 0.78 * ui_s, rp.h as f32 * 0.78 * ui_s, 0.0, 0.0, 1.0, 1.0, [1.0, 1.0, 1.0, 0.94]);
+        let sub = hud.truncate_text(
+            &format!("[{}/{}] {}  ·  {} ({cam_label})", car_idx + 1, car_count.max(1), car_name, course_name),
+            1.22 * s,
+            fw * 0.56,
+        );
+        hud.text_shadow(&sub, 18.0 * ui_s, 42.0 * ui_s, 1.22 * s, [0.92, 0.95, 1.0, 0.94]);
+    } else {
+        hud.rect(20.0 * s, 18.0 * s, 290.0 * s, 54.0 * s, [0.04, 0.06, 0.11, 0.78]);
+        hud.rect(20.0 * s, 18.0 * s, 5.0 * s, 54.0 * s, [0.96, 0.24, 0.22, 0.96]);
+        let tag = format!("{}  |  {cam_label}", tr(zh, "REPLAY", "回放"));
+        hud.text_shadow(&tag, 34.0 * s, 25.0 * s, 1.55 * s, [1.0, 0.88, 0.34, 1.0]);
+        let sub = hud.truncate_text(
+            &format!("[{}/{}] {} — {}", car_idx + 1, car_count.max(1), car_name, course_name),
+            1.3 * s,
+            266.0 * s,
+        );
+        hud.text_shadow(&sub, 34.0 * s, 48.0 * s, 1.3 * s, [0.88, 0.92, 0.98, 0.95]);
+    }
+    if let Some(lg) = art.and_then(|a| a.logo_mini) {
+        let lw = lg.w as f32 * 0.62 * ui_s;
+        let lh = lg.h as f32 * 0.62 * ui_s;
+        hud.sprite(lg.tex, fw - lw - 16.0 * ui_s, 12.0 * ui_s, lw, lh, 0.0, 0.0, 1.0, 1.0, [1.0, 1.0, 1.0, 0.85]);
+    }
 
     if let Some(msg) = status {
         hud.text_center(msg, fw * 0.5, 28.0 * s, 1.6 * s, [0.38, 0.96, 0.58, 1.0]);

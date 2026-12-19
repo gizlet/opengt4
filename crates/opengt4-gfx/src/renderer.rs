@@ -163,6 +163,12 @@ pub struct CarRender {
     pub reversing: bool,
     /// Exhaust afterfire flame intensity (`0.0..=1.0`).
     pub afterfire: f32,
+    /// Thermal brake rotor glow (`0.0..=1.0`) persisting through turn-in and cooling with airflow.
+    pub brake_heat: f32,
+    /// True for the player's hero vehicle (keeps crisp LOD0 + clear-coat EnvMap on handhelds).
+    pub is_hero: bool,
+    /// Non-zero phase (`> 0.0`) activates a flashing rooftop amber/blue Pace Car strobe bar.
+    pub pace_strobe: f32,
     /// When `true`, renders the vehicle as a translucent Time Trial ghost car.
     pub ghost: bool,
     /// When `true`, draws the uploaded `character/driver.mdl` seated in the cockpit.
@@ -303,7 +309,7 @@ struct Pipelines {
     car_fast_opaque_2s: PipelineId,
     mesh_wire: PipelineId,
     white_tex: TextureId,
-    env_maps: [TextureId; 5],
+    env_maps: [TextureId; 7],
 }
 
 #[derive(Clone, Copy)]
@@ -318,6 +324,8 @@ pub struct EnvironmentStyle {
     pub shadow_floor: f32,
     pub cloud_amount: f32,
     pub sun_intensity: f32,
+    /// True on snow/ice alpine circuits (activates snowpack automotive clear-coat EnvMap).
+    pub is_snow: bool,
 }
 
 impl Default for EnvironmentStyle {
@@ -333,6 +341,7 @@ impl Default for EnvironmentStyle {
             shadow_floor: 0.032,
             cloud_amount: 0.50,
             sun_intensity: 0.95,
+            is_snow: false,
         }
     }
 }
@@ -357,6 +366,8 @@ impl EnvironmentStyle {
         let dif_lum =
             env.sun_diffuse[0] * 0.299 + env.sun_diffuse[1] * 0.587 + env.sun_diffuse[2] * 0.114;
 
+        let low_cn = course_name.to_ascii_lowercase();
+        let is_snow = low_cn.contains("snow") || low_cn.contains("ice") || low_cn.contains("chamonix");
         // Night / tunnel circuits (zero sun vector or very dark diffuse + fog).
         if sun_len < 0.2 || (dif_lum < 0.45 && fog_lum < 0.25) {
             let fc = [
@@ -375,6 +386,7 @@ impl EnvironmentStyle {
                 shadow_floor: 0.008,
                 cloud_amount: 0.0,
                 sun_intensity: 0.0,
+                is_snow,
             };
         }
 
@@ -397,11 +409,12 @@ impl EnvironmentStyle {
                 shadow_floor: 0.018,
                 cloud_amount: 0.45,
                 sun_intensity: 1.0,
+                is_snow,
             };
         }
 
         // Overcast / wet-weather circuits.
-        if course_name.to_ascii_lowercase().contains("wet") {
+        if low_cn.contains("wet") {
             let sun = normalize([env.sun_dir[0], env.sun_dir[1].max(0.32), env.sun_dir[2]]);
             return Self {
                 sun_dir: sun,
@@ -414,6 +427,7 @@ impl EnvironmentStyle {
                 shadow_floor: 0.025,
                 cloud_amount: 0.90,
                 sun_intensity: 0.0,
+                is_snow,
             };
         }
 
@@ -442,6 +456,7 @@ impl EnvironmentStyle {
             shadow_floor: 0.032,
             cloud_amount: if misty { 0.62 } else { 0.50 },
             sun_intensity: if misty { 0.80 } else { 0.95 },
+            is_snow,
         }
     }
 }
@@ -734,6 +749,8 @@ impl Renderer {
             upload_env_map_texture(&mut gpu, 2),
             upload_env_map_texture(&mut gpu, 3),
             upload_env_map_texture(&mut gpu, 4),
+            upload_env_map_texture(&mut gpu, 5),
+            upload_env_map_texture(&mut gpu, 6),
         ];
 
         let hud = Hud2D::new(&mut gpu, font_cfg)?;
@@ -1672,7 +1689,8 @@ impl Renderer {
                 continue;
             }
             let near_lamps = is_showroom || dist_sq <= 90.0 * 90.0;
-            if (!inst.braking && !inst.reversing && inst.afterfire <= 0.01 && !low_light) || !near_lamps {
+            let rotor_heat = inst.brake_heat.max(if inst.braking { 0.38 } else { 0.0 });
+            if (!inst.braking && !inst.reversing && inst.afterfire <= 0.01 && rotor_heat <= 0.18 && inst.pace_strobe <= 0.0 && !low_light) || !near_lamps {
                 continue;
             }
             let gpu = self.cars[inst.handle.0].as_ref().unwrap();
@@ -1736,25 +1754,6 @@ impl Renderer {
                 ) {
                     brake_quads += 1;
                 }
-                // Glowing cherry-red front brake rotors tucked inside front wheels under braking.
-                if !is_showroom && dist_sq <= 38.0 * 38.0 {
-                    let wp = gpu.wheels;
-                    let r_rot = (wp.radius_front * 0.46).clamp(0.12, 0.22);
-                    for &s_dir in &[-1.0f32, 1.0f32] {
-                        let rx = s_dir * (wp.half_track - 0.02);
-                        let ry = wp.radius_front;
-                        let rz = wp.front_z;
-                        if push_quad(
-                            m.transform_point([rx, ry - r_rot, rz - r_rot]),
-                            m.transform_point([rx, ry - r_rot, rz + r_rot]),
-                            m.transform_point([rx, ry + r_rot, rz + r_rot]),
-                            m.transform_point([rx, ry + r_rot, rz - r_rot]),
-                            [1.95, 0.42, 0.08, 0.72],
-                        ) {
-                            brake_quads += 1;
-                        }
-                    }
-                }
             } else if low_light {
                 let run_a = match env.sky_mode {
                     2 => 0.48,
@@ -1783,6 +1782,70 @@ impl Renderer {
                         ) {
                             brake_quads += 1;
                         }
+                    }
+                }
+            }
+
+            // Persistent thermal brake rotor glow (front cherry-orange discs + rear glow when super-hot).
+            if !is_showroom && rotor_heat > 0.18 && dist_sq <= 40.0 * 40.0 {
+                let wp = gpu.wheels;
+                let h = ((rotor_heat - 0.18) / 0.82).clamp(0.0, 1.0);
+                let col_f = [1.45 + 0.65 * h, 0.18 + 0.56 * h * h, 0.04 + 0.10 * h * h, 0.35 + 0.52 * h];
+                let r_rot = (wp.radius_front * 0.48).clamp(0.12, 0.23);
+                for &s_dir in &[-1.0f32, 1.0f32] {
+                    let rx = s_dir * (wp.half_track - 0.015);
+                    let ry = wp.radius_front;
+                    let rz = wp.front_z;
+                    if push_quad(
+                        m.transform_point([rx, ry - r_rot, rz - r_rot]),
+                        m.transform_point([rx, ry - r_rot, rz + r_rot]),
+                        m.transform_point([rx, ry + r_rot, rz + r_rot]),
+                        m.transform_point([rx, ry + r_rot, rz - r_rot]),
+                        col_f,
+                    ) {
+                        brake_quads += 1;
+                    }
+                }
+                if h > 0.45 {
+                    let hr = ((h - 0.45) / 0.55).clamp(0.0, 1.0);
+                    let col_r = [1.35 + 0.45 * hr, 0.14 + 0.34 * hr, 0.04, 0.28 + 0.36 * hr];
+                    let r_rr = (wp.radius_rear * 0.42).clamp(0.11, 0.20);
+                    for &s_dir in &[-1.0f32, 1.0f32] {
+                        let rx = s_dir * (wp.half_track - 0.015);
+                        let ry = wp.radius_rear;
+                        let rz = wp.rear_z;
+                        if push_quad(
+                            m.transform_point([rx, ry - r_rr, rz - r_rr]),
+                            m.transform_point([rx, ry - r_rr, rz + r_rr]),
+                            m.transform_point([rx, ry + r_rr, rz + r_rr]),
+                            m.transform_point([rx, ry + r_rr, rz - r_rr]),
+                            col_r,
+                        ) {
+                            brake_quads += 1;
+                        }
+                    }
+                }
+            }
+
+            // Pace Car rooftop flashing amber/blue strobe lightbar (License Pace-Car tests).
+            if inst.pace_strobe > 0.0 && dist_sq <= 110.0 * 110.0 {
+                let roof_y = gpu.body_min_y + body_lift + gpu.body_size[1] + 0.08;
+                let roof_z = gpu.rear_z_edge - gpu.body_size[2] * 0.48;
+                let alt = (inst.pace_strobe * 9.0).sin() >= 0.0;
+                let (c_l, c_r) = if alt {
+                    ([2.0, 1.25, 0.12, 0.96], [0.22, 0.68, 2.0, 0.36])
+                } else {
+                    ([2.0, 1.25, 0.12, 0.36], [0.22, 0.68, 2.0, 0.96])
+                };
+                for &(sx, col) in &[(-0.34f32, c_l), (0.34f32, c_r)] {
+                    if push_quad(
+                        m.transform_point([sx - 0.22, roof_y - 0.09, roof_z]),
+                        m.transform_point([sx + 0.22, roof_y - 0.09, roof_z]),
+                        m.transform_point([sx + 0.22, roof_y + 0.12, roof_z]),
+                        m.transform_point([sx - 0.22, roof_y + 0.12, roof_z]),
+                        col,
+                    ) {
+                        brake_quads += 1;
                     }
                 }
             }
@@ -1864,32 +1927,37 @@ impl Renderer {
                 }
                 let sm = inst.shadow_matrix;
                 let (near_col, far_col) = if env.sky_mode == 2 || tf > 0.35 {
-                    let boost = if env.sky_mode == 2 { 1.0 } else { (0.55 + tf * 0.55).min(1.05) };
+                    let boost = if env.sky_mode == 2 { 1.0 } else { (0.58 + tf * 0.55).min(1.08) };
                     (
-                        [1.18 * boost, 1.10 * boost, 0.90 * boost, 0.42 * boost],
-                        Some([0.88 * boost, 0.82 * boost, 0.68 * boost, 0.22 * boost]),
+                        [1.24 * boost, 1.18 * boost, 0.96 * boost, 0.46 * boost],
+                        Some([0.92 * boost, 0.88 * boost, 0.74 * boost, 0.24 * boost]),
                     )
                 } else if env.sky_mode == 1 {
-                    ([1.00, 0.92, 0.78, 0.18], Some([0.80, 0.74, 0.62, 0.09]))
+                    ([1.02, 0.94, 0.80, 0.20], Some([0.82, 0.76, 0.64, 0.10]))
                 } else {
-                    let k = (0.14 + tf * 0.45).min(0.42);
-                    ([1.05, 1.00, 0.88, k], None)
+                    let k = (0.14 + tf * 0.46).min(0.44);
+                    ([1.08, 1.02, 0.90, k], None)
                 };
-                if push_quad(
-                    sm.transform_point([-1.05, 0.045, front_z + 0.1]),
-                    sm.transform_point([1.05, 0.045, front_z + 0.1]),
-                    sm.transform_point([2.60, 0.045, front_z - 10.5]),
-                    sm.transform_point([-2.60, 0.045, front_z - 10.5]),
-                    near_col,
-                ) {
-                    brake_quads += 1;
+                // Dual asymmetric xenon beam cones that gently pivot into turns with `steer_rad`.
+                let bend_near = (-inst.steer_rad * 2.4).clamp(-1.4, 1.4);
+                let bend_far = (-inst.steer_rad * 6.8).clamp(-3.8, 3.8);
+                for &side in &[-hl_x, hl_x] {
+                    if push_quad(
+                        sm.transform_point([side - 0.32, 0.046, front_z + 0.1]),
+                        sm.transform_point([side + 0.32, 0.046, front_z + 0.1]),
+                        sm.transform_point([side + 1.55 + bend_near, 0.046, front_z - 12.5]),
+                        sm.transform_point([side - 1.55 + bend_near, 0.046, front_z - 12.5]),
+                        near_col,
+                    ) {
+                        brake_quads += 1;
+                    }
                 }
                 if let Some(fc) = far_col {
                     if push_quad(
-                        sm.transform_point([-1.90, 0.04, front_z - 3.5]),
-                        sm.transform_point([1.90, 0.04, front_z - 3.5]),
-                        sm.transform_point([5.40, 0.04, front_z - 25.0]),
-                        sm.transform_point([-5.40, 0.04, front_z - 25.0]),
+                        sm.transform_point([-1.95 + bend_near * 0.4, 0.041, front_z - 4.0]),
+                        sm.transform_point([1.95 + bend_near * 0.4, 0.041, front_z - 4.0]),
+                        sm.transform_point([5.80 + bend_far, 0.041, front_z - 28.0]),
+                        sm.transform_point([-5.80 + bend_far, 0.041, front_z - 28.0]),
                         fc,
                     ) {
                         brake_quads += 1;
@@ -2025,6 +2093,10 @@ impl Renderer {
 
             let active_env_tex = if is_showroom {
                 pipes.env_maps[4]
+            } else if tf > 0.35 {
+                pipes.env_maps[6]
+            } else if env.is_snow && env.sky_mode != 2 {
+                pipes.env_maps[5]
             } else {
                 pipes.env_maps[(env.sky_mode as usize).min(3)]
             };
@@ -2215,20 +2287,23 @@ impl Renderer {
                         pass.set_uniform(0, &sky_frame);
                         stats.ubo_uploads += 1;
                         let dome_scale = (260.0 / course.sky_radius.max(4.0)).clamp(1.0, 40.0);
-                        let sky_model = Mat4::translation([eye[0], eye[1] * 0.15, eye[2]])
+                        // Keep the sky dome centered around camera elevation so high-altitude circuits
+                        // (e.g. mountain 150-600 m tracks) never sink the dome below the horizon.
+                        let sky_model = Mat4::translation([eye[0], eye[1] - 4.0, eye[2]])
                             .mul(Mat4::scale([dome_scale, dome_scale, dome_scale]));
                         let sky_gain = if env.sky_mode == 0 { 1.18 } else { 1.0 };
                         draw_sky_layer(&mut pass, pipes, sky, sky_model, shading, sky_gain, None, &mut stats);
                     }
                     if let Some(horizon) = &course.horizon {
                         let vp_hor = infinity_proj(proj, 0.99998).mul(view);
-                        let hor_frustum = Frustum::from_view_proj(vp_hor);
                         let mut hor_env = env;
                         hor_env.fog_max = hor_env.fog_max.min(0.28);
                         let hor_frame = make_frame_uniforms(vp_hor, eye, true, true, (1200.0, 4800.0), shading, hor_env);
                         pass.set_uniform(0, &hor_frame);
                         stats.ubo_uploads += 1;
                         let hor_gain = if env.sky_mode == 0 { 1.12 } else { 1.0 };
+                        // Omit frustum cull on `infinity_proj` horizon meshes: flattened Z planes in
+                        // `infinity_proj` would otherwise clip horizon panels at screen edges!
                         draw_sky_layer(
                             &mut pass,
                             pipes,
@@ -2236,7 +2311,7 @@ impl Renderer {
                             Mat4::IDENTITY,
                             shading,
                             hor_gain,
-                            Some(&hor_frustum),
+                            None,
                             &mut stats,
                         );
                     }
@@ -3946,7 +4021,8 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
 
 /// Synthesize a pre-baked `128×64` high-contrast automotive clearcoat reflection texture
 /// parameterized by the shader's zero-trig diamond-angle equirectangular coordinates.
-/// Modes: `0 = Clear Day`, `1 = Golden Dusk`, `2 = Night City Neon`, `3 = Wet Overcast`, `4 = Studio`.
+/// Modes: `0 = Clear Day`, `1 = Golden Dusk`, `2 = Night City Neon`, `3 = Wet Overcast`,
+/// `4 = Studio`, `5 = Alpine Snow`, `6 = Tunnel Sodium-Vapor`.
 fn upload_env_map_texture(gpu: &mut GfxDevice, mode: usize) -> TextureId {
     const W: usize = 128;
     const H: usize = 64;
@@ -4048,7 +4124,7 @@ fn upload_env_map_texture(gpu: &mut GfxDevice, mode: usize) -> TextureId {
                     let h = 1.0 - smooth(0.0, 0.14, (ry - 0.04).abs());
                     [c[0] + h * 0.24, c[1] + h * 0.26, c[2] + h * 0.29]
                 }
-                _ => {
+                4 => {
                     // Auto-show studio: dark glossy cobalt dome, razor-sharp overhead white softbox
                     // light bars, and glowing cyan turntable LED rim reflection below horizon.
                     let dome = lerp3([0.10, 0.13, 0.20], [0.26, 0.32, 0.44], smooth(-0.15, 0.55, ry));
@@ -4068,6 +4144,36 @@ fn upload_env_map_texture(gpu: &mut GfxDevice, mode: usize) -> TextureId {
                     c[0] += soft * 0.96 + rim_w * 0.85 + cyan_led * 0.16;
                     c[1] += soft * 0.98 + rim_w * 0.92 + cyan_led * 0.72;
                     c[2] += soft * 1.00 + rim_w * 1.00 + cyan_led * 1.00;
+                    c
+                }
+                5 => {
+                    // Alpine Snow: glacier-cobalt zenith, jagged alpine peaks, gleaming snowpack bounce.
+                    let sky = lerp3([0.84, 0.92, 1.00], [0.16, 0.42, 0.86], smooth(0.02, 0.76, ry));
+                    let peaks = 0.05 + 0.06 * ((ang * 4.0).sin().abs() * 0.6 + (ang * 11.0).cos().abs() * 0.4);
+                    let snow_gnd = lerp3([0.52, 0.60, 0.72], [0.88, 0.93, 0.99], smooth(-0.65, 0.02, ry));
+                    let mut c = lerp3(snow_gnd, sky, smooth(peaks - 0.03, peaks + 0.03, ry));
+                    let h = 1.0 - smooth(0.0, 0.10, (ry - peaks).abs());
+                    c[0] += 0.28 * h * h;
+                    c[1] += 0.32 * h * h;
+                    c[2] += 0.36 * h * h;
+                    let sd = (rx * -0.45 + ry * 0.62 + rz * -0.60).max(0.0);
+                    let sun = sd.powi(16) * 1.30;
+                    [c[0] + sun * 0.98, c[1] + sun * 0.98, c[2] + sun * 1.00]
+                }
+                _ => {
+                    // Tunnel Sodium-Vapor: vaulted dark concrete ceiling with periodic glowing
+                    // overhead amber/white strip lamps streaking across hood & glass.
+                    let vault = lerp3([0.08, 0.07, 0.06], [0.03, 0.03, 0.04], smooth(0.0, 0.85, ry));
+                    let tarmac = lerp3([0.04, 0.035, 0.03], [0.11, 0.09, 0.07], smooth(-0.7, 0.0, ry));
+                    let mut c = lerp3(tarmac, vault, smooth(-0.04, 0.06, ry));
+                    let wall_strip = (1.0 - smooth(0.0, 0.09, (ry - 0.12).abs())) * 0.45;
+                    let overhead = (1.0 - smooth(0.0, 0.14, (ry - 0.68).abs()))
+                        * ((ang * 6.0).sin().max(0.0)).powi(4);
+                    let side_lamps = (1.0 - smooth(0.0, 0.12, (ry - 0.36).abs()))
+                        * ((ang * 8.0 + 1.2).cos().max(0.0)).powi(6);
+                    c[0] += wall_strip * 0.95 + overhead * 1.35 + side_lamps * 1.10;
+                    c[1] += wall_strip * 0.68 + overhead * 0.96 + side_lamps * 0.78;
+                    c[2] += wall_strip * 0.36 + overhead * 0.56 + side_lamps * 0.42;
                     c
                 }
             };

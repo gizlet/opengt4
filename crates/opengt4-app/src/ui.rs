@@ -1159,15 +1159,15 @@ pub fn draw_race_hud_ex(
         }
     }
 
-    // Aerodynamic Slipstream Draft Pill (subtle cyan indicator when actively in a tow).
+    // Aerodynamic Slipstream Draft Pill (cleanly above the bottom gauge cluster, zero overlap).
     if race.phase == RacePhase::Racing && st.slipstream_factor > 0.22 {
         let a = ((st.slipstream_factor - 0.20) / 0.80).clamp(0.35, 1.0);
-        let dw = 104.0 * s;
+        let dw = 126.0 * s;
         let dh = 24.0 * s;
         let dx = (fw - dw) * 0.5;
-        let dy = fh - 74.0 * s;
-        hud.rect(dx, dy, dw, dh, [0.02, 0.14, 0.24, 0.78 * a]);
-        hud.rect_outline(dx, dy, dw, dh, 1.3, [0.26, 0.88, 1.0, 0.94 * a]);
+        let dy = fh - 142.0 * s;
+        hud.rect(dx, dy, dw, dh, [0.02, 0.14, 0.24, 0.82 * a]);
+        hud.rect_outline(dx, dy, dw, dh, 1.3, [0.26, 0.88, 1.0, 0.96 * a]);
         hud.text_center(
             tr(zh, ">> DRAFT <<", ">> 尾流加速 <<"),
             dx + dw * 0.5,

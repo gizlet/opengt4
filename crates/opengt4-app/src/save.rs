@@ -4,11 +4,13 @@
 //! / `$HOME/.config/opengt4/save.json` on desktop). Missing or malformed files fall back
 //! cleanly to defaults so launching is never blocked.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use opengt4_sim::career::{CareerState, OwnedCar, PART_COUNT};
 
 pub const SAVE_VERSION: u32 = 1;
 
@@ -32,6 +34,8 @@ pub struct SaveData {
     pub quality: Option<String>,
     pub mirror: Option<bool>,
     pub best_laps: BTreeMap<String, BestLapRecord>,
+    pub keybinds: BTreeMap<String, String>,
+    pub career: Option<CareerState>,
 }
 
 impl Default for SaveData {
@@ -49,6 +53,8 @@ impl Default for SaveData {
             quality: None,
             mirror: None,
             best_laps: BTreeMap::new(),
+            keybinds: BTreeMap::new(),
+            career: None,
         }
     }
 }
@@ -179,11 +185,23 @@ impl SaveData {
                     escape_str(&rec.car_id)
                 );
             }
-            out.push_str("  }\n");
+            out.push_str("  }");
         } else {
-            out.push_str("}\n");
+            out.push('}');
         }
-        out.push_str("}\n");
+        if !self.keybinds.is_empty() {
+            out.push_str(",\n  \"keybinds\": {");
+            for (i, (k, v)) in self.keybinds.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                let _ = write!(out, "\"{}\": \"{}\"", escape_str(k), escape_str(v));
+            }
+            out.push('}');
+        }
+        if let Some(ref c) = self.career {
+            out.push_str(",\n  \"career\": ");
+            write_career_json(&mut out, c);
+        }
+        out.push_str("\n}\n");
         out
     }
 
@@ -254,7 +272,177 @@ impl SaveData {
                 }
             }
         }
+        if let Some(JsonVal::Obj(kb)) = map.get("keybinds") {
+            for (k, v) in kb {
+                if let JsonVal::Str(s) = v {
+                    if !k.is_empty() && !s.is_empty() {
+                        data.keybinds.insert(k.clone(), s.clone());
+                    }
+                }
+            }
+        }
+        if let Some(JsonVal::Obj(co)) = map.get("career") {
+            data.career = Some(parse_career_json(co));
+        }
         Some(data)
+    }
+}
+
+fn write_u8_map(out: &mut String, m: &BTreeMap<String, u8>) {
+    out.push('{');
+    for (i, (k, v)) in m.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        let _ = write!(out, "\"{}\":{v}", escape_str(k));
+    }
+    out.push('}');
+}
+
+fn write_str_set(out: &mut String, s: &BTreeSet<String>) {
+    out.push('[');
+    for (i, k) in s.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        let _ = write!(out, "\"{}\"", escape_str(k));
+    }
+    out.push(']');
+}
+
+fn write_career_json(out: &mut String, c: &CareerState) {
+    let _ = write!(
+        out,
+        "{{\"credits\":{},\"day\":{},\"next_uid\":{},\"aspec_points\":{},\"bspec_skill\":{},\"active_car\":{},\"garage\":[",
+        c.credits, c.day, c.next_uid, c.aspec_points, c.bspec_skill, c.active_car
+    );
+    for (i, g) in c.garage.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        let _ = write!(
+            out,
+            "{{\"uid\":{},\"car_id\":\"{}\",\"paint_idx\":{},\"mileage_km\":{},\"oil_health\":{},\"cleanliness\":{},\"chassis_wear\":{},\"rear_wing\":{},\"parts\":[",
+            g.uid, escape_str(&g.car_id), g.paint_idx, g.mileage_km, g.oil_health, g.cleanliness, g.chassis_wear, g.rear_wing
+        );
+        for (pi, &pv) in g.parts.iter().enumerate() {
+            if pi > 0 { out.push(','); }
+            let _ = write!(out, "{pv}");
+        }
+        let _ = write!(
+            out,
+            "],\"tire_owned\":{},\"tire_equipped\":{},\"final_drive_x100\":{},\"df_front\":{},\"df_rear\":{},\"spring_x10\":{},\"lsd_pct\":{}}}",
+            g.tire_owned, g.tire_equipped, g.final_drive_x100, g.df_front, g.df_rear, g.spring_x10, g.lsd_pct
+        );
+    }
+    out.push_str("],\"event_trophies\":");
+    write_u8_map(out, &c.event_trophies);
+    out.push_str(",\"series_cleared\":");
+    write_str_set(out, &c.series_cleared);
+    out.push_str(",\"license_medals\":");
+    write_u8_map(out, &c.license_medals);
+    out.push_str(",\"mission_cleared\":");
+    write_str_set(out, &c.mission_cleared);
+    out.push('}');
+}
+
+fn j_u64(m: &BTreeMap<String, JsonVal>, k: &str, def: u64) -> u64 {
+    match m.get(k) {
+        Some(JsonVal::Num(n)) if n.is_finite() && *n >= 0.0 => *n as u64,
+        _ => def,
+    }
+}
+
+fn j_f32(m: &BTreeMap<String, JsonVal>, k: &str, def: f32) -> f32 {
+    match m.get(k) {
+        Some(JsonVal::Num(n)) if n.is_finite() => *n as f32,
+        _ => def,
+    }
+}
+
+fn j_bool(m: &BTreeMap<String, JsonVal>, k: &str, def: bool) -> bool {
+    match m.get(k) {
+        Some(JsonVal::Bool(b)) => *b,
+        _ => def,
+    }
+}
+
+fn parse_u8_map(val: Option<&JsonVal>) -> BTreeMap<String, u8> {
+    let mut out = BTreeMap::new();
+    if let Some(JsonVal::Obj(m)) = val {
+        for (k, v) in m {
+            if let JsonVal::Num(n) = v {
+                if n.is_finite() && *n >= 0.0 && *n <= 255.0 {
+                    out.insert(k.clone(), *n as u8);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_str_set(val: Option<&JsonVal>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(JsonVal::Arr(arr)) = val {
+        for v in arr {
+            if let JsonVal::Str(s) = v {
+                if !s.is_empty() {
+                    out.insert(s.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_career_json(m: &BTreeMap<String, JsonVal>) -> CareerState {
+    let def = CareerState::default();
+    let mut garage = Vec::new();
+    if let Some(JsonVal::Arr(arr)) = m.get("garage") {
+        for item in arr {
+            let JsonVal::Obj(gm) = item else { continue };
+            let Some(JsonVal::Str(car_id)) = gm.get("car_id") else { continue };
+            if car_id.is_empty() { continue; }
+            let mut car = OwnedCar::new_car(
+                j_u64(gm, "uid", garage.len() as u64 + 1) as u32,
+                car_id.clone(),
+                j_u64(gm, "paint_idx", 0) as u16,
+            );
+            car.mileage_km = j_f32(gm, "mileage_km", 0.0).clamp(0.0, 9_999_999.0);
+            car.oil_health = j_f32(gm, "oil_health", 0.9).clamp(0.0, 1.0);
+            car.cleanliness = j_f32(gm, "cleanliness", 1.0).clamp(0.0, 1.0);
+            car.chassis_wear = j_f32(gm, "chassis_wear", 0.0).clamp(0.0, 1.0);
+            car.rear_wing = j_bool(gm, "rear_wing", false);
+            if let Some(JsonVal::Arr(pa)) = gm.get("parts") {
+                for (i, pv) in pa.iter().take(PART_COUNT).enumerate() {
+                    if let JsonVal::Num(n) = pv {
+                        if n.is_finite() && *n >= 0.0 && *n <= 10.0 {
+                            car.parts[i] = *n as u8;
+                        }
+                    }
+                }
+            }
+            car.tire_owned = j_u64(gm, "tire_owned", u64::from(car.tire_owned)) as u16 | (1 << 2);
+            car.tire_equipped = (j_u64(gm, "tire_equipped", 2) as u8).min(8);
+            car.final_drive_x100 = j_u64(gm, "final_drive_x100", 0).min(650) as u16;
+            car.df_front = j_u64(gm, "df_front", 0).min(30) as u8;
+            car.df_rear = j_u64(gm, "df_rear", 0).min(30) as u8;
+            car.spring_x10 = j_u64(gm, "spring_x10", 10).clamp(7, 17) as u8;
+            car.lsd_pct = j_u64(gm, "lsd_pct", 25).min(100) as u8;
+            garage.push(car);
+        }
+    }
+    let active_car = if garage.is_empty() {
+        0
+    } else {
+        (j_u64(m, "active_car", 0) as usize).min(garage.len() - 1)
+    };
+    CareerState {
+        credits: j_u64(m, "credits", def.credits),
+        day: (j_u64(m, "day", u64::from(def.day)) as u32).max(1),
+        next_uid: (j_u64(m, "next_uid", garage.len() as u64 + 1) as u32).max(1),
+        aspec_points: j_u64(m, "aspec_points", 0) as u32,
+        bspec_skill: j_f32(m, "bspec_skill", 0.0).clamp(0.0, 10_000.0),
+        active_car,
+        garage,
+        event_trophies: parse_u8_map(m.get("event_trophies")),
+        series_cleared: parse_str_set(m.get("series_cleared")),
+        license_medals: parse_u8_map(m.get("license_medals")),
+        mission_cleared: parse_str_set(m.get("mission_cleared")),
     }
 }
 
@@ -281,7 +469,7 @@ enum JsonVal {
     Bool(bool),
     Num(f64),
     Str(String),
-    Arr,
+    Arr(Vec<JsonVal>),
     Obj(BTreeMap<String, JsonVal>),
 }
 
@@ -372,19 +560,20 @@ impl<'a> Parser<'a> {
 
     fn parse_array(&mut self, depth: usize) -> Option<JsonVal> {
         self.pos += 1; // '['
+        let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Some(JsonVal::Arr);
+            return Some(JsonVal::Arr(items));
         }
         loop {
-            let _ = self.parse_value_depth(depth)?;
+            items.push(self.parse_value_depth(depth)?);
             self.skip_ws();
             match self.peek()? {
                 b',' => self.pos += 1,
                 b']' => {
                     self.pos += 1;
-                    return Some(JsonVal::Arr);
+                    return Some(JsonVal::Arr(items));
                 }
                 _ => return None,
             }
@@ -470,6 +659,7 @@ mod tests {
             quality: Some("balanced".to_string()),
             mirror: Some(true),
             best_laps: BTreeMap::new(),
+            ..Default::default()
         };
         assert!(s.record_best_lap("track_a", 64.2185, "car_01"));
         assert!(!s.record_best_lap("track_a", 65.0, "car_02"));
@@ -503,5 +693,28 @@ mod tests {
         assert_eq!(empty, SaveData::default());
         let missing = SaveData::load(Path::new("/nonexistent/opengt4_missing_save.json"));
         assert_eq!(missing, SaveData::default());
+    }
+
+    #[test]
+    fn career_and_keybinds_round_trip() {
+        let mut c = CareerState::default();
+        c.credits = 24_500;
+        c.day = 9;
+        c.aspec_points = 120;
+        c.bspec_skill = 35.5;
+        c.buy_car("demo_01", 8_000, 2).unwrap();
+        c.garage[0].parts[0] = 2;
+        c.garage[0].rear_wing = true;
+        c.garage[0].final_drive_x100 = 415;
+        c.event_trophies.insert("am_cup_0001".to_string(), 1);
+        c.series_cleared.insert("am_cup".to_string());
+        c.license_medals.insert("l0b0001".to_string(), 2);
+        c.mission_cleared.insert("m01".to_string());
+        let mut s = SaveData::default();
+        s.keybinds.insert("nos".to_string(), "LSHIFT".to_string());
+        s.career = Some(c.clone());
+        let parsed = SaveData::from_json(&s.to_json()).expect("valid JSON");
+        assert_eq!(parsed.keybinds.get("nos").map(String::as_str), Some("LSHIFT"));
+        assert_eq!(parsed.career, Some(c));
     }
 }

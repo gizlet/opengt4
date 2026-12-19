@@ -292,6 +292,7 @@ struct Pipelines {
     mesh_additive: PipelineId,
     mesh_wire: PipelineId,
     white_tex: TextureId,
+    env_maps: [TextureId; 5],
 }
 
 #[derive(Clone, Copy)]
@@ -666,6 +667,13 @@ impl Renderer {
             generate_mipmaps: false,
             label: "white_1x1",
         })?;
+        let env_maps = [
+            upload_env_map_texture(&mut gpu, 0),
+            upload_env_map_texture(&mut gpu, 1),
+            upload_env_map_texture(&mut gpu, 2),
+            upload_env_map_texture(&mut gpu, 3),
+            upload_env_map_texture(&mut gpu, 4),
+        ];
 
         let hud = Hud2D::new(&mut gpu, font_cfg)?;
         let unit_wheel = build_procedural_wheel(&mut gpu);
@@ -719,6 +727,7 @@ impl Renderer {
                 mesh_additive,
                 mesh_wire,
                 white_tex,
+                env_maps,
             },
             unit_wheel,
             turntable,
@@ -1138,13 +1147,14 @@ impl Renderer {
             let vp = proj.mul(view);
             let frustum = if *is_c { Some(Frustum::from_view_proj(vp)) } else { None };
             let frame = make_frame_uniforms(vp, eye, *is_c, *is_c, (*rad * 1.1, *rad * 4.5), shading, env);
+            let env_tex = pipes.env_maps[4];
             pass.set_uniform(0, &frame);
             stats.ubo_uploads += 1;
-            draw_gpu_mesh(&mut pass, pipes, mesh, Mat4::IDENTITY, shading, frustum.as_ref(), None, 1, !*is_c, &mut stats);
+            draw_gpu_mesh(&mut pass, pipes, mesh, Mat4::IDENTITY, shading, frustum.as_ref(), None, 1, !*is_c, false, env_tex, &mut stats);
             draw_sky(&mut pass, pipes, view, proj, is_course, false, env, is_gles, &mut stats);
             pass.set_uniform(0, &frame);
             stats.ubo_uploads += 1;
-            draw_gpu_mesh(&mut pass, pipes, mesh, Mat4::IDENTITY, shading, frustum.as_ref(), None, 2, true, &mut stats);
+            draw_gpu_mesh(&mut pass, pipes, mesh, Mat4::IDENTITY, shading, frustum.as_ref(), None, 2, true, false, env_tex, &mut stats);
         } else {
             draw_sky(&mut pass, pipes, Mat4::IDENTITY, Mat4::IDENTITY, is_course, false, env, is_gles, &mut stats);
         }
@@ -1477,22 +1487,49 @@ impl Renderer {
                     ) {
                         brake_quads += 1;
                     }
+                    // Wet / night elongated asphalt taillight reflection streak underneath bumper.
+                    if env.sky_mode == 2 || env.sky_mode == 3 {
+                        let sm = inst.shadow_matrix;
+                        let ra = if env.sky_mode == 3 { 0.48 } else { 0.36 };
+                        if push_quad(
+                            sm.transform_point([side - 0.30, 0.042, bz - 0.1]),
+                            sm.transform_point([side + 0.30, 0.042, bz - 0.1]),
+                            sm.transform_point([side + 0.42, 0.042, bz + 4.4]),
+                            sm.transform_point([side - 0.42, 0.042, bz + 4.4]),
+                            [1.45, 0.12, 0.06, ra],
+                        ) {
+                            brake_quads += 1;
+                        }
+                    }
                 }
             } else if low_light {
                 let run_a = match env.sky_mode {
-                    2 => 0.42,
-                    1 => 0.24,
-                    _ => 0.14,
+                    2 => 0.48,
+                    1 => 0.26,
+                    _ => 0.20,
                 };
                 for &side in &[-bx, bx] {
                     if push_quad(
-                        m.transform_point([side - 0.20, by - 0.08, bz]),
-                        m.transform_point([side + 0.20, by - 0.08, bz]),
-                        m.transform_point([side + 0.20, by + 0.08, bz]),
-                        m.transform_point([side - 0.20, by + 0.08, bz]),
-                        [1.25, 0.10, 0.06, run_a],
+                        m.transform_point([side - 0.22, by - 0.09, bz]),
+                        m.transform_point([side + 0.22, by - 0.09, bz]),
+                        m.transform_point([side + 0.22, by + 0.09, bz]),
+                        m.transform_point([side - 0.22, by + 0.09, bz]),
+                        [1.35, 0.11, 0.06, run_a],
                     ) {
                         brake_quads += 1;
+                    }
+                    if env.sky_mode == 2 || env.sky_mode == 3 {
+                        let sm = inst.shadow_matrix;
+                        let ra = if env.sky_mode == 3 { 0.30 } else { 0.24 };
+                        if push_quad(
+                            sm.transform_point([side - 0.24, 0.042, bz - 0.1]),
+                            sm.transform_point([side + 0.24, 0.042, bz - 0.1]),
+                            sm.transform_point([side + 0.36, 0.042, bz + 3.4]),
+                            sm.transform_point([side - 0.36, 0.042, bz + 3.4]),
+                            [1.20, 0.10, 0.05, ra],
+                        ) {
+                            brake_quads += 1;
+                        }
                     }
                 }
             }
@@ -1663,11 +1700,58 @@ impl Renderer {
                 .and_then(|c| nearest_vls_pair(&c.vls_coords, eye[0], eye[2], 220.0, is_gles));
             let use_fast_course = shading == ShadingMode::Textured;
 
+            let active_env_tex = if is_showroom {
+                pipes.env_maps[4]
+            } else {
+                pipes.env_maps[(env.sky_mode as usize).min(3)]
+            };
+
             // Pass A: opaque + cutout geometry first (fills depth buffer with Early-Z / HSR).
             if is_showroom {
                 pass.set_uniform(0, &car_frame);
                 stats.ubo_uploads += 1;
-                draw_gpu_mesh(&mut pass, pipes, turntable, Mat4::IDENTITY, shading, None, None, 1, true, &mut stats);
+                // 1. Opaque outer turntable bezel, studio infinity floor, and glowing LED ring.
+                draw_gpu_mesh(&mut pass, pipes, turntable, Mat4::IDENTITY, shading, None, None, 1, true, false, active_env_tex, &mut stats);
+                // 2. Studio cyclorama sky backdrop (fills background and mirror deck recess).
+                draw_sky(&mut pass, pipes, view, proj, false, true, env, low_q, &mut stats);
+                // 3. Inverted mirror reflection of the hero car beneath the smoked-glass turntable deck.
+                pass.set_uniform(0, &car_frame);
+                stats.ubo_uploads += 1;
+                let mirror_mat = Mat4::scale([1.0, -1.0, 1.0]);
+                for &(ci, gpu, _) in &visible_cars {
+                    let inst = &cars[ci];
+                    if inst.ghost {
+                        continue;
+                    }
+                    let wp = gpu.wheels;
+                    let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
+                    let body_xform = mirror_mat
+                        .mul(inst.body_matrix)
+                        .mul(Mat4::translation([0.0, body_lift, 0.0]));
+                    let wf_mesh = gpu.wheel_front.as_ref().unwrap_or(unit_wheel);
+                    let wr_mesh = gpu.wheel_rear.as_ref().or(gpu.wheel_front.as_ref()).unwrap_or(unit_wheel);
+                    let wheel_specs = [
+                        (-wp.half_track, wp.radius_front, wp.front_z, wp.width_front, wp.radius_front, inst.steer_rad, true, wf_mesh),
+                        (wp.half_track, wp.radius_front, wp.front_z, wp.width_front, wp.radius_front, inst.steer_rad, false, wf_mesh),
+                        (-wp.half_track, wp.radius_rear, wp.rear_z, wp.width_rear, wp.radius_rear, 0.0, true, wr_mesh),
+                        (wp.half_track, wp.radius_rear, wp.rear_z, wp.width_rear, wp.radius_rear, 0.0, false, wr_mesh),
+                    ];
+                    for (wx, wy, wz, ww, wr, steer, is_left, wmesh) in wheel_specs {
+                        let mut m = mirror_mat
+                            .mul(inst.body_matrix)
+                            .mul(Mat4::translation([wx, wy, wz]))
+                            .mul(Mat4::rotation_y(steer));
+                        if is_left {
+                            m = m.mul(Mat4::rotation_y(std::f32::consts::PI));
+                        }
+                        let spin = if is_left { -inst.wheel_spin_rad } else { inst.wheel_spin_rad };
+                        m = m.mul(Mat4::rotation_x(spin)).mul(Mat4::scale([ww, wr, wr]));
+                        draw_gpu_mesh(&mut pass, pipes, wmesh, m, shading, None, None, 1, true, true, active_env_tex, &mut stats);
+                    }
+                    draw_gpu_mesh(&mut pass, pipes, &gpu.body, body_xform, shading, None, None, 1, true, true, active_env_tex, &mut stats);
+                }
+                // 4. Translucent smoked-glass mirror deck blended over the inverted reflection.
+                draw_gpu_mesh(&mut pass, pipes, turntable, Mat4::IDENTITY, shading, None, None, 2, true, false, active_env_tex, &mut stats);
             } else if let Some(course) = course_opt {
                 if use_fast_course {
                     draw_course_fast(
@@ -1686,7 +1770,7 @@ impl Renderer {
                 } else {
                     pass.set_uniform(0, &world_frame);
                     stats.ubo_uploads += 1;
-                    draw_gpu_mesh(&mut pass, pipes, &course.world, Mat4::IDENTITY, shading, Some(&frustum), vls_pair, 1, false, &mut stats);
+                    draw_gpu_mesh(&mut pass, pipes, &course.world, Mat4::IDENTITY, shading, Some(&frustum), vls_pair, 1, false, false, active_env_tex, &mut stats);
                 }
                 pass.set_uniform(0, &car_frame);
                 stats.ubo_uploads += 1;
@@ -1737,7 +1821,7 @@ impl Renderer {
                         m = m
                             .mul(Mat4::rotation_x(spin))
                             .mul(Mat4::scale([ww, wr, wr]));
-                        draw_gpu_mesh(&mut pass, pipes, wmesh, m, shading, None, None, 1, true, &mut stats);
+                        draw_gpu_mesh(&mut pass, pipes, wmesh, m, shading, None, None, 1, true, false, active_env_tex, &mut stats);
                     }
                 } else {
                     stats.culled_draws += 4;
@@ -1748,7 +1832,7 @@ impl Renderer {
                 } else {
                     &gpu.body
                 };
-                draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, 1, false, &mut stats);
+                draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, 1, false, false, active_env_tex, &mut stats);
                 if inst.show_driver && (is_showroom || dist_sq <= 55.0 * 55.0) {
                     if let Some(dm) = driver_mesh {
                         let seat_x = (gpu.half_width * 0.36).clamp(0.24, 0.38);
@@ -1758,18 +1842,20 @@ impl Renderer {
                             .mul(Mat4::translation([seat_x, seat_y, seat_z]))
                             .mul(Mat4::rotation_y((-inst.steer_rad * 0.45).clamp(-0.35, 0.35)))
                             .mul(Mat4::rotation_z(inst.driver_lean.clamp(-0.18, 0.18)));
-                        draw_gpu_mesh(&mut pass, pipes, dm, dm_mat, shading, None, None, 1, true, &mut stats);
+                        draw_gpu_mesh(&mut pass, pipes, dm, dm_mat, shading, None, None, 1, true, false, active_env_tex, &mut stats);
                     }
                 }
             }
 
             // Sky at z = 1.0 (LEQUAL_READ): Early-Z skips ~65% of screen pixels already covered.
-            // Skip procedural `cloud_noise` when the authentic disc sky dome is about to draw over it.
-            let mut sky_bg_env = env;
-            if !is_showroom && course_opt.as_ref().is_some_and(|c| c.sky.is_some()) {
-                sky_bg_env.cloud_amount = 0.0;
+            // Showroom already drew the studio sky before the mirror floor reflection.
+            if !is_showroom {
+                let mut sky_bg_env = env;
+                if course_opt.as_ref().is_some_and(|c| c.sky.is_some()) {
+                    sky_bg_env.cloud_amount = 0.0;
+                }
+                draw_sky(&mut pass, pipes, view, proj, true, false, sky_bg_env, low_q, &mut stats);
             }
-            draw_sky(&mut pass, pipes, view, proj, !is_showroom, is_showroom, sky_bg_env, low_q, &mut stats);
 
             // Pass B: authentic course sky dome (slot 21) & distant horizon (slot 22) behind world,
             // followed by alpha-blended course decals, shadows, car glass, brake lights, particles.
@@ -1815,7 +1901,7 @@ impl Renderer {
                     } else {
                         pass.set_uniform(0, &world_frame);
                         stats.ubo_uploads += 1;
-                        draw_gpu_mesh(&mut pass, pipes, &course.world, Mat4::IDENTITY, shading, Some(&frustum), vls_pair, 2, true, &mut stats);
+                        draw_gpu_mesh(&mut pass, pipes, &course.world, Mat4::IDENTITY, shading, Some(&frustum), vls_pair, 2, true, false, active_env_tex, &mut stats);
                     }
                 }
             }
@@ -1843,7 +1929,7 @@ impl Renderer {
                 pass.set_bindings(&Bindings {
                     vertex_buffers: &[quad_vbo],
                     index_buffer: Some((quad_ebo, IndexType::U16, 0)),
-                    textures: &[tex],
+                    textures: &[tex, active_env_tex],
                     ..Default::default()
                 });
                 pass.set_uniform(1, &quad_draw_u);
@@ -1869,7 +1955,7 @@ impl Renderer {
                     let gmesh = gpu.body_lod1.as_ref().unwrap_or(&gpu.body);
                     draw_gpu_mesh_ghost(&mut pass, pipes, gmesh, body_xform, [0.58, 0.88, 1.0, 0.36], &mut stats);
                 } else {
-                    draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, 2, true, &mut stats);
+                    draw_gpu_mesh(&mut pass, pipes, body_mesh, body_xform, shading, None, None, 2, true, false, active_env_tex, &mut stats);
                 }
             }
 
@@ -1916,7 +2002,8 @@ impl Renderer {
                 let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
                 let bx = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
                 let bm = gpu.body_lod1.as_ref().unwrap_or(&gpu.body);
-                draw_gpu_mesh(&mut mpass, pipes, bm, bx, ShadingMode::Textured, None, None, 1, false, &mut stats);
+                let m_env = pipes.env_maps[(env.sky_mode as usize).min(3)];
+                draw_gpu_mesh(&mut mpass, pipes, bm, bx, ShadingMode::Textured, None, None, 1, false, false, m_env, &mut stats);
             }
             draw_sky(&mut mpass, pipes, m_view, m_proj, true, false, env, true, &mut stats);
         }
@@ -2260,6 +2347,8 @@ fn draw_gpu_mesh(
     vls_pair: Option<(usize, usize)>,
     pass_mask: u8, // 1 = opaque+cutout, 2 = blend, 3 = all
     two_sided: bool,
+    mirror_y: bool,
+    env_tex: TextureId,
     stats: &mut FrameStats,
 ) {
     let wire = shading == ShadingMode::Wireframe;
@@ -2325,7 +2414,7 @@ fn draw_gpu_mesh(
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
                 index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
-                textures: &[tex],
+                textures: &[tex, env_tex],
                 ..Default::default()
             });
             cur_tex = tex;
@@ -2347,7 +2436,7 @@ fn draw_gpu_mesh(
                     diffuse: d.diffuse,
                     specular: spec4,
                     emissive: emis4,
-                    flags: [flags3[0], flags3[1], flags3[2], 0],
+                    flags: [flags3[0], flags3[1], flags3[2], i32::from(mirror_y)],
                 },
             );
             stats.ubo_uploads += 1;
@@ -2410,7 +2499,7 @@ fn draw_sky_layer(
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
                 index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
-                textures: &[tex],
+                textures: &[tex, pipes.env_maps[0]],
                 ..Default::default()
             });
             cur_tex = tex;
@@ -2467,7 +2556,7 @@ fn draw_gpu_mesh_ghost(
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
                 index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
-                textures: &[tex],
+                textures: &[tex, pipes.env_maps[0]],
                 ..Default::default()
             });
             cur_tex = tex;
@@ -3091,26 +3180,27 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
         }
     }
 
-    // Glossy radial brushed-metal deck with subtle center highlight.
-    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 0.0, 1.55, [0.22, 0.25, 0.31, 1.0], [0.16, 0.19, 0.25, 1.0], 0.32);
-    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 1.55, 2.86, [0.16, 0.19, 0.25, 1.0], [0.11, 0.13, 0.18, 1.0], 0.26);
-    // Hairline polished chrome inlay ring.
-    add_ring(&mut verts, &mut indices, segs, 0.002, 0.002, 2.86, 2.91, [0.68, 0.72, 0.78, 1.0], [0.54, 0.58, 0.65, 1.0], 0.96);
-    // Recessed dark bezel channel framing the LED accent ring.
-    add_ring(&mut verts, &mut indices, segs, 0.002, -0.004, 2.91, 2.98, [0.07, 0.09, 0.13, 1.0], [0.05, 0.07, 0.11, 1.0], 0.18);
-    // Outer brushed-steel bevel + subtle cyan LED spill.
-    add_ring(&mut verts, &mut indices, segs, 0.002, -0.020, 3.16, 3.24, [0.28, 0.34, 0.44, 1.0], [0.18, 0.22, 0.29, 1.0], 0.68);
-    add_ring(&mut verts, &mut indices, segs, -0.020, -0.080, 3.24, 3.36, [0.16, 0.19, 0.25, 1.0], [0.07, 0.09, 0.13, 1.0], 0.52);
-    // Wide dark studio infinity floor fading into the cyclorama backdrop.
-    add_ring(&mut verts, &mut indices, segs, -0.080, -0.080, 3.36, 5.20, [0.058, 0.084, 0.132, 1.0], [0.042, 0.058, 0.095, 1.0], 0.10);
-    add_ring(&mut verts, &mut indices, segs, -0.080, -0.080, 5.20, 36.0, [0.042, 0.058, 0.095, 1.0], [0.038, 0.054, 0.090, 1.0], 0.0);
+    // Outer chrome inlay ring, recessed LED channel, steel bevel, and studio infinity floor
+    // (opaque — naturally frames & clips the inverted car reflection inside `r <= 2.86`).
+    add_ring(&mut verts, &mut indices, segs, 0.002, 0.002, 2.86, 2.91, [0.74, 0.78, 0.86, 1.0], [0.56, 0.60, 0.68, 1.0], 0.96);
+    add_ring(&mut verts, &mut indices, segs, 0.002, -0.004, 2.91, 2.98, [0.06, 0.08, 0.12, 1.0], [0.04, 0.06, 0.10, 1.0], 0.22);
+    add_ring(&mut verts, &mut indices, segs, 0.002, -0.020, 3.16, 3.24, [0.28, 0.35, 0.46, 1.0], [0.17, 0.21, 0.28, 1.0], 0.72);
+    add_ring(&mut verts, &mut indices, segs, -0.020, -0.080, 3.24, 3.36, [0.16, 0.19, 0.25, 1.0], [0.06, 0.08, 0.12, 1.0], 0.56);
+    add_ring(&mut verts, &mut indices, segs, -0.080, -0.080, 3.36, 5.20, [0.052, 0.078, 0.128, 1.0], [0.036, 0.052, 0.088, 1.0], 0.12);
+    add_ring(&mut verts, &mut indices, segs, -0.080, -0.080, 5.20, 36.0, [0.036, 0.052, 0.088, 1.0], [0.030, 0.044, 0.076, 1.0], 0.0);
     let lit_count = indices.len() as u32;
 
-    // Separate unlit glowing cobalt-cyan LED ring with a soft inner halo.
+    // Separate unlit glowing cobalt-cyan LED accent ring (triggers crisp studio bloom).
     let led_offset = indices.len();
-    add_ring(&mut verts, &mut indices, segs, 0.003, 0.005, 2.98, 3.04, [0.08, 0.18, 0.32, 1.0], [0.20, 0.64, 0.98, 1.0], 0.0);
-    add_ring(&mut verts, &mut indices, segs, 0.005, 0.005, 3.04, 3.16, [0.34, 0.78, 1.0, 1.0], [0.18, 0.58, 0.94, 1.0], 0.0);
+    add_ring(&mut verts, &mut indices, segs, 0.003, 0.005, 2.98, 3.04, [0.12, 0.28, 0.48, 1.0], [0.28, 0.78, 1.0, 1.0], 0.0);
+    add_ring(&mut verts, &mut indices, segs, 0.005, 0.005, 3.04, 3.16, [0.45, 0.88, 1.0, 1.0], [0.22, 0.68, 1.0, 1.0], 0.0);
     let led_count = (indices.len() - led_offset) as u32;
+
+    // Translucent smoked-glass inner turntable deck (blended over the inverted car reflection).
+    let glass_offset = indices.len();
+    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 0.0, 1.55, [0.09, 0.11, 0.16, 0.54], [0.07, 0.09, 0.13, 0.68], 0.72);
+    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 1.55, 2.86, [0.07, 0.09, 0.13, 0.68], [0.05, 0.07, 0.10, 0.94], 0.64);
+    let glass_count = (indices.len() - glass_offset) as u32;
 
     let draws = vec![
         GpuDraw {
@@ -3121,7 +3211,7 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
             max_grad: [1.0, 1.0],
             alpha_mode: 0,
             diffuse: [1.0; 4],
-            specular: [0.68, 0.72, 0.80],
+            specular: [0.72, 0.76, 0.84],
             emissive: [0.0; 3],
             unlit: false,
             bounds: Aabb::EMPTY,
@@ -3137,12 +3227,164 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
             alpha_mode: 0,
             diffuse: [1.0; 4],
             specular: [0.0; 3],
-            emissive: [0.08, 0.24, 0.42],
+            emissive: [0.18, 0.52, 0.82],
             unlit: true,
+            bounds: Aabb::EMPTY,
+            bounds_radius: f32::INFINITY,
+            vls_mask: Vec::new(),
+        },
+        GpuDraw {
+            index_offset: glass_offset,
+            index_count: glass_count,
+            texture: TextureId::INVALID,
+            is_wrapped: false,
+            max_grad: [1.0, 1.0],
+            alpha_mode: 2,
+            diffuse: [1.0; 4],
+            specular: [0.78, 0.86, 0.96],
+            emissive: [0.0; 3],
+            unlit: false,
             bounds: Aabb::EMPTY,
             bounds_radius: f32::INFINITY,
             vls_mask: Vec::new(),
         },
     ];
     upload_raw_mesh(gpu, &verts, &indices, Vec::new(), draws, 0)
+}
+
+/// Synthesize a pre-baked `128×64` high-contrast automotive clearcoat reflection texture
+/// parameterized by the shader's zero-trig diamond-angle equirectangular coordinates.
+/// Modes: `0 = Clear Day`, `1 = Golden Dusk`, `2 = Night City Neon`, `3 = Wet Overcast`, `4 = Studio`.
+fn upload_env_map_texture(gpu: &mut GfxDevice, mode: usize) -> TextureId {
+    const W: usize = 128;
+    const H: usize = 64;
+    let mut rgba = vec![0u8; W * H * 4];
+    let smooth = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+    };
+
+    for y in 0..H {
+        let v = (y as f32 + 0.5) / H as f32;
+        let ry = ((0.5 - v) / 0.48).clamp(-1.0, 1.0);
+        let horiz_r = (1.0 - ry * ry).max(0.0).sqrt();
+        for x in 0..W {
+            let u = (x as f32 + 0.5) / W as f32;
+            let ang = (u - 0.25) * std::f32::consts::TAU;
+            let rx = ang.sin() * horiz_r;
+            let rz = ang.cos() * horiz_r;
+
+            let col: [f32; 3] = match mode {
+                0 => {
+                    // Crisp daylight: deep azure sky, sunlit cloud bands, blazing sun & dark tarmac split.
+                    let sky_t = smooth(0.0, 0.78, ry);
+                    let sky = lerp3([0.92, 0.96, 1.00], [0.14, 0.44, 0.92], sky_t);
+                    let c_wave = (ang * 3.0 + 0.4).sin() * 0.5 + (ang * 7.0 - 1.1).cos() * 0.35;
+                    let cloud = smooth(0.08, 0.36, ry) * (1.0 - smooth(0.42, 0.76, ry)) * smooth(-0.1, 0.65, c_wave);
+                    let sky_c = lerp3(sky, [1.0, 0.99, 0.97], cloud * 0.62);
+                    let tree_h = 0.035 + 0.035 * ((ang * 5.0).sin() * 0.6 + (ang * 13.0).cos() * 0.4);
+                    let gnd = lerp3([0.10, 0.11, 0.14], [0.19, 0.20, 0.23], smooth(-0.7, 0.0, ry));
+                    let split = smooth(tree_h - 0.04, tree_h + 0.04, ry);
+                    let mut c = lerp3(gnd, sky_c, split);
+                    // Crisp horizon sheen line right above the dark road/treeline split.
+                    let hband = 1.0 - smooth(0.0, 0.11, (ry - 0.05).abs());
+                    c[0] += 0.32 * hband * hband;
+                    c[1] += 0.34 * hband * hband;
+                    c[2] += 0.36 * hband * hband;
+                    // Sun reflection glint.
+                    let sd = (rx * -0.48 + ry * 0.68 + rz * -0.55).max(0.0);
+                    let sun = sd.powi(18) * 1.35 + sd.powi(4) * 0.18;
+                    [c[0] + sun * 1.0, c[1] + sun * 0.95, c[2] + sun * 0.82]
+                }
+                1 => {
+                    // Golden sunset: indigo zenith, molten amber-gold horizon, deep silhouetted tarmac.
+                    let sky_t = smooth(0.0, 0.72, ry);
+                    let mid = lerp3([1.00, 0.62, 0.26], [0.58, 0.26, 0.36], smooth(0.02, 0.30, ry));
+                    let sky = lerp3(mid, [0.10, 0.14, 0.36], sky_t);
+                    let gnd = lerp3([0.08, 0.06, 0.08], [0.18, 0.12, 0.11], smooth(-0.7, 0.0, ry));
+                    let c = lerp3(gnd, sky, smooth(-0.02, 0.05, ry));
+                    let glow = 1.0 - smooth(0.0, 0.16, (ry - 0.06).abs());
+                    let sd = (rx * 0.55 + ry * 0.28 + rz * 0.78).max(0.0);
+                    let sun = sd.powi(12) * 1.4 + glow * glow * 0.45;
+                    [c[0] + sun * 1.0, c[1] + sun * 0.66, c[2] + sun * 0.28]
+                }
+                2 => {
+                    // Night city: velvet indigo sky + vibrant passing neon & sodium streetlamp streaks.
+                    let sky = lerp3([0.16, 0.18, 0.30], [0.03, 0.05, 0.12], smooth(0.0, 0.70, ry));
+                    let gnd = lerp3([0.04, 0.045, 0.07], [0.10, 0.09, 0.12], smooth(-0.6, 0.0, ry));
+                    let mut c = lerp3(gnd, sky, smooth(-0.04, 0.04, ry));
+                    let horiz = 1.0 - smooth(0.0, 0.14, (ry - 0.04).abs());
+                    c[0] += 0.34 * horiz * horiz;
+                    c[1] += 0.22 * horiz * horiz;
+                    c[2] += 0.14 * horiz * horiz;
+                    // Distinct vivid city neon panels & overhead streetlamp bars.
+                    let lamps: [(f32, f32, f32, f32, [f32; 3]); 8] = [
+                        (0.06, 0.26, 0.045, 0.09, [1.00, 0.76, 0.30]),
+                        (0.18, 0.18, 0.055, 0.11, [0.22, 0.90, 1.00]),
+                        (0.31, 0.34, 0.040, 0.08, [1.00, 0.94, 0.84]),
+                        (0.44, 0.20, 0.050, 0.10, [1.00, 0.28, 0.48]),
+                        (0.57, 0.28, 0.045, 0.09, [1.00, 0.78, 0.32]),
+                        (0.70, 0.17, 0.055, 0.11, [0.30, 0.88, 1.00]),
+                        (0.83, 0.36, 0.042, 0.08, [1.00, 0.96, 0.88]),
+                        (0.94, 0.21, 0.045, 0.09, [1.00, 0.56, 0.20]),
+                    ];
+                    for (lu, ly, rw, rh, lcol) in lamps {
+                        let mut du = (u - lu).abs();
+                        if du > 0.5 {
+                            du = 1.0 - du;
+                        }
+                        let mask = (1.0 - smooth(rw * 0.4, rw, du)) * (1.0 - smooth(rh * 0.4, rh, (ry - ly).abs()));
+                        c[0] += lcol[0] * mask * 1.15;
+                        c[1] += lcol[1] * mask * 1.15;
+                        c[2] += lcol[2] * mask * 1.15;
+                    }
+                    // Overhead highway lamp row.
+                    let top_bar = (1.0 - smooth(0.0, 0.12, (ry - 0.68).abs()))
+                        * ((ang * 4.0).sin().max(0.0)).powi(6);
+                    [c[0] + top_bar * 0.95, c[1] + top_bar * 0.88, c[2] + top_bar * 0.76]
+                }
+                3 => {
+                    // Wet overcast: luminous silver-white cloud deck & dark reflective wet asphalt.
+                    let wave = (ang * 3.0).cos() * 0.5 + (ang * 5.0 + 0.8).sin() * 0.5;
+                    let sky = lerp3([0.92, 0.95, 0.98], [0.58, 0.64, 0.72], smooth(0.0, 0.82, ry));
+                    let bright = smooth(0.12, 0.55, ry) * smooth(0.0, 0.8, wave) * 0.22;
+                    let gnd = lerp3([0.10, 0.11, 0.13], [0.22, 0.24, 0.27], smooth(-0.7, 0.0, ry));
+                    let c = lerp3(gnd, [sky[0] + bright, sky[1] + bright, sky[2] + bright], smooth(-0.02, 0.05, ry));
+                    let h = 1.0 - smooth(0.0, 0.14, (ry - 0.04).abs());
+                    [c[0] + h * 0.24, c[1] + h * 0.26, c[2] + h * 0.29]
+                }
+                _ => {
+                    // Auto-show studio: dark glossy cobalt dome, razor-sharp overhead white softbox
+                    // light bars, and glowing cyan turntable LED rim reflection below horizon.
+                    let dome = lerp3([0.10, 0.13, 0.20], [0.26, 0.32, 0.44], smooth(-0.15, 0.55, ry));
+                    let floor = [0.05, 0.07, 0.11];
+                    let mut c = lerp3(floor, dome, smooth(-0.10, 0.08, ry));
+                    // Overhead twin long studio softbox light panels (iconic automotive showroom gleam).
+                    let sb1 = (1.0 - smooth(0.06, 0.14, (ry - 0.62).abs()))
+                        * (1.0 - smooth(0.12, 0.22, (u - 0.26).abs()));
+                    let sb2 = (1.0 - smooth(0.05, 0.12, (ry - 0.44).abs()))
+                        * (1.0 - smooth(0.10, 0.18, (u - 0.74).abs()));
+                    let sb3 = (1.0 - smooth(0.04, 0.11, (ry - 0.26).abs()))
+                        * (1.0 - smooth(0.07, 0.13, (u - 0.48).abs()));
+                    let soft = (sb1 * 1.25 + sb2 * 1.05 + sb3 * 0.85).min(1.4);
+                    // Crisp horizontal studio accent bar + cyan turntable LED bounce.
+                    let rim_w = (1.0 - smooth(0.0, 0.08, (ry - 0.08).abs())) * 0.42;
+                    let cyan_led = (1.0 - smooth(0.0, 0.11, (ry + 0.10).abs())) * 0.68;
+                    c[0] += soft * 0.96 + rim_w * 0.85 + cyan_led * 0.16;
+                    c[1] += soft * 0.98 + rim_w * 0.92 + cyan_led * 0.72;
+                    c[2] += soft * 1.00 + rim_w * 1.00 + cyan_led * 1.00;
+                    c
+                }
+            };
+            let idx = (y * W + x) * 4;
+            rgba[idx] = (col[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[idx + 1] = (col[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[idx + 2] = (col[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    upload_rgba_texture(gpu, W as u32, H as u32, &rgba, false, true, false)
 }

@@ -63,7 +63,12 @@ fn vs_main(in: VsIn) -> VsOut {
         let ndv = clamp(to_eye.y / dist, 0.0, 1.0);
         let omv = 1.0 - ndv;
         let fres = omv * omv * omv;
-        vlit = vlit * 0.80 + frame.fog_color.rgb * (fres * 0.52);
+        vlit = vlit * 0.68 + (frame.fog_color.rgb * 1.12 + vec3<f32>(0.10, 0.12, 0.15)) * (fres * 0.86);
+    } else if (sky_mode == 2 && n.y > 0.85) {
+        let ndv = clamp(to_eye.y / dist, 0.0, 1.0);
+        let omv = 1.0 - ndv;
+        let fres = omv * omv * omv;
+        vlit = vlit + vec3<f32>(0.42, 0.30, 0.22) * (fres * 0.42);
     }
     let inv_span = 1.0 / max(frame.fog_range.y - frame.fog_range.x, 1.0);
     let fog = clamp((dist - frame.fog_range.x) * inv_span, 0.0, frame.fog_range.z);
@@ -87,9 +92,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dy = clamp(dpdy(in.uv) * sz, -mg, mg);
     let tex = textureSampleGrad(u_tex, u_smp, auv, dx, dy);
     let raw = min(tex.rgb * in.lit_fog.rgb, vec3<f32>(1.0));
-    let lit = raw * (vec3<f32>(1.18) - raw * 0.18);
+    let lit = raw * (vec3<f32>(1.20) - raw * 0.20);
     let fogged = mix(lit, frame.fog_color.rgb, in.lit_fog.w);
     let luma = dot(fogged, vec3<f32>(0.299, 0.587, 0.114));
-    let graded = mix(vec3<f32>(luma), fogged, 0.94);
+    let graded = clamp(mix(vec3<f32>(luma), fogged, 1.05), vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(graded, 1.0);
 }

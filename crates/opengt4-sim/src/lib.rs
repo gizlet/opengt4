@@ -7,6 +7,7 @@
 pub mod ghost;
 pub mod physics;
 pub mod race;
+pub mod replay;
 
 use std::collections::BTreeSet;
 
@@ -42,6 +43,7 @@ pub fn classify_bgm_path(path: &str) -> BgmKind {
 pub struct SimCatalog {
     pub cars: Vec<String>,
     pub car_lod: Vec<String>,
+    pub open_top_cars: BTreeSet<String>,
     pub courses: Vec<String>,
     pub bgm_tracks: Vec<String>,
     pub menu_bgm_tracks: Vec<String>,
@@ -60,6 +62,7 @@ impl SimCatalog {
     pub fn from_source(source: &AssetSource) -> Result<Self> {
         let mut car_set = BTreeSet::new();
         let mut car_lod_set = BTreeSet::new();
+        let mut open_top_cars = BTreeSet::new();
         let mut course_set = BTreeSet::new();
         let mut bgm_candidates: Vec<(String, u64, BgmKind)> = Vec::new();
 
@@ -71,6 +74,10 @@ impl SimCatalog {
             } else if let Some(rest) = path.strip_prefix("car/lod/") {
                 if !rest.contains('/') && !rest.contains('.') && !rest.is_empty() {
                     car_lod_set.insert(rest.to_string());
+                }
+            } else if let Some(rest) = path.strip_prefix("car/open/") {
+                if !rest.contains('/') && !rest.contains('.') && !rest.is_empty() {
+                    open_top_cars.insert(rest.to_string());
                 }
             } else if let Some(rest) = path.strip_prefix("crs/") {
                 if !rest.contains('/') && !rest.contains('.') && !rest.is_empty() {
@@ -135,6 +142,7 @@ impl SimCatalog {
         Ok(Self {
             cars: car_set.into_iter().collect(),
             car_lod: car_lod_set.into_iter().collect(),
+            open_top_cars,
             courses: course_set.into_iter().collect(),
             bgm_tracks,
             menu_bgm_tracks,

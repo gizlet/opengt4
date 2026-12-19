@@ -1129,10 +1129,14 @@ pub fn draw_race_hud_ex(
             hud.text_right(&right, mx + mw - 24.0 * s, ry + 2.0 * s, 1.65 * s, col);
         }
         hud.text_center(
-            tr(zh, "ENTER/A: RESTART    ESC/B: SHOWROOM", "确认/A: 重赛    返回/B: 展厅"),
+            tr(
+                zh,
+                "ENTER/A: RESTART   R/Y: REPLAY   ESC/B: SHOWROOM",
+                "A: 重赛   Y: 回放   B: 展厅",
+            ),
             fw * 0.5,
             my + mh - 36.0 * s,
-            1.65 * s,
+            1.55 * s,
             [0.86, 0.92, 1.0, 0.95],
         );
     }
@@ -1315,4 +1319,73 @@ fn draw_minimap(hud: &mut Hud2D, x: f32, y: f32, size: f32, race: &RaceSession) 
         pp.1 - fz * 3.4 * ms - rz * 3.6 * ms,
         [1.0, 0.22, 0.18, 1.0],
     );
+}
+
+/// Minimal broadcast-style replay playback transport overlay.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_replay_hud(
+    hud: &mut Hud2D,
+    w: i32,
+    h: i32,
+    course_name: &str,
+    car_name: &str,
+    car_idx: usize,
+    car_count: usize,
+    cam_label: &str,
+    cursor_t: f32,
+    duration: f32,
+    speed: f32,
+    paused: bool,
+    status: Option<&str>,
+    zh: bool,
+) {
+    let fw = w as f32;
+    let fh = h as f32;
+    let s = (fh / 720.0).clamp(0.60, 1.5);
+
+    hud.rect(20.0 * s, 18.0 * s, 290.0 * s, 54.0 * s, [0.04, 0.06, 0.11, 0.78]);
+    hud.rect(20.0 * s, 18.0 * s, 5.0 * s, 54.0 * s, [0.96, 0.24, 0.22, 0.96]);
+    let tag = format!("{}  |  {cam_label}", tr(zh, "REPLAY", "回放"));
+    hud.text_shadow(&tag, 34.0 * s, 25.0 * s, 1.55 * s, [1.0, 0.88, 0.34, 1.0]);
+    let sub = hud.truncate_text(
+        &format!("[{}/{}] {} — {}", car_idx + 1, car_count.max(1), car_name, course_name),
+        1.3 * s,
+        266.0 * s,
+    );
+    hud.text_shadow(&sub, 34.0 * s, 48.0 * s, 1.3 * s, [0.88, 0.92, 0.98, 0.95]);
+
+    if let Some(msg) = status {
+        hud.text_center(msg, fw * 0.5, 28.0 * s, 1.6 * s, [0.38, 0.96, 0.58, 1.0]);
+    }
+
+    let bw = (fw - 44.0 * s).max(200.0);
+    let bh = 58.0 * s;
+    let bx = 22.0 * s;
+    let by = fh - bh - 16.0 * s;
+    hud.rect(bx, by, bw, bh, [0.04, 0.06, 0.11, 0.82]);
+    hud.rect_outline(bx, by, bw, bh, 1.2, [0.24, 0.56, 0.92, 0.70]);
+
+    let state_s = if paused { tr(zh, "PAUSED", "暂停") } else { tr(zh, "PLAY", "播放") };
+    let spd_s = format!("{speed:.2}x");
+    let time_s = format!("{} / {}", format_lap_time(cursor_t), format_lap_time(duration));
+    hud.text_shadow(&format!("{state_s}  {spd_s}"), bx + 14.0 * s, by + 10.0 * s, 1.5 * s, [1.0, 1.0, 1.0, 1.0]);
+    hud.text_right(&time_s, bx + bw - 14.0 * s, by + 10.0 * s, 1.45 * s, [0.82, 0.90, 0.98, 0.95]);
+
+    let px = bx + 14.0 * s;
+    let py = by + 32.0 * s;
+    let pw = bw - 28.0 * s;
+    let frac = if duration > 0.01 { (cursor_t / duration).clamp(0.0, 1.0) } else { 0.0 };
+    hud.rect(px, py, pw, 6.0 * s, [0.16, 0.22, 0.30, 0.92]);
+    hud.rect(px, py, pw * frac, 6.0 * s, [0.24, 0.74, 1.0, 0.98]);
+
+    let hint = hud.truncate_text(
+        tr(
+            zh,
+            "ENTER/A: PLAY  L/R: SPEED  U/D: CAR  C/Y: CAM  F: SAVE  H: HUD  ESC/B: EXIT",
+            "A: 播放/暂停  左右: 倍速  上下: 切车  Y: 视角  B: 退出",
+        ),
+        1.15 * s,
+        pw,
+    );
+    hud.text_center(&hint, fw * 0.5, by + 42.0 * s, 1.15 * s, [0.76, 0.84, 0.92, 0.88]);
 }

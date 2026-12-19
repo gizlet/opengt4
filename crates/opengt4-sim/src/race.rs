@@ -1580,23 +1580,35 @@ impl RaceSession {
                 } else {
                     self.racers[i].ai_stuck_timer = 0.0;
                 }
-                // No-progress watchdog: less than 8 m of forward progress in 3 s means the car is
+                // No-progress watchdog: less than 8 m of forward progress in 4 s means the car is
                 // shuttling against an obstacle; place it back on the ribbon a little ahead.
+                // Never during the first 6 s after the start (slow low-grip launches on snow/dirt
+                // are legitimate) and never into a spot another car occupies.
                 let prog = self.racers[i].total_progress;
-                if prog > self.racers[i].ai_progress_ref + 8.0 {
+                if self.race_clock < 6.0 || prog > self.racers[i].ai_progress_ref + 8.0 {
                     self.racers[i].ai_progress_ref = prog;
                     self.racers[i].ai_progress_timer = 0.0;
                 } else {
                     self.racers[i].ai_progress_timer += dt;
-                    if self.racers[i].ai_progress_timer > 3.0 {
+                    if self.racers[i].ai_progress_timer > 4.0 {
                         let v = self.racers[i].v_coord + 8.0;
                         let v = if self.runway.is_circuit { v.rem_euclid(track_len) } else { v };
-                        self.racers[i].state.reset_to_ribbon(&self.runway, v);
+                        let clear = self.runway.sample_ribbon_at(v).is_none_or(|rp| {
+                            self.racers.iter().enumerate().all(|(j, o)| {
+                                j == i
+                                    || (o.state.pos[0] - rp.center[0]).powi(2)
+                                        + (o.state.pos[2] - rp.center[2]).powi(2)
+                                        > 7.0 * 7.0
+                            })
+                        });
+                        if clear {
+                            self.racers[i].state.reset_to_ribbon(&self.runway, v);
+                            self.racers[i].ai_stuck_timer = 0.0;
+                            self.racers[i].ai_lane_offset = 0.0;
+                            self.racers[i].prev_skid_rear = None;
+                        }
                         self.racers[i].ai_progress_ref = prog;
                         self.racers[i].ai_progress_timer = 0.0;
-                        self.racers[i].ai_stuck_timer = 0.0;
-                        self.racers[i].ai_lane_offset = 0.0;
-                        self.racers[i].prev_skid_rear = None;
                     }
                 }
             }
@@ -1873,6 +1885,9 @@ impl RaceSession {
                     self.racers[b].state.pos[2] += nz * pen * wb;
                     car_pushed[a] = true;
                     car_pushed[b] = true;
+                    // Car-to-car pinning counts as obstacle contact for the barrier-escape assist.
+                    self.racers[a].state.wall_touch_timer = self.racers[a].state.wall_touch_timer.max(0.6);
+                    self.racers[b].state.wall_touch_timer = self.racers[b].state.wall_touch_timer.max(0.6);
                     if self.mode == RaceMode::LicenseTest
                         && self.phase == RacePhase::Racing
                         && !self.racers[self.player_idx].finished

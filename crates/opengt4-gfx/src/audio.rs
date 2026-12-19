@@ -69,6 +69,18 @@ pub struct EngineAudioState {
     pub gear: i8,
     pub braking: bool,
     pub afterfire: bool,
+    /// Inertia-lagged manifold boost pressure in bar (`-0.55..+1.35`).
+    pub boost_bar: f32,
+    /// Linear belt-driven supercharger whine (mutually exclusive with turbo spool/BOV).
+    pub is_supercharged: bool,
+    /// Racing straight-cut transmission dual-harmonic whine.
+    pub is_straight_cut: bool,
+    /// Engine architecture (`0=Inline, 1=V, 2=Boxer/Flat, 3=Rotary`).
+    pub layout_kind: u8,
+    /// Stereo curb pan (`-1.0` = left wheels on curb, `+1.0` = right wheels on curb).
+    pub curb_pan: f32,
+    /// Aerodynamic slipstream wake strength (`0.0..=1.0`) for low-frequency wind buffet.
+    pub slipstream: f32,
 }
 
 struct BankPlayer {
@@ -204,7 +216,13 @@ pub struct AudioMixer {
     pass_smooth: f32,
     rpm_smooth: f32,
     load_smooth: f32,
+    boost_smooth: f32,
     prev_throttle: f32,
+    prev_boost: f32,
+    overrun_phase: f32,
+    bov_flutter_rem: usize,
+    bov_flutter_total: usize,
+    bov_flutter_phase: f32,
     backfire_cd: usize,
     bov_cd: usize,
     limiter_phase: f32,
@@ -255,7 +273,13 @@ impl AudioMixer {
             pass_smooth: 0.0,
             rpm_smooth: 900.0,
             load_smooth: 0.0,
+            boost_smooth: -0.4,
             prev_throttle: 0.0,
+            prev_boost: -0.4,
+            overrun_phase: 0.0,
+            bov_flutter_rem: 0,
+            bov_flutter_total: 1,
+            bov_flutter_phase: 0.0,
             backfire_cd: 0,
             bov_cd: 0,
             limiter_phase: 0.0,
@@ -421,8 +445,11 @@ impl AudioMixer {
                 self.push_tone(135.0, (sr * 0.095) as usize, 0.22, true, -420.0);
             }
             SfxEvent::TurboBov => {
-                self.push_tone(2600.0, (sr * 0.16) as usize, 0.11, true, -9000.0);
-                self.push_tone(3200.0, (sr * 0.11) as usize, 0.06, false, -14000.0);
+                // Multi-pulse compressor surge / BOV flutter ("stututu-psshh").
+                self.bov_flutter_total = (sr * 0.28) as usize;
+                self.bov_flutter_rem = self.bov_flutter_total;
+                self.bov_flutter_phase = 0.0;
+                self.push_tone(2550.0, (sr * 0.14) as usize, 0.09, true, -8500.0);
             }
             SfxEvent::PitStop => {
                 self.push_tone(520.0, (sr * 0.14) as usize, 0.18, false, 480.0);
@@ -491,10 +518,23 @@ impl AudioMixer {
             0
         };
 
-        // Detect sharp throttle-lift events for turbo BOV chirp & exhaust afterfire pop.
+        // Detect sharp throttle-lift events for boost-gated turbo BOV flutter & exhaust afterfire pop.
+        let target_boost = eng.boost_bar.clamp(-0.6, 1.5);
         if eng.active {
             let lift = self.prev_throttle - target_load;
-            if eng.is_turbo && lift > 0.45 && target_rpm > 3800.0 && self.bov_cd == 0 {
+            let peak_boost = self.prev_boost.max(target_boost);
+            let boost_ready = if eng.boost_bar != 0.0 || self.prev_boost > 0.0 {
+                peak_boost > 0.32
+            } else {
+                target_rpm > 3800.0
+            };
+            if eng.is_turbo
+                && !eng.is_supercharged
+                && lift > 0.40
+                && boost_ready
+                && target_rpm > 3200.0
+                && self.bov_cd == 0
+            {
                 self.trigger(SfxEvent::TurboBov);
                 self.bov_cd = (SAMPLE_RATE as usize) / 2;
             }
@@ -506,6 +546,7 @@ impl AudioMixer {
             }
         }
         self.prev_throttle = target_load;
+        self.prev_boost = target_boost;
         self.bov_cd = self.bov_cd.saturating_sub(frames);
         self.backfire_cd = self.backfire_cd.saturating_sub(frames);
 
@@ -519,15 +560,20 @@ impl AudioMixer {
         let pan = eng.passing_pan.clamp(-1.0, 1.0);
         let pass_gain_l = (1.0 - pan * 0.68) * 0.65;
         let pass_gain_r = (1.0 + pan * 0.68) * 0.65;
+        let curb_pan = eng.curb_pan.clamp(-1.0, 1.0);
+        let curb_gain_l = (1.0 - curb_pan * 0.68).clamp(0.25, 1.45);
+        let curb_gain_r = (1.0 + curb_pan * 0.68).clamp(0.25, 1.45);
+        let slipstream = eng.slipstream.clamp(0.0, 1.0);
 
         for i in 0..frames {
             let mut l = 0.0f32;
             let mut r = 0.0f32;
             let n = self.next_noise();
 
-            // Smooth RPM/load & tunnel reverb wet mix to eliminate block-boundary zippering.
+            // Smooth RPM/load/boost & tunnel reverb wet mix to eliminate block-boundary zippering.
             self.rpm_smooth += 0.008 * (target_rpm - self.rpm_smooth);
             self.load_smooth += 0.006 * (target_load - self.load_smooth);
+            self.boost_smooth += 0.004 * (target_boost - self.boost_smooth);
             self.reverb_mix += 0.0008 * (rev_target - self.reverb_mix);
             let rpm_s = self.rpm_smooth;
             let load_s = self.load_smooth;
@@ -557,20 +603,68 @@ impl AudioMixer {
                     self.lp_eng += cutoff * (sig - self.lp_eng);
                     self.lp_eng * (0.28 + load_s * 0.18 + rpm_norm * 0.08)
                 } else {
-                    let firing_hz = ((rpm_s * doppler) as f64 / 60.0) * (cyl * 0.5);
+                    let firing_hz = if eng.layout_kind == 3 {
+                        // Rotary 2-rotor fires 2x per eccentric shaft rev with bright 3-lobe buzz.
+                        ((rpm_s * doppler) as f64 / 60.0) * 3.0
+                    } else {
+                        ((rpm_s * doppler) as f64 / 60.0) * (cyl * 0.5)
+                    };
                     self.phase = (self.phase + firing_hz * inv_sr) % 1.0;
                     let p = (self.phase * std::f64::consts::TAU) as f32;
-                    let raw = (p * 0.5).sin() * 0.28
-                        + p.sin() * 0.50
-                        + (p * 1.5).sin() * (0.14 + 0.14 * load_s)
-                        + (p * 2.0).sin() * (0.28 + 0.26 * load_s)
-                        + (p * 3.0).sin() * (0.12 + 0.20 * load_s)
-                        + (p * 4.0).sin() * (0.06 + 0.12 * load_s * rpm_norm)
-                        + (self.phase as f32 * 2.0 - 1.0) * (0.10 + 0.14 * load_s);
-                    let cutoff = (0.06 + rpm_norm * 0.18 + load_s * 0.16).clamp(0.04, 0.48);
+                    let raw = match eng.layout_kind {
+                        3 => {
+                            // Rotary: buzzy high-harmonic 3-lobe saw/triangle timbre.
+                            let tri = (self.phase as f32 * 4.0 - 2.0).abs() - 1.0;
+                            p.sin() * 0.44
+                                + (p * 2.0).sin() * (0.34 + 0.24 * load_s)
+                                + (p * 3.0).sin() * (0.26 + 0.22 * load_s)
+                                + (p * 5.0).sin() * (0.12 + 0.14 * load_s * rpm_norm)
+                                + tri * (0.18 + 0.16 * load_s)
+                        }
+                        2 => {
+                            // Boxer/Flat: deep uneven-header sub-harmonic rumble.
+                            (p * 0.5).sin() * (0.48 + 0.18 * load_s)
+                                + p.sin() * 0.46
+                                + (p * 1.5).sin() * (0.28 + 0.18 * load_s)
+                                + (p * 2.0).sin() * (0.22 + 0.20 * load_s)
+                                + (p * 3.0).sin() * (0.10 + 0.14 * load_s)
+                                + (self.phase as f32 * 2.0 - 1.0) * (0.09 + 0.12 * load_s)
+                        }
+                        1 => {
+                            // V6/V8/V10/V12: crisp cross-plane/flat-plane upper harmonic sheen.
+                            (p * 0.5).sin() * 0.34
+                                + p.sin() * 0.48
+                                + (p * 1.5).sin() * (0.20 + 0.16 * load_s)
+                                + (p * 2.0).sin() * (0.30 + 0.28 * load_s)
+                                + (p * 3.0).sin() * (0.18 + 0.24 * load_s)
+                                + (p * 4.0).sin() * (0.10 + 0.18 * load_s * rpm_norm)
+                                + (self.phase as f32 * 2.0 - 1.0) * (0.10 + 0.15 * load_s)
+                        }
+                        _ => {
+                            // Inline: smooth balanced firing harmonics.
+                            (p * 0.5).sin() * 0.28
+                                + p.sin() * 0.50
+                                + (p * 1.5).sin() * (0.14 + 0.14 * load_s)
+                                + (p * 2.0).sin() * (0.28 + 0.26 * load_s)
+                                + (p * 3.0).sin() * (0.12 + 0.20 * load_s)
+                                + (p * 4.0).sin() * (0.06 + 0.12 * load_s * rpm_norm)
+                                + (self.phase as f32 * 2.0 - 1.0) * (0.10 + 0.14 * load_s)
+                        }
+                    };
+                    let cutoff = (0.06 + rpm_norm * 0.19 + load_s * 0.17).clamp(0.04, 0.52);
                     self.lp_eng += cutoff * (raw - self.lp_eng);
                     self.lp_eng * (0.09 + load_s * 0.09 + rpm_norm * 0.05).min(0.24)
                 };
+
+                // Off-throttle overrun / deceleration exhaust burble when lifting at mid-high RPM.
+                if load_s < 0.14 && rpm_norm > 0.28 && eng.speed_mps > 6.0 {
+                    let decel = ((0.14 - load_s) / 0.14) * ((rpm_norm - 0.28) / 0.72).min(1.0);
+                    let ov_hz = (24.0 + rpm_norm * 46.0) * doppler;
+                    self.overrun_phase = (self.overrun_phase + ov_hz * inv_sr_f) % 1.0;
+                    let pulse = (self.overrun_phase * std::f32::consts::TAU).sin();
+                    let burble = (pulse * 0.65 + n * 0.35) * decel * 0.036;
+                    e_raw += burble;
+                }
 
                 // Soft rev-limiter stutter near redline.
                 if rpm_s >= redline * 0.985 && load_s > 0.3 {
@@ -580,32 +674,92 @@ impl AudioMixer {
                     }
                 }
 
-                // Subtle transmission whine scaled by road speed and gear load.
+                // Transmission whine: gear-stepped dual-harmonic straight-cut racing whine vs
+                // subtle street helical hum.
                 if eng.speed_mps > 3.0 && eng.gear != 0 {
                     let rev_boost = if eng.gear < 0 { 2.4 } else { 1.0 };
-                    let g_hz = (360.0 + eng.speed_mps as f64 * 26.0) * doppler as f64;
-                    self.gear_phase = (self.gear_phase + g_hz * inv_sr) % 1.0;
-                    let tri = ((self.gear_phase as f32 * 4.0 - 2.0).abs() - 1.0) * 0.011 * rev_boost;
-                    e_raw += tri * (0.25 + 0.75 * load_s) * speed_norm.min(1.0);
+                    let gear_step = match eng.gear.unsigned_abs() {
+                        1 => 1.32,
+                        2 => 1.18,
+                        3 => 1.06,
+                        4 => 0.96,
+                        5 => 0.88,
+                        _ => 0.82,
+                    };
+                    if eng.is_straight_cut {
+                        let g_hz =
+                            (440.0 + eng.speed_mps as f64 * 34.0 * gear_step) * doppler as f64;
+                        self.gear_phase = (self.gear_phase + g_hz * inv_sr) % 1.0;
+                        let p1 = (self.gear_phase * std::f64::consts::TAU) as f32;
+                        let tri = (self.gear_phase as f32 * 4.0 - 2.0).abs() - 1.0;
+                        let whine = (tri * 0.62 + (p1 * 2.0).sin() * 0.38) * 0.028 * rev_boost;
+                        // Straight-cut gears whine loudly both under power and on engine braking!
+                        let load_env = 0.45 + 0.55 * load_s.max(if eng.braking { 0.4 } else { 0.0 });
+                        e_raw += whine * load_env * speed_norm.min(1.0);
+                    } else {
+                        let g_hz = (360.0 + eng.speed_mps as f64 * 26.0) * doppler as f64;
+                        self.gear_phase = (self.gear_phase + g_hz * inv_sr) % 1.0;
+                        let tri =
+                            ((self.gear_phase as f32 * 4.0 - 2.0).abs() - 1.0) * 0.011 * rev_boost;
+                        e_raw += tri * (0.25 + 0.75 * load_s) * speed_norm.min(1.0);
+                    }
                 }
 
-                // Soft turbo spool whistle under boost.
-                if eng.is_turbo && load_s > 0.30 && rpm_s > 2500.0 {
-                    let spool = ((rpm_s - 2500.0) / (redline - 2500.0).max(1500.0)).clamp(0.0, 1.0)
-                        * ((load_s - 0.30) / 0.70);
-                    let t_hz = (1800.0 + spool as f64 * 3200.0) * doppler as f64;
-                    self.turbo_phase = (self.turbo_phase + t_hz * inv_sr) % 1.0;
-                    let whistle = (self.turbo_phase * std::f64::consts::TAU).sin() as f32;
-                    e_raw += whistle * spool * 0.018;
+                // Forced induction acoustics: belt-driven linear supercharger whine OR
+                // inertia-lagged boost-pressure turbocharger spool whistle.
+                if eng.is_supercharged && rpm_s > 1500.0 {
+                    let sc_norm = ((rpm_s - 1500.0) / (redline - 1500.0).max(1500.0)).clamp(0.0, 1.0);
+                    let sc_hz = (1150.0 + sc_norm as f64 * 3900.0) * doppler as f64;
+                    self.turbo_phase = (self.turbo_phase + sc_hz * inv_sr) % 1.0;
+                    let p_sc = (self.turbo_phase * std::f64::consts::TAU) as f32;
+                    let whine = p_sc.sin() * 0.68 + (p_sc * 2.0).sin() * 0.32;
+                    e_raw += whine * sc_norm * (0.012 + load_s * 0.020);
+                } else if eng.is_turbo {
+                    let boost_pos = if self.boost_smooth > 0.02 {
+                        (self.boost_smooth / 1.15).clamp(0.0, 1.15)
+                    } else if eng.boost_bar == 0.0 && load_s > 0.30 && rpm_s > 2500.0 {
+                        ((rpm_s - 2500.0) / (redline - 2500.0).max(1500.0)).clamp(0.0, 1.0)
+                            * ((load_s - 0.30) / 0.70)
+                    } else {
+                        0.0
+                    };
+                    if boost_pos > 0.02 {
+                        let t_hz = (1750.0 + boost_pos as f64 * 3650.0) * doppler as f64;
+                        self.turbo_phase = (self.turbo_phase + t_hz * inv_sr) % 1.0;
+                        let whistle = (self.turbo_phase * std::f64::consts::TAU).sin() as f32;
+                        e_raw += whistle * boost_pos * 0.022;
+                    }
                 }
 
-                let e_sig = e_raw.clamp(-0.42, 0.42) * sfx_vol;
+                // Multi-pulse turbo BOV compressor flutter envelope.
+                if self.bov_flutter_rem > 0 {
+                    self.bov_flutter_rem -= 1;
+                    let frac = 1.0 - self.bov_flutter_rem as f32 / self.bov_flutter_total.max(1) as f32;
+                    let flutter_hz = 13.5 - frac * 3.5;
+                    self.bov_flutter_phase = (self.bov_flutter_phase + flutter_hz * inv_sr_f) % 1.0;
+                    let gate = ((self.bov_flutter_phase * std::f32::consts::TAU).sin().max(0.0)).powf(1.4);
+                    let decay = (1.0 - frac).powf(1.3);
+                    let tone_hz = 2900.0 - frac * 1500.0;
+                    let flutter = ((frac * tone_hz * 0.28 * std::f32::consts::TAU).sin() * 0.45 + n * 0.55)
+                        * gate
+                        * decay
+                        * 0.095;
+                    e_raw += flutter;
+                }
+
+                let e_sig = e_raw.clamp(-0.44, 0.44) * sfx_vol;
                 l += e_sig;
                 r += e_sig;
 
-                // Aerodynamic wind rush at speed.
+                // Aerodynamic wind rush + slipstream turbulent wake buffet.
                 if speed_norm > 0.14 {
-                    let wind = n * (speed_norm - 0.14) * 0.048 * sfx_vol;
+                    let buffet = if slipstream > 0.12 {
+                        let mod_wave = 0.65 + 0.35 * ((self.overrun_phase * 1.7 + i as f32 * 0.002).sin());
+                        1.0 + slipstream * 0.55 * mod_wave
+                    } else {
+                        1.0
+                    };
+                    let wind = n * (speed_norm - 0.14) * 0.048 * buffet * sfx_vol;
                     l += wind;
                     r += wind;
                 }
@@ -613,14 +767,15 @@ impl AudioMixer {
                 // Per-surface tire & road sound.
                 match surface {
                     1 if eng.speed_mps > 3.0 => {
-                        // Rumble strip periodic thump + mild tire scrub.
-                        let hz = (14.0 + eng.speed_mps * 1.15).clamp(14.0, 58.0);
+                        // Stereo wheel-panned rumble strip thump + suspension knock.
+                        let hz = (15.0 + eng.speed_mps * 1.20).clamp(15.0, 62.0);
                         self.curb_phase = (self.curb_phase + hz * inv_sr_f) % 1.0;
-                        let pulse = if self.curb_phase < 0.45 { 1.0 } else { -0.4 };
-                        self.lp_gravel += 0.09 * (pulse * 0.55 + n * 0.45 - self.lp_gravel);
-                        let cg = (eng.speed_mps / 28.0).clamp(0.18, 1.0) * 0.24 * sfx_vol;
-                        l += self.lp_gravel * cg;
-                        r += self.lp_gravel * cg * 0.94;
+                        let pulse = if self.curb_phase < 0.42 { 1.0 } else { -0.45 };
+                        let thump = (self.curb_phase * std::f32::consts::TAU).sin() * 0.40;
+                        self.lp_gravel += 0.10 * (pulse * 0.48 + thump + n * 0.34 - self.lp_gravel);
+                        let cg = (eng.speed_mps / 26.0).clamp(0.20, 1.0) * 0.25 * sfx_vol;
+                        l += self.lp_gravel * cg * curb_gain_l;
+                        r += self.lp_gravel * cg * curb_gain_r;
                     }
                     2 if eng.speed_mps > 2.0 => {
                         // Grass / gravel low rumble.
@@ -840,5 +995,70 @@ mod tests {
             sum_r += ch[1].unsigned_abs() as u64;
         }
         assert!(sum_r > sum_l, "expected right-panned whoosh sum_r={sum_r} > sum_l={sum_l}");
+    }
+
+    #[test]
+    fn stereo_curb_panning_turbo_bov_supercharger_and_straight_cut_render_cleanly() {
+        let mut m = AudioMixer::new();
+        // Left-side curb hit pans clearly louder to Left channel.
+        let pcm_l = m.render_frames(
+            2048,
+            EngineAudioState {
+                active: true,
+                rpm: 5200.0,
+                redline: 8000.0,
+                throttle: 0.1,
+                speed_mps: 36.0,
+                surface: 1,
+                curb_pan: -1.0,
+                is_straight_cut: true,
+                is_supercharged: true,
+                layout_kind: 3,
+                slipstream: 0.8,
+                gear: 3,
+                ..Default::default()
+            },
+        );
+        let (mut sl, mut sr) = (0u64, 0u64);
+        for ch in pcm_l.chunks_exact(2) {
+            sl += ch[0].unsigned_abs() as u64;
+            sr += ch[1].unsigned_abs() as u64;
+        }
+        assert!(sl > sr, "expected left curb pan sl={sl} > sr={sr}");
+
+        // High-boost throttle lift triggers multi-pulse BOV flutter without clipping.
+        let mut m_bov = AudioMixer::new();
+        let _ = m_bov.render_frames(
+            512,
+            EngineAudioState {
+                active: true,
+                rpm: 6200.0,
+                redline: 8000.0,
+                throttle: 1.0,
+                boost_bar: 1.1,
+                is_turbo: true,
+                layout_kind: 2,
+                speed_mps: 45.0,
+                gear: 4,
+                ..Default::default()
+            },
+        );
+        let pcm_bov = m_bov.render_frames(
+            2048,
+            EngineAudioState {
+                active: true,
+                rpm: 5800.0,
+                redline: 8000.0,
+                throttle: 0.0,
+                boost_bar: 0.2,
+                is_turbo: true,
+                layout_kind: 2,
+                speed_mps: 44.0,
+                gear: 4,
+                ..Default::default()
+            },
+        );
+        let peak = pcm_bov.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak > 300 && peak < 32767, "unexpected BOV peak={peak}");
     }
 }

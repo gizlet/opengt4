@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use opengt4_formats::specdb::{
-    CarSpecRecord, RaceEventRecord, SpecDatabase, SpecPartInfo,
+    CarSpecRecord, LicenseTestRecord, RaceEventRecord, SpecDatabase, SpecPartInfo,
 };
 
 use crate::physics::{TireCompound, TuningSetup};
@@ -398,6 +398,14 @@ pub struct RacePayout {
     pub prize_car_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct LicensePayout {
+    pub bonus_cr: u64,
+    pub prize_car_id: Option<String>,
+    /// `(tier, medal_level)` when completing all tests in a license tier at Bronze(3)/Silver(2)/Gold(1).
+    pub tier_cleared: Option<(u8, u8)>,
+}
+
 impl CareerState {
     pub fn active(&self) -> Option<&OwnedCar> {
         self.garage.get(self.active_car)
@@ -747,6 +755,102 @@ impl CareerState {
         }
     }
 
+    /// Record a license test completion, granting per-test credit rewards AND checking
+    /// All-Bronze / All-Silver / All-Gold tier completion for deterministic License Prize Cars.
+    pub fn record_license_finish_full(
+        &mut self,
+        test: &LicenseTestRecord,
+        medal: u8,
+        available_cars: &[String],
+        db: Option<&SpecDatabase>,
+    ) -> LicensePayout {
+        let bonus_cr = self.record_license_finish(&test.code, medal);
+        if medal == 0 || medal > 3 {
+            return LicensePayout {
+                bonus_cr: 0,
+                prize_car_id: None,
+                tier_cleared: None,
+            };
+        }
+        let mut prize_car_id = None;
+        let mut tier_cleared = None;
+        if let Some(db) = db {
+            let tier_tests: Vec<&LicenseTestRecord> =
+                db.licenses.iter().filter(|l| l.tier == test.tier).collect();
+            if !tier_tests.is_empty() {
+                // Evaluate All-Bronze (3), All-Silver (2), and All-Gold (1) in ascending prestige.
+                for target_medal in [3u8, 2u8, 1u8] {
+                    let all_met = tier_tests.iter().all(|l| {
+                        self.license_medals
+                            .get(&l.code)
+                            .is_some_and(|&m| m >= 1 && m <= target_medal)
+                    });
+                    if !all_met {
+                        continue;
+                    }
+                    let key = format!("lic_tier_{}_m{}", test.tier, target_medal);
+                    if self.series_cleared.insert(key) {
+                        tier_cleared = Some((test.tier, target_medal));
+                        if !available_cars.is_empty() {
+                            let owned: HashSet<&str> =
+                                self.garage.iter().map(|c| c.car_id.as_str()).collect();
+                            let mut pool: Vec<&String> = available_cars
+                                .iter()
+                                .filter(|c| !owned.contains(c.as_str()))
+                                .collect();
+                            if pool.is_empty() {
+                                pool = available_cars.iter().collect();
+                            }
+                            pool.sort_by_key(|c| dealership_price_cr(db.car(c)));
+                            let prestige = ((test.tier as usize) * 3 + (4 - target_medal as usize))
+                                .clamp(1, 18);
+                            let band_hi = (pool.len() * prestige / 18).clamp(1, pool.len());
+                            let band_lo = (band_hi * 2 / 3).min(band_hi - 1);
+                            let h = fnv1a_u32(
+                                format!("lic_prize:{}:{target_medal}", test.tier).as_bytes(),
+                            ) as usize;
+                            let idx = band_lo + (h % (band_hi - band_lo).max(1));
+                            let pick = pool[idx.min(pool.len() - 1)].clone();
+                            self.grant_prize_car(&pick);
+                            prize_car_id = Some(pick);
+                        }
+                    }
+                }
+            }
+        }
+        LicensePayout {
+            bonus_cr,
+            prize_car_id,
+            tier_cleared,
+        }
+    }
+
+    /// Return `(bronze_plus, silver_plus, gold, total)` completion counts for a license tier (`0=B..4=S`).
+    pub fn license_tier_progress(&self, tier: u8, db: Option<&SpecDatabase>) -> (usize, usize, usize, usize) {
+        let Some(db) = db else {
+            return (0, 0, 0, 0);
+        };
+        let mut bronze = 0usize;
+        let mut silver = 0usize;
+        let mut gold = 0usize;
+        let mut total = 0usize;
+        for l in db.licenses.iter().filter(|l| l.tier == tier) {
+            total += 1;
+            if let Some(&m) = self.license_medals.get(&l.code) {
+                if (1..=3).contains(&m) {
+                    bronze += 1;
+                    if m <= 2 {
+                        silver += 1;
+                    }
+                    if m == 1 {
+                        gold += 1;
+                    }
+                }
+            }
+        }
+        (bronze, silver, gold, total)
+    }
+
     pub fn record_mission_finish(&mut self, code: &str, cleared: bool) -> u64 {
         self.day = self.day.saturating_add(1);
         if cleared && self.mission_cleared.insert(code.to_string()) {
@@ -885,7 +989,7 @@ pub fn classify_course_category(code: &str) -> CourseCategory {
     if lc.contains("wet") || lc.contains("rain") {
         return CourseCategory::Wet;
     }
-    for kw in ["snow", "ice", "dirt", "canyon", "tahiti", "chamonix", "cathedral", "swiss", "rally", "smoky"] {
+    for kw in ["snow", "ice", "dirt", "canyon", "tahiti", "chamonix", "cathedral", "swiss", "rally", "smoky", "yosemite", "smtsouth"] {
         if lc.contains(kw) {
             return CourseCategory::DirtSnow;
         }
@@ -899,6 +1003,100 @@ pub fn classify_course_category(code: &str) -> CourseCategory {
         }
     }
     CourseCategory::Real
+}
+
+/// Compute realistic target distance (meters), rolling-start flag, and `[gold, silver, bronze]`
+/// target times (seconds) for any of the 53 license tests based on tier (`0=B..4=S`), test number,
+/// and mounted track length.
+///
+/// - B / A tests (`0..=1`): shorter technical sector sprints (`650..1600 m`) for early tests,
+///   graduating to a full lap on the final graduation test (`#8` / `#16`).
+/// - IB / IA tests (`2..=3`): mid-to-long sector sprints (`1100..2600 m`) and rolling starts on
+///   high-speed cornering drills.
+/// - S-License (`4`): full-lap time attacks (capped at `5000 m` sector on 20 km endurance stages
+///   so handheld sessions stay brisk and replayable).
+pub fn license_test_parameters(track_length: f32, tier: u8, number: u8) -> (f32, bool, [f32; 3]) {
+    let tl = track_length.clamp(800.0, 25_000.0);
+    let (target_dist_m, rolling_start) = match tier {
+        0 => {
+            // National B: starting/braking/cornering fundamentals.
+            if number >= 8 {
+                (tl.min(3_200.0), false)
+            } else {
+                let d = (650.0 + f32::from(number.saturating_sub(1)) * 130.0).min(tl * 0.85);
+                (d.max(550.0), number >= 5)
+            }
+        }
+        1 => {
+            // National A: fast corners & wet/city precision.
+            if number >= 8 {
+                (tl.min(3_800.0), false)
+            } else {
+                let d = (850.0 + f32::from(number.saturating_sub(1)) * 165.0).min(tl * 0.90);
+                (d.max(700.0), number >= 4)
+            }
+        }
+        2 | 3 => {
+            // International B / A: technical sectors & high-speed complexes.
+            if number >= 8 {
+                (tl.min(4_500.0), true)
+            } else {
+                let d = (1_100.0 + f32::from(number.saturating_sub(1)) * 210.0).min(tl * 0.92);
+                (d.max(900.0), number >= 3)
+            }
+        }
+        _ => {
+            // Super License (S): full-lap graduation attacks.
+            (tl.min(5_500.0), true)
+        }
+    };
+    let avg_mps = match tier {
+        0 => 31.0,
+        1 => 35.0,
+        2 => 39.0,
+        3 => 43.0,
+        _ => 47.0,
+    };
+    let start_pen = if rolling_start { 1.2 } else { 3.2 };
+    let gold = (target_dist_m / avg_mps + start_pen).max(12.0);
+    let silver = gold * 1.055;
+    let bronze = gold * 1.135;
+    (target_dist_m, rolling_start, [gold, silver, bronze])
+}
+
+/// Deterministically assign a tier-appropriate loaner car from the mounted catalog so any
+/// license test is immediately playable (even on Day 1 before purchasing a garage car).
+pub fn pick_license_loaner_car(
+    tier: u8,
+    test_number: u8,
+    available_cars: &[String],
+    db: Option<&SpecDatabase>,
+) -> Option<String> {
+    if available_cars.is_empty() {
+        return None;
+    }
+    let mut ranked: Vec<(&String, u32)> = available_cars
+        .iter()
+        .map(|cid| {
+            let ps = db
+                .and_then(|d| d.car(cid))
+                .map_or(180u32, |r| u32::from(r.peak_ps.max(80)));
+            (cid, ps)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    let n = ranked.len();
+    let (lo_f, hi_f) = match tier {
+        0 => (0.00f32, 0.35f32),
+        1 => (0.20, 0.55),
+        2 => (0.35, 0.72),
+        3 => (0.55, 0.88),
+        _ => (0.72, 1.00),
+    };
+    let lo = ((n as f32 * lo_f) as usize).min(n - 1);
+    let hi = ((n as f32 * hi_f).ceil() as usize).clamp(lo + 1, n);
+    let idx = lo + (usize::from(test_number) % (hi - lo));
+    Some(ranked[idx.min(n - 1)].0.clone())
 }
 
 /// Format credit integer with ASCII comma grouping (e.g. `12345` -> `"12,345"`).
@@ -987,5 +1185,50 @@ mod tests {
         assert_eq!(c.day, 2);
         assert!(c.garage.len() >= 2);
         assert_eq!(format_credits(12_345_678), "12,345,678");
+    }
+
+    #[test]
+    fn license_tier_completion_grants_bronze_and_gold_prize_cars() {
+        let mut db = SpecDatabase::default();
+        db.licenses = vec![
+            LicenseTestRecord {
+                code: "b0001".into(),
+                tier: 0,
+                number: 1,
+                name_en: "B-1".into(),
+                name_zh: "B-1".into(),
+                course_code: "c1".into(),
+            },
+            LicenseTestRecord {
+                code: "b0002".into(),
+                tier: 0,
+                number: 2,
+                name_en: "B-2".into(),
+                name_zh: "B-2".into(),
+                course_code: "c1".into(),
+            },
+        ];
+        let cars: Vec<String> = (0..6).map(|i| format!("car_{i}")).collect();
+        let mut c = CareerState::default();
+
+        // Clearing only 1 of 2 grants Cr but no tier prize car yet.
+        let p1 = c.record_license_finish_full(&db.licenses[0], 3, &cars, Some(&db));
+        assert_eq!(p1.bonus_cr, 600);
+        assert!(p1.prize_car_id.is_none());
+
+        // Clearing 2nd at Bronze grants All-Bronze tier prize car!
+        let p2 = c.record_license_finish_full(&db.licenses[1], 3, &cars, Some(&db));
+        assert!(p2.prize_car_id.is_some());
+        assert_eq!(p2.tier_cleared, Some((0, 3)));
+        assert_eq!(c.garage.len(), 1);
+
+        // Upgrading both to Gold triggers All-Gold prize car!
+        let _ = c.record_license_finish_full(&db.licenses[0], 1, &cars, Some(&db));
+        let pg = c.record_license_finish_full(&db.licenses[1], 1, &cars, Some(&db));
+        assert!(pg.prize_car_id.is_some());
+        assert_eq!(pg.tier_cleared, Some((0, 1)));
+        assert_eq!(c.garage.len(), 3); // All-Bronze + All-Silver + All-Gold!
+        assert_eq!(c.license_tier_progress(0, Some(&db)), (2, 2, 2, 2));
+        assert!(pick_license_loaner_car(4, 1, &cars, Some(&db)).is_some());
     }
 }

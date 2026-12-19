@@ -40,12 +40,14 @@ use opengt4_gfx::{
 use opengt4_pack::v2::{BakedCarAsset, PackV2Reader};
 use opengt4_pack::{self, PackFormat, PackMode, PackOptions, PackPreset};
 use opengt4_sim::career::{
-    format_credits, resolve_part_offer, used_car_lot, CareerState, CourseCategory, PartSlot,
+    format_credits, license_test_parameters, resolve_part_offer, used_car_lot, CareerState,
+    CourseCategory, PartSlot,
 };
 use opengt4_sim::ghost::GhostRecording;
 use opengt4_sim::physics::{CarSpecs, DriveInput};
 use opengt4_sim::race::{
-    AiDifficulty, RaceCameraMode, RaceEntry, RaceMode, RacePhase, RaceSession, SimParticle,
+    AiDifficulty, LicenseConfig, RaceCameraMode, RaceEntry, RaceMode, RacePhase, RaceSession,
+    SimParticle,
 };
 use opengt4_sim::replay::{
     compute_doppler, ReplayCamMode, ReplayPlayer, ReplayRecording, REPLAY_SPEEDS,
@@ -2441,7 +2443,13 @@ fn run_game(
                                         RacePhase::Racing
                                     };
                                 }
-                                1 => sess.restart(auto_tx),
+                                1 => {
+                                    sess.restart(auto_tx);
+                                    if let Some(ref mut acr) = active_career_race {
+                                        acr.settled = false;
+                                        acr.payout_banner = None;
+                                    }
+                                }
                                 2 => {
                                     if sess.replay.frames.len() >= 15 {
                                         transition_to_replay = true;
@@ -2539,6 +2547,10 @@ fn run_game(
                         let _ = ev;
                         if confirm {
                             sess.restart(auto_tx);
+                            if let Some(ref mut acr) = active_career_race {
+                                acr.settled = false;
+                                acr.payout_banner = None;
+                            }
                         } else if (reset_car || cam_cycle) && !sess.replay.frames.is_empty() {
                             transition_to_replay = true;
                         } else if back_pause {
@@ -2696,13 +2708,34 @@ fn run_game(
                                                 s
                                             }
                                             CareerRaceKind::License { test } => {
-                                                let lt = ev.last_completed_lap.unwrap_or(999.0);
-                                                let [tg, ts, tb] = license_target_times(sess.runway.track_length, test.tier);
-                                                let medal = if lt <= tg { 1 } else if lt <= ts { 2 } else if lt <= tb { 3 } else { 0 };
-                                                let cr = career.record_license_finish(&test.code, medal);
-                                                let ml = match medal { 1 => "GOLD", 2 => "SILVER", 3 => "BRONZE", _ => "TRY AGAIN" };
-                                                sess.phase = RacePhase::Finished;
-                                                format!("{}  {}  ({:.2}s)  +{} CR", test.code.to_uppercase(), ml, lt, format_credits(cr))
+                                                if let Some(reason) = sess.license_failed {
+                                                    format!("{}  FAIL ({reason})", test.code.to_uppercase())
+                                                } else {
+                                                    let lt = ev.last_completed_lap.unwrap_or(sess.player().finish_time);
+                                                    let [tg, ts, tb] = sess
+                                                        .license_cfg
+                                                        .as_ref()
+                                                        .map(|c| c.target_times)
+                                                        .unwrap_or_else(|| license_target_times(sess.runway.track_length, test.tier));
+                                                    let medal = if lt <= tg { 1 } else if lt <= ts { 2 } else if lt <= tb { 3 } else { 0 };
+                                                    let pay = career.record_license_finish_full(
+                                                        test, medal, &catalog.cars, specdb,
+                                                    );
+                                                    let ml = match medal { 1 => "GOLD", 2 => "SILVER", 3 => "BRONZE", _ => "TRY AGAIN" };
+                                                    sess.phase = RacePhase::Finished;
+                                                    let mut s = format!("{}  {}  ({:.2}s)  +{} CR", test.code.to_uppercase(), ml, lt, format_credits(pay.bonus_cr));
+                                                    if let Some(ref pc) = pay.prize_car_id {
+                                                        let tlbl = opengt4_formats::specdb::LicenseTestRecord::tier_label(test.tier);
+                                                        let badge_txt = match pay.tier_cleared.map(|x| x.1) {
+                                                            Some(1) => format!("{tlbl} LICENSE ALL GOLD"),
+                                                            Some(2) => format!("{tlbl} LICENSE ALL SILVER"),
+                                                            _ => format!("{tlbl} LICENSE PASSED"),
+                                                        };
+                                                        s.push_str(&format!("  PRIZE: {}", car_display_name(specdb, pc, zh, true)));
+                                                        acr.prize_reveal = Some((pc.clone(), badge_txt));
+                                                    }
+                                                    s
+                                                }
                                             }
                                             CareerRaceKind::Mission { mission } => {
                                                 let cleared = rank == 1;
@@ -2829,6 +2862,26 @@ fn run_game(
                                     }
                                 }
                             }
+                            // Probe left & right front tires for stereo wheel-specific curb panning.
+                            let ht = pr.specs.half_track.clamp(0.65, 1.05);
+                            let left_curb = sess
+                                .runway
+                                .sample_ground(p_pos[0] - p_right[0] * ht, p_pos[2] - p_right[2] * ht, p_pos[1] + 0.6)
+                                .is_some_and(|h| h.surface == SurfaceKind::Curb);
+                            let right_curb = sess
+                                .runway
+                                .sample_ground(p_pos[0] + p_right[0] * ht, p_pos[2] + p_right[2] * ht, p_pos[1] + 0.6)
+                                .is_some_and(|h| h.surface == SurfaceKind::Curb);
+                            let curb_pan = match (left_curb, right_curb) {
+                                (true, false) => -1.0,
+                                (false, true) => 1.0,
+                                _ => 0.0,
+                            };
+                            let eff_surf_code = if (left_curb || right_curb) && surf_code == 0 {
+                                1
+                            } else {
+                                surf_code
+                            };
                             eng_audio = EngineAudioState {
                                 active: true,
                                 rpm: pr.state.rpm,
@@ -2838,8 +2891,8 @@ fn run_game(
                                 tire_slip: pr.state.tire_slip,
                                 off_track: pr.state.surface == SurfaceKind::OffTrack,
                                 cylinders: pr.specs.cylinders,
-                                surface: surf_code,
-                                is_turbo: player_is_turbo,
+                                surface: eff_surf_code,
+                                is_turbo: player_is_turbo || pr.specs.is_forced_induction,
                                 is_raining: renderer.env.sky_mode == 3,
                                 in_tunnel: sess.player_tunnel > 0.30,
                                 tunnel_wet: sess.player_tunnel,
@@ -2849,6 +2902,12 @@ fn run_game(
                                 gear: pr.state.gear,
                                 braking: pr.state.braking,
                                 afterfire: pr.state.afterfire_timer > 0.10,
+                                boost_bar: pr.state.boost_bar,
+                                is_supercharged: pr.specs.is_supercharged,
+                                is_straight_cut: pr.specs.is_straight_cut,
+                                layout_kind: pr.specs.engine_layout,
+                                curb_pan,
+                                slipstream: pr.state.slipstream_factor,
                             };
                         }
                     }
@@ -3087,6 +3146,19 @@ fn run_game(
                         let tuned = sess.racers[pi].specs.with_tuning(&req.tuning);
                         sess.racers[pi].specs = tuned;
                         sess.bspec_order = req.bspec.then_some((3, false));
+                        if let CareerRaceKind::License { ref test } = req.kind {
+                            let (dist_m, rolling, targets) = license_test_parameters(
+                                sess.runway.track_length,
+                                test.tier,
+                                test.number,
+                            );
+                            sess.set_license_config(LicenseConfig {
+                                test_code: test.code.clone(),
+                                target_times: targets,
+                                target_dist_m: dist_m,
+                                rolling_start: rolling,
+                            });
+                        }
                         sess.camera.mode = camera_mode;
                         sess.reapply_start_camera();
                         if audio_ok {

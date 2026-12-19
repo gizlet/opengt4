@@ -119,6 +119,8 @@ fn mode_label(mode: RaceMode, zh: bool) -> &'static str {
         (RaceMode::TimeTrial, true) => "计时挑战",
         (RaceMode::FreeRun, false) => "FREE RUN",
         (RaceMode::FreeRun, true) => "自由驾驶",
+        (RaceMode::LicenseTest, false) => "LICENSE TEST",
+        (RaceMode::LicenseTest, true) => "驾照考试",
     }
 }
 
@@ -1107,6 +1109,74 @@ pub fn draw_race_hud_ex(
         }
     }
 
+    // License Test Target Splits & Finish-Gate Distance Card (top-left below header).
+    if race.mode == RaceMode::LicenseTest && matches!(race.phase, RacePhase::Countdown | RacePhase::Racing) {
+        if let Some(ref cfg) = race.license_cfg {
+            let lx = tl_x;
+            let ly = left_sub_y + 4.0 * s;
+            let lw = 216.0 * s;
+            let lh = 86.0 * s;
+            hud.rect(lx, ly, lw, lh, [0.03, 0.05, 0.10, 0.82]);
+            hud.rect(lx, ly, 4.0 * s, lh, [1.0, 0.84, 0.22, 0.96]);
+            hud.rect_outline(lx, ly, lw, lh, 1.1, [0.36, 0.54, 0.82, 0.72]);
+            let rem = (cfg.target_dist_m - p.total_progress).max(0.0);
+            let frac = (p.total_progress / cfg.target_dist_m.max(1.0)).clamp(0.0, 1.0);
+            let hdr = format!(
+                "{}   {}: {:.0}m",
+                cfg.test_code.to_ascii_uppercase(),
+                tr(zh, "FINISH", "终点"),
+                rem
+            );
+            hud.text_shadow(&hdr, lx + 10.0 * s, ly + 7.0 * s, 1.25 * s, [1.0, 0.92, 0.42, 1.0]);
+            // Finish-gate progress bar.
+            let bx = lx + 10.0 * s;
+            let by = ly + 26.0 * s;
+            let bw = lw - 20.0 * s;
+            hud.rect(bx, by, bw, 6.0 * s, [0.14, 0.18, 0.28, 0.92]);
+            hud.rect(bx, by, bw * frac, 6.0 * s, [0.28, 0.86, 1.0, 0.96]);
+            // Target medal times.
+            let [tg, ts, tb] = cfg.target_times;
+            hud.text_shadow(
+                &format!("G {:.2}s   S {:.2}s   B {:.2}s", tg, ts, tb),
+                lx + 10.0 * s,
+                ly + 40.0 * s,
+                1.12 * s,
+                [0.92, 0.95, 1.0, 0.96],
+            );
+            let warn = if race.off_track_dq_timer > 0.15 {
+                let left_s = (1.25 - race.off_track_dq_timer).max(0.0);
+                (
+                    format!("{} {:.1}s", tr(zh, "OFF TRACK DQ!", "驶出赛道判负!"), left_s),
+                    [1.0, 0.30, 0.22, 1.0],
+                )
+            } else {
+                (
+                    tr(zh, "GOLD GHOST ACTIVE · CLEAN RUN", "金牌幽灵领跑 · 禁撞墙/抄近道").to_string(),
+                    [0.64, 0.82, 0.98, 0.90],
+                )
+            };
+            hud.text_shadow(&warn.0, lx + 10.0 * s, ly + 62.0 * s, 1.04 * s, warn.1);
+        }
+    }
+
+    // Aerodynamic Slipstream Draft Pill (subtle cyan indicator when actively in a tow).
+    if race.phase == RacePhase::Racing && st.slipstream_factor > 0.22 {
+        let a = ((st.slipstream_factor - 0.20) / 0.80).clamp(0.35, 1.0);
+        let dw = 104.0 * s;
+        let dh = 24.0 * s;
+        let dx = (fw - dw) * 0.5;
+        let dy = fh - 74.0 * s;
+        hud.rect(dx, dy, dw, dh, [0.02, 0.14, 0.24, 0.78 * a]);
+        hud.rect_outline(dx, dy, dw, dh, 1.3, [0.26, 0.88, 1.0, 0.94 * a]);
+        hud.text_center(
+            tr(zh, ">> DRAFT <<", ">> 尾流加速 <<"),
+            dx + dw * 0.5,
+            dy + 6.0 * s,
+            1.15 * s,
+            [0.62, 0.96, 1.0, a],
+        );
+    }
+
     if p.wrong_way && race.phase == RacePhase::Racing {
         if let Some(ww) = auth_hud.and_then(|a| a.wrongway) {
             let sz = 58.0 * s;
@@ -1192,22 +1262,58 @@ pub fn draw_race_hud_ex(
         }
     }
 
-    // Finish standings overlay.
+    // Finish standings overlay (or GT4 License Test FAIL / MEDAL plate).
     if race.phase == RacePhase::Finished {
         hud.rect(0.0, 0.0, fw, fh, [0.02, 0.03, 0.06, 0.58]);
         let mw = (560.0 * s).min(fw - 36.0 * s);
         let mh = 150.0 * s + race.racers.len() as f32 * 34.0 * s;
         let mx = (fw - mw) * 0.5;
         let my = (fh - mh) * 0.5;
+        let is_lic_fail = race.license_failed.is_some();
         hud.rect(mx, my, mw, mh, [0.05, 0.08, 0.14, 0.94]);
-        hud.rect_outline(mx, my, mw, mh, 2.0, [1.0, 0.84, 0.22, 0.95]);
-        let headline = if zh {
+        let border_col = if is_lic_fail {
+            [0.98, 0.22, 0.20, 0.96]
+        } else {
+            [1.0, 0.84, 0.22, 0.95]
+        };
+        hud.rect_outline(mx, my, mw, mh, 2.0, border_col);
+        let headline = if is_lic_fail {
+            tr(zh, "FAIL — DISQUALIFIED", "不合格 — 取消成绩").to_string()
+        } else if race.mode == RaceMode::LicenseTest {
+            if let Some(ref cfg) = race.license_cfg {
+                let lt = p.finish_time;
+                let [tg, ts, tb] = cfg.target_times;
+                if lt <= tg {
+                    tr(zh, "GOLD AWARD!", "荣获金牌!").to_string()
+                } else if lt <= ts {
+                    tr(zh, "SILVER AWARD!", "荣获银牌!").to_string()
+                } else if lt <= tb {
+                    tr(zh, "BRONZE AWARD!", "荣获铜牌!").to_string()
+                } else {
+                    tr(zh, "FAIL — TIME OVER", "不合格 — 超时").to_string()
+                }
+            } else {
+                tr(zh, "FINISH!", "完赛!").to_string()
+            }
+        } else if zh {
             format!("完赛 - 第 {} 名", p.rank)
         } else {
             format!("FINISH - {}", ordinal(p.rank))
         };
-        hud.text_center(&headline, fw * 0.5, my + 20.0 * s, 3.6 * s, [1.0, 0.90, 0.28, 1.0]);
-        if race.new_record_this_race {
+        let head_col = if is_lic_fail {
+            [1.0, 0.34, 0.28, 1.0]
+        } else {
+            [1.0, 0.90, 0.28, 1.0]
+        };
+        hud.text_center(&headline, fw * 0.5, my + 20.0 * s, 3.4 * s, head_col);
+        if let Some(reason) = race.license_failed {
+            let msg = if zh {
+                if reason.contains("WALL") { "重撞赛道护栏，考试直接终止" } else { "驶出赛道边界超时，考试直接终止" }
+            } else {
+                reason
+            };
+            hud.text_center(msg, fw * 0.5, my + 52.0 * s, 1.48 * s, [1.0, 0.62, 0.56, 1.0]);
+        } else if race.new_record_this_race {
             hud.text_center(
                 tr(zh, "NEW COURSE RECORD!", "刷新赛道纪录!"),
                 fw * 0.5,

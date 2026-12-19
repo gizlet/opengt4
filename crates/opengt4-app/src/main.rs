@@ -22,7 +22,7 @@ use opengt4_formats::inst::InstBank;
 use opengt4_formats::math::{dot, length, sub, Aabb, Mat4};
 use opengt4_formats::mdls::{self, CarAsset, CourseAsset, SceneMesh, WheelPlacement};
 use opengt4_formats::math::Mat4 as GfxMat4;
-use opengt4_formats::mot1::parse_gtrc_header;
+use opengt4_formats::mot1::{parse_gtrc_header, parse_gtrc_track};
 use opengt4_formats::mpeg2::PssIntroReader;
 use opengt4_formats::pss::scan_iso_pss_streams;
 use opengt4_formats::rep4::Rep4Bank;
@@ -124,6 +124,7 @@ GAME & VIEWER OPTIONS:
   --font <FILE>             Optional TTF/OTF/TTC override for HUD/CJK text
   --fps                     Show live FPS / frame-time / draw-call overlay (toggle F3)
   --bench <FRAMES>          Run uncapped 6-car race benchmark and print FPS/P99/DC stats
+  --bench-menu <FRAMES>     Run uncapped GT World Map panning benchmark and print FPS/P99
   --shading <MODE>          textured | clay | normals | wireframe (default: textured)
   --info                    Print disc, volume, directory, and SpecDB summary
   --list-cars               Print discovered car asset IDs
@@ -343,6 +344,7 @@ struct AppArgs {
     font_path: Option<PathBuf>,
     show_fps: bool,
     bench_frames: Option<usize>,
+    bench_menu_frames: Option<usize>,
     cam: Option<String>,
     orbit: Option<(f32, f32, f32)>,
     headless_stats: bool,
@@ -389,6 +391,7 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
         font_path: None,
         show_fps: false,
         bench_frames: None,
+        bench_menu_frames: None,
         cam: None,
         orbit: None,
         headless_stats: false,
@@ -563,6 +566,16 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
                         .clamp(10, 20_000),
                 );
             }
+            "--bench-menu" => {
+                i += 1;
+                cfg.bench_menu_frames = Some(
+                    args.get(i)
+                        .ok_or("--bench-menu requires a frame count")?
+                        .parse::<usize>()
+                        .map_err(|_| "invalid --bench-menu frame count")?
+                        .clamp(10, 20_000),
+                );
+            }
             "--cam" => {
                 i += 1;
                 cfg.cam = Some(args.get(i).ok_or("--cam requires X,Y,Z,YAW,PITCH")?.clone());
@@ -687,6 +700,9 @@ fn run_app(args: &[String]) -> Result<(), String> {
     }
     if let Some(frames) = cfg.bench_frames {
         return run_bench(&source, pack_v2.as_ref(), &catalog, specdb.as_ref(), &cfg, frames);
+    }
+    if let Some(frames) = cfg.bench_menu_frames {
+        return run_bench_menu(&source, &catalog, specdb.as_ref(), &cfg, frames);
     }
     if cfg.test_career {
         return run_test_career(&catalog, specdb.as_ref());
@@ -1085,6 +1101,11 @@ fn build_race_session(
         skip_countdown,
     );
     session.rep4 = rep4;
+    let start_cam = source
+        .read_file("cameras/start.cam")
+        .ok()
+        .and_then(|b| parse_gtrc_track(&b).ok());
+    session.set_start_cam(start_cam);
     session.max_particles = if renderer.quality == QualityPreset::Handheld { 96 } else { 160 };
     Ok((session, handles))
 }
@@ -2824,8 +2845,7 @@ fn run_game(
                         sess.racers[pi].specs = tuned;
                         sess.bspec_order = req.bspec.then_some((3, false));
                         sess.camera.mode = camera_mode;
-                        let p_state = sess.player().state;
-                        sess.camera.snap_to(&p_state);
+                        sess.reapply_start_camera();
                         if audio_ok {
                             let (eset, turbo) = load_car_engine_sound_ex(
                                 source,
@@ -2916,8 +2936,7 @@ fn run_game(
                         sess.best_ghost = load_ghost_for_course(save_writes, &cid);
                     }
                     sess.camera.mode = camera_mode;
-                    let p_state = sess.player().state;
-                    sess.camera.snap_to(&p_state);
+                    sess.reapply_start_camera();
                     let car_lbl = car_display_name(specdb, &catalog.cars[car_idx], zh, true);
                     win.set_title(&format!("opengt4 — {} @ {}", car_lbl, sess.course_name));
                     if audio_ok {
@@ -4041,6 +4060,12 @@ fn run_bench(
 
     let (dw, dh) = win.drawable_size();
     let aspect = dw as f32 / dh as f32;
+    let mut race_hud_art = RaceHudArt::load_from_source(source, &mut renderer);
+    let hud_extras = HudExtras {
+        quality_label: renderer.quality.label(zh),
+        race_hud: Some(&race_hud_art),
+        ..Default::default()
+    };
     let autopilot = |s: &RaceSession| -> DriveInput {
         let p = s.player();
         let steer = if let Some(tgt) = s.runway.sample_ribbon_at(p.v_coord + 22.0) {
@@ -4085,7 +4110,7 @@ fn run_bench(
             &rc,
             &rp,
             false,
-            |hud| draw_race_hud(hud, dw, dh, &sess, 0, true, None, cur_scale, zh),
+            |hud| draw_race_hud_ex(hud, dw, dh, &sess, 0, true, None, cur_scale, zh, &hud_extras),
         );
         win.swap();
     }
@@ -4122,7 +4147,7 @@ fn run_bench(
             &rc,
             &rp,
             false,
-            |hud| draw_race_hud(hud, dw, dh, &sess, 0, true, None, cur_scale, zh),
+            |hud| draw_race_hud_ex(hud, dw, dh, &sess, 0, true, None, cur_scale, zh, &hud_extras),
         );
         let cpu_t = ft.elapsed().as_secs_f64() * 1000.0;
         win.swap();
@@ -4178,6 +4203,117 @@ fn run_bench(
         sum_c_tris / n as u64,
         last_stats.vram_bytes as f64 / (1024.0 * 1024.0),
     );
+    race_hud_art.destroy(&mut renderer);
+    Ok(())
+}
+
+/// Uncapped GT World Map (`TopRoot`) smooth panning & cursor glide benchmark.
+fn run_bench_menu(
+    source: &AssetSource,
+    catalog: &SimCatalog,
+    specdb: Option<&SpecDatabase>,
+    cfg: &AppArgs,
+    frames: usize,
+) -> Result<(), String> {
+    let zh = cfg.lang.unwrap_or(UiLang::Zh).resolve_zh();
+    let (win, gpu) = open_window_and_gfx(
+        "opengt4-bench-menu",
+        cfg.width,
+        cfg.height,
+        false,
+        cfg.backend,
+        Some(false),
+    )?;
+    let font_cfg = resolve_font_config(cfg.font_path.as_deref());
+    let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
+    load_disc_fonts_from_source(source, &mut renderer);
+    let (dw, dh) = win.drawable_size();
+    let vw = logical_view_width(dw, dh);
+    let mut ui_art = UiArt::load_from_source(source, &mut renderer, 640, 480);
+    let mut world_map = WorldMapData::load_from_source(source, &mut renderer);
+    let mut map_state = WorldMapState::default();
+    let stops = ["Home", "ExtremeHall", "UsedCarUSA", "LicenseCentre", "Home"];
+    if !map_state.focus_by_id(&world_map, stops[0], true, vw) {
+        map_state.focus_node(&world_map, 0, true, vw);
+    }
+    let active_label = catalog
+        .cars
+        .first()
+        .map(|cid| car_display_name(specdb, cid, zh, true))
+        .unwrap_or("GT");
+    let hdr = WorldMapHeader {
+        zh,
+        credits: 48_250,
+        day: 12,
+        active_car_label: active_label,
+        active_car_rgb: [0.85, 0.14, 0.16],
+        has_active_car: true,
+        garage_empty: false,
+        toast: None,
+    };
+
+    for _ in 0..15 {
+        map_state.update(&world_map, 1.0 / 60.0, vw);
+        renderer.render_ui_frame(dw, dh, |hud| {
+            draw_authentic_world_map(hud, dw, dh, &world_map, &map_state, &ui_art, &hdr);
+        });
+        win.swap();
+    }
+
+    let mut times_ms = Vec::with_capacity(frames);
+    let mut sum_cpu_ms = 0.0f64;
+    let mut sum_swap_ms = 0.0f64;
+    let t_start = Instant::now();
+    for f in 0..frames {
+        while let Some(ev) = win.poll_event() {
+            if matches!(ev, SdlEvent::Quit) {
+                break;
+            }
+        }
+        if f > 0 && f % 30 == 0 {
+            let stop = stops[(f / 30) % stops.len()];
+            let _ = map_state.focus_by_id(&world_map, stop, false, vw);
+        }
+        let ft = Instant::now();
+        map_state.update(&world_map, 1.0 / 60.0, vw);
+        renderer.render_ui_frame(dw, dh, |hud| {
+            draw_authentic_world_map(hud, dw, dh, &world_map, &map_state, &ui_art, &hdr);
+        });
+        let cpu_t = ft.elapsed().as_secs_f64() * 1000.0;
+        win.swap();
+        let total_t = ft.elapsed().as_secs_f64() * 1000.0;
+        times_ms.push(total_t);
+        sum_cpu_ms += cpu_t;
+        sum_swap_ms += (total_t - cpu_t).max(0.0);
+    }
+    let wall_s = t_start.elapsed().as_secs_f64().max(1e-6);
+    times_ms.sort_by(f64::total_cmp);
+    let n = times_ms.len();
+    let avg_ms = times_ms.iter().sum::<f64>() / n as f64;
+    let p95_ms = times_ms[(n * 95) / 100];
+    let p99_ms = times_ms[(n * 99) / 100];
+    let avg_fps = n as f64 / wall_s;
+    let p1_fps = if p99_ms > 0.01 { 1000.0 / p99_ms } else { 0.0 };
+    println!(
+        "MENU_BENCH backend={} gpu=\"{}\" out={}x{} frames={} avg_fps={:.1} p1_fps={:.1} \
+         avg_ms={:.2} cpu_ms={:.2} swap_ms={:.2} p95_ms={:.2} p99_ms={:.2} buildings={} authentic={}",
+        renderer.backend_label(),
+        renderer.gpu().caps().renderer_name,
+        dw,
+        dh,
+        n,
+        avg_fps,
+        p1_fps,
+        avg_ms,
+        sum_cpu_ms / n as f64,
+        sum_swap_ms / n as f64,
+        p95_ms,
+        p99_ms,
+        world_map.nodes.len(),
+        world_map.is_authentic,
+    );
+    world_map.destroy(&mut renderer);
+    ui_art.destroy(&mut renderer);
     Ok(())
 }
 
@@ -5077,7 +5213,7 @@ fn run_p4_shot(
         renderer.render_race_to_ppm(w, h, rview, rproj, sess.camera.eye, &rcars, &parts, false, &out, |hud| {
             draw_race_hud_ex(hud, w, h, &sess, 0, true, None, cur_scale, zh, &extras);
         })?;
-        println!("Saved {}", out.display());
+        println!("Saved {} (start_cam={})", out.display(), sess.start_cam.is_some());
     }
 
     // 2. Drive ~4.5 seconds (through GO! + hard acceleration + smoke/spray) to record replay & VFX.

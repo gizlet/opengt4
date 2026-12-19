@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 
 use opengt4_formats::math::{add, dot, length, normalize, scale_v3, sub, Mat4, Vec3, Vec4};
+use opengt4_formats::mot1::GtrcTrack;
 use opengt4_formats::rep4::Rep4Bank;
 use opengt4_formats::runway::{Runway, SurfaceKind, TrackCondition};
 
@@ -286,9 +287,16 @@ impl RaceCamera {
     }
 
     /// Sweeping pre-race starting grid broadcast flyover during `RacePhase::Countdown`.
-    /// Sweeps past the front of the grid toward the player car, then smoothly eases into
-    /// the active driving camera in the final `0.55 s` before lights out.
-    pub fn apply_grid_flyover(&mut self, car: &CarState, countdown: f32, total: f32) {
+    /// Drives the authentic disc `cameras/start.cam` (`GTRC`) crane track when available
+    /// (falling back to a smooth S-curve), then smoothly eases into the active driving
+    /// camera over the final `0.55 s` before lights out.
+    pub fn apply_grid_flyover(
+        &mut self,
+        car: &CarState,
+        countdown: f32,
+        total: f32,
+        gtrc: Option<&GtrcTrack>,
+    ) {
         self.cam_fwd = car.forward();
         self.initialized = true;
         let fwd = car.forward();
@@ -296,23 +304,37 @@ impl RaceCamera {
         let blend_window = 0.55f32;
         let sweep_dur = (total - blend_window).max(0.5);
         let u = ((total - countdown) / sweep_dur).clamp(0.0, 1.0);
-        // Smooth S-curve along the starting grid: start ahead & right, arc around player nose.
-        let s = u * u * (3.0 - 2.0 * u);
-        let fwd_off = 19.0 * (1.0 - s) + 5.2 * s;
-        let lat_off = 5.4 * (1.0 - s) - 3.6 * s;
-        let height = 2.35 * (1.0 - s) + 1.48 * s;
-        let fly_eye = [
-            car.pos[0] + fwd[0] * fwd_off + right[0] * lat_off,
-            car.pos[1] + height,
-            car.pos[2] + fwd[2] * fwd_off + right[2] * lat_off,
-        ];
-        let tgt_fwd = 6.5 * (1.0 - s) + 0.6 * s;
-        let fly_tgt = [
-            car.pos[0] + fwd[0] * tgt_fwd,
-            car.pos[1] + 0.85,
-            car.pos[2] + fwd[2] * tgt_fwd,
-        ];
-        let fly_fov = 38.0 + s * 6.0;
+
+        let (fly_eye, fly_tgt, fly_fov) = if let Some(track) = gtrc {
+            // Act 1 of `cameras/start.cam` (`t = 0.0..0.78`) is the continuous starting-grid crane.
+            let (e_loc, t_loc, fov) = track.sample(u * 0.78);
+            let to_world = |loc: [f32; 3]| -> Vec3 {
+                [
+                    car.pos[0] + right[0] * loc[0] + fwd[0] * loc[2],
+                    car.pos[1] + loc[1],
+                    car.pos[2] + right[2] * loc[0] + fwd[2] * loc[2],
+                ]
+            };
+            (to_world(e_loc), to_world(t_loc), fov.clamp(28.0, 68.0))
+        } else {
+            // Smooth S-curve along the starting grid: start ahead & right, arc around player nose.
+            let s = u * u * (3.0 - 2.0 * u);
+            let fwd_off = 19.0 * (1.0 - s) + 5.2 * s;
+            let lat_off = 5.4 * (1.0 - s) - 3.6 * s;
+            let height = 2.35 * (1.0 - s) + 1.48 * s;
+            let fly_eye = [
+                car.pos[0] + fwd[0] * fwd_off + right[0] * lat_off,
+                car.pos[1] + height,
+                car.pos[2] + fwd[2] * fwd_off + right[2] * lat_off,
+            ];
+            let tgt_fwd = 6.5 * (1.0 - s) + 0.6 * s;
+            let fly_tgt = [
+                car.pos[0] + fwd[0] * tgt_fwd,
+                car.pos[1] + 0.85,
+                car.pos[2] + fwd[2] * tgt_fwd,
+            ];
+            (fly_eye, fly_tgt, 38.0 + s * 6.0)
+        };
 
         if countdown <= blend_window {
             let b = (1.0 - countdown / blend_window).clamp(0.0, 1.0);
@@ -515,6 +537,8 @@ pub struct RaceSession {
     pub max_particles: usize,
     /// Authentic disc `REP4` trackside replay cameras for this circuit (if present).
     pub rep4: Option<Rep4Bank>,
+    /// Authentic disc `cameras/start.cam` (`GTRC`) pre-race starting-grid crane track.
+    pub start_cam: Option<GtrcTrack>,
     /// Optional B-Spec director control `(pace 1..=5, overtake)` for the player's car.
     pub bspec_order: Option<(u8, bool)>,
     /// 3-sector boundary distances along the lap (meters).
@@ -623,7 +647,7 @@ impl RaceSession {
         };
         if phase == RacePhase::Countdown {
             if let Some(p) = racers.get(player_idx) {
-                camera.apply_grid_flyover(&p.state, countdown, COUNTDOWN_TOTAL_SECS);
+                camera.apply_grid_flyover(&p.state, countdown, COUNTDOWN_TOTAL_SECS, None);
             }
         }
 
@@ -678,6 +702,7 @@ impl RaceSession {
             penalty_cooldown: 0.0,
             max_particles: 160,
             rep4: None,
+            start_cam: None,
             bspec_order: None,
             sector_splits,
             current_sector: 0,
@@ -702,6 +727,29 @@ impl RaceSession {
         self.wear_fuel_enabled = enabled;
         for r in &mut self.racers {
             r.specs.wear_fuel_enabled = enabled;
+        }
+    }
+
+    /// Attach the parsed disc `cameras/start.cam` (`GTRC`) track and immediately refresh the
+    /// countdown camera if the session is currently on the starting grid.
+    pub fn set_start_cam(&mut self, track: Option<GtrcTrack>) {
+        self.start_cam = track;
+        self.reapply_start_camera();
+    }
+
+    /// Snap camera to either the countdown starting-grid flyover or the active driving view.
+    pub fn reapply_start_camera(&mut self) {
+        if let Some(p) = self.racers.get(self.player_idx) {
+            if self.phase == RacePhase::Countdown {
+                self.camera.apply_grid_flyover(
+                    &p.state,
+                    self.countdown,
+                    COUNTDOWN_TOTAL_SECS,
+                    self.start_cam.as_ref(),
+                );
+            } else {
+                self.camera.snap_to(&p.state);
+            }
         }
     }
 
@@ -884,8 +932,12 @@ impl RaceSession {
             self.countdown = COUNTDOWN_TOTAL_SECS;
             self.last_countdown_int = 4;
             if let Some(p) = self.racers.get(self.player_idx) {
-                self.camera
-                    .apply_grid_flyover(&p.state, self.countdown, COUNTDOWN_TOTAL_SECS);
+                self.camera.apply_grid_flyover(
+                    &p.state,
+                    self.countdown,
+                    COUNTDOWN_TOTAL_SECS,
+                    self.start_cam.as_ref(),
+                );
             }
         }
     }
@@ -1385,8 +1437,12 @@ impl RaceSession {
             }
         }
         if self.phase == RacePhase::Countdown {
-            self.camera
-                .apply_grid_flyover(&p_state, self.countdown, COUNTDOWN_TOTAL_SECS);
+            self.camera.apply_grid_flyover(
+                &p_state,
+                self.countdown,
+                COUNTDOWN_TOTAL_SECS,
+                self.start_cam.as_ref(),
+            );
         } else {
             self.camera.update(dt, &p_state);
         }

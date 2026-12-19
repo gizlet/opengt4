@@ -266,6 +266,11 @@ pub struct RaceCamera {
     cam_fwd: Vec3,
     shake: f32,
     shake_time: f32,
+    g_long_smooth: f32,
+    g_lat_smooth: f32,
+    shift_kick: f32,
+    curb_vib: f32,
+    pitch_smooth: f32,
     was_look_back: bool,
     initialized: bool,
 }
@@ -281,6 +286,11 @@ impl Default for RaceCamera {
             cam_fwd: [0.0, 0.0, 1.0],
             shake: 0.0,
             shake_time: 0.0,
+            g_long_smooth: 0.0,
+            g_lat_smooth: 0.0,
+            shift_kick: 0.0,
+            curb_vib: 0.0,
+            pitch_smooth: 0.0,
             was_look_back: false,
             initialized: false,
         }
@@ -361,6 +371,11 @@ impl RaceCamera {
     pub fn snap_to(&mut self, car: &CarState) {
         self.cam_fwd = car.forward();
         self.shake = 0.0;
+        self.g_long_smooth = 0.0;
+        self.g_lat_smooth = 0.0;
+        self.shift_kick = 0.0;
+        self.curb_vib = 0.0;
+        self.pitch_smooth = 0.0;
         let (eye, target, fov) = self.desired(car);
         self.eye = eye;
         self.target = target;
@@ -379,6 +394,25 @@ impl RaceCamera {
         if self.shake < 0.002 {
             self.shake = 0.0;
         }
+        // Smooth longitudinal/lateral G forces, gear-shift kick, brake pitch, and curb rumble.
+        let k_g = 1.0 - (-dt * 7.5).exp();
+        self.g_long_smooth += (car.g_long.clamp(-1.4, 1.3) - self.g_long_smooth) * k_g;
+        self.g_lat_smooth += (car.g_lat.clamp(-1.4, 1.4) - self.g_lat_smooth) * (1.0 - (-dt * 6.5).exp());
+        self.pitch_smooth += (car.pitch_visual.clamp(-0.08, 0.08) - self.pitch_smooth) * (1.0 - (-dt * 9.0).exp());
+        if car.shifted_this_step && car.speed_mps > 12.0 {
+            self.shift_kick = 1.0;
+        } else {
+            self.shift_kick *= (-dt * 7.5).exp();
+            if self.shift_kick < 0.005 {
+                self.shift_kick = 0.0;
+            }
+        }
+        let curb_tgt = if car.on_ground && car.surface == SurfaceKind::Curb && car.speed_mps > 6.0 {
+            (car.speed_mps / 42.0).clamp(0.25, 1.0)
+        } else {
+            0.0
+        };
+        self.curb_vib += (curb_tgt - self.curb_vib) * (1.0 - (-dt * 14.0).exp());
         let raw_fwd = car.forward();
         if matches!(self.mode, RaceCameraMode::Chase | RaceCameraMode::ChaseFar) && !self.look_back
         {
@@ -428,58 +462,68 @@ impl RaceCamera {
             raw_fwd
         };
         let speed_k = (car.speed_mps / 75.0).clamp(0.0, 1.0);
+        let speed_sense = speed_k * speed_k * 0.45 + speed_k * 0.55;
+        let right = [-fwd[2], 0.0, fwd[0]];
+        let g_pull = if self.look_back { 0.0 } else { self.g_long_smooth.clamp(-1.3, 1.2) };
+        let lat_lead = if self.look_back { 0.0 } else { self.g_lat_smooth.clamp(-1.2, 1.2) * 0.30 };
+        let kick = if self.look_back { 0.0 } else { self.shift_kick };
+        let dive = if self.look_back { 0.0 } else { (-g_pull).max(0.0) };
         match self.mode {
             RaceCameraMode::Chase => {
-                // Classic low, tight, telephoto-style chase perspective with consistent HUD clearance.
-                let dist = 5.35 + speed_k * 0.25;
+                // Classic low, tight GT4 chase perspective with dynamic G-force pull & FOV stretch.
+                let dist = (5.32 + speed_sense * 0.28 + g_pull * 0.28 + kick * 0.16).clamp(4.88, 5.95);
                 let eye = [
                     car.pos[0] - fwd[0] * dist,
-                    car.pos[1] + 1.56 + speed_k * 0.05,
+                    car.pos[1] + 1.56 + speed_k * 0.04 - g_pull * 0.035,
                     car.pos[2] - fwd[2] * dist,
                 ];
                 let tgt = [
-                    car.pos[0] + fwd[0] * 9.0,
-                    car.pos[1] + 0.84,
-                    car.pos[2] + fwd[2] * 9.0,
+                    car.pos[0] + fwd[0] * 9.0 + right[0] * lat_lead,
+                    car.pos[1] + 0.84 - dive * 0.08,
+                    car.pos[2] + fwd[2] * 9.0 + right[2] * lat_lead,
                 ];
-                (eye, tgt, 44.0 + speed_k * 4.5)
+                (eye, tgt, 44.0 + speed_sense * 10.5 + kick * 1.35)
             }
             RaceCameraMode::ChaseFar => {
-                let dist = 6.35 + speed_k * 0.45;
+                let dist = (6.32 + speed_sense * 0.42 + g_pull * 0.34 + kick * 0.18).clamp(5.85, 7.20);
                 let eye = [
                     car.pos[0] - fwd[0] * dist,
-                    car.pos[1] + 1.88 + speed_k * 0.10,
+                    car.pos[1] + 1.88 + speed_k * 0.08 - g_pull * 0.04,
                     car.pos[2] - fwd[2] * dist,
                 ];
                 let tgt = [
-                    car.pos[0] + fwd[0] * 9.5,
-                    car.pos[1] + 1.02,
-                    car.pos[2] + fwd[2] * 9.5,
+                    car.pos[0] + fwd[0] * 9.5 + right[0] * (lat_lead * 1.15),
+                    car.pos[1] + 1.02 - dive * 0.09,
+                    car.pos[2] + fwd[2] * 9.5 + right[2] * (lat_lead * 1.15),
                 ];
-                (eye, tgt, 47.0 + speed_k * 5.5)
+                (eye, tgt, 47.0 + speed_sense * 11.0 + kick * 1.45)
             }
             RaceCameraMode::Hood => {
                 let eye = [
                     car.pos[0] + fwd[0] * 0.48,
-                    car.pos[1] + 1.18,
+                    car.pos[1] + 1.18 - dive * 0.032,
                     car.pos[2] + fwd[2] * 0.48,
                 ];
-                let tgt = add(eye, scale_v3(fwd, 26.0));
-                (eye, tgt, 48.0 + speed_k * 5.0)
+                let mut tgt = add(eye, scale_v3(fwd, 26.0));
+                tgt[1] += self.pitch_smooth * 12.0 - dive * 0.38;
+                (eye, tgt, 48.0 + speed_sense * 10.5 + kick * 1.1)
             }
             RaceCameraMode::Bumper => {
                 let eye = [
                     car.pos[0] + fwd[0] * 2.05,
-                    car.pos[1] + 0.72,
+                    car.pos[1] + 0.72 - dive * 0.028,
                     car.pos[2] + fwd[2] * 2.05,
                 ];
-                let tgt = add(eye, scale_v3(fwd, 32.0));
-                (eye, tgt, 50.0 + speed_k * 6.0)
+                let mut tgt = add(eye, scale_v3(fwd, 32.0));
+                tgt[1] += self.pitch_smooth * 14.0 - dive * 0.42;
+                (eye, tgt, 50.0 + speed_sense * 11.5 + kick * 1.15)
             }
         }
     }
 
     pub fn view_matrix(&self) -> Mat4 {
+        let mut eye = self.eye;
+        let mut tgt = self.target;
         if self.shake > 0.002 {
             let amp = if matches!(self.mode, RaceCameraMode::Hood | RaceCameraMode::Bumper) {
                 self.shake * 0.032
@@ -489,11 +533,39 @@ impl RaceCamera {
             let ox = (self.shake_time * 53.0).sin() * amp;
             let oy = (self.shake_time * 71.0).cos() * amp * 0.72;
             let oz = (self.shake_time * 37.0).sin() * amp * 0.5;
-            let eye = [self.eye[0] + ox, self.eye[1] + oy, self.eye[2] + oz];
-            let tgt = [self.target[0] + ox * 0.35, self.target[1] + oy * 0.35, self.target[2] + oz * 0.35];
-            return Mat4::look_at(eye, tgt, [0.0, 1.0, 0.0]);
+            eye = [eye[0] + ox, eye[1] + oy, eye[2] + oz];
+            tgt = [tgt[0] + ox * 0.35, tgt[1] + oy * 0.35, tgt[2] + oz * 0.35];
         }
-        Mat4::look_at(self.eye, self.target, [0.0, 1.0, 0.0])
+        // Tactile high-frequency vertical rumble when riding apex curbs.
+        if self.curb_vib > 0.02 {
+            let vib_amp = if matches!(self.mode, RaceCameraMode::Hood | RaceCameraMode::Bumper) {
+                0.016
+            } else {
+                0.022
+            };
+            let dy = (self.shake_time * 62.0).sin() * self.curb_vib * vib_amp;
+            eye[1] += dy;
+            tgt[1] += dy * 0.45;
+        }
+        // Subtle cornering bank roll (<= 2.2 deg) for visceral lateral G feedback.
+        let roll_scale = if self.look_back {
+            0.0
+        } else if matches!(self.mode, RaceCameraMode::Hood | RaceCameraMode::Bumper) {
+            0.024
+        } else {
+            0.014
+        };
+        let roll = (-self.g_lat_smooth * roll_scale).clamp(-0.038, 0.038);
+        let up = if roll.abs() > 0.0005 {
+            let f = normalize(sub(tgt, eye));
+            let r = normalize([f[2], 0.0, -f[0]]);
+            let sr = roll.sin();
+            let cr = roll.cos();
+            [r[0] * sr, cr, r[2] * sr]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        Mat4::look_at(eye, tgt, up)
     }
 
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
@@ -1896,9 +1968,11 @@ fn compute_ai_input(
             };
             target_offset = if go_left { -2.6 } else { 2.6 };
         }
-        if closest_fwd < 9.5 && d_lat.abs() < 2.1 && (!can_pass || closest_fwd < 6.0) {
+        if closest_fwd < 11.5 && d_lat.abs() < 2.25 && (!can_pass || closest_fwd < 7.0) {
             if let Some(os) = ahead_speed {
-                v_target = v_target.min((os * 0.90).max(5.0));
+                let gap_k = ((closest_fwd - 4.5) / 7.0).clamp(0.0, 1.0);
+                let match_spd = os * (0.86 + 0.11 * gap_k);
+                v_target = v_target.min(match_spd.max(5.0));
             }
         }
     }
@@ -2119,5 +2193,24 @@ mod tests {
         assert!(!sess.particles.is_empty());
         assert!(sess.particles[0].pos[1] >= 0.05);
         assert!(sess.particles[0].additive);
+
+        // Dynamic speed FOV stretch & shift kick respond cleanly in RaceCamera.
+        let mut fast_car = CarState::spawn([0.0, 0.0, 0.0], 0.0, true);
+        let mut cam = RaceCamera::default();
+        cam.snap_to(&fast_car);
+        let fov_idle = cam.fov_deg;
+        fast_car.speed_mps = 72.0;
+        fast_car.g_long = 0.8;
+        fast_car.g_lat = 0.9;
+        fast_car.shifted_this_step = true;
+        for _ in 0..45 {
+            cam.update(1.0 / 60.0, &fast_car);
+            fast_car.shifted_this_step = false;
+        }
+        assert!(
+            cam.fov_deg > fov_idle + 6.0,
+            "expected dynamic speed FOV stretch, idle={fov_idle} fast={}",
+            cam.fov_deg
+        );
     }
 }

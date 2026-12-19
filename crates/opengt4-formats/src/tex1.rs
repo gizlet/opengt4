@@ -148,16 +148,15 @@ pub fn parse_tex1_with_patches(data: &[u8], patches: &[VramPatch]) -> Result<Tex
         }
         let doff = u32::from_le_bytes(data[to..to + 4].try_into().unwrap()) as usize;
         let bp = u16::from_le_bytes(data[to + 4..to + 6].try_into().unwrap()) as usize;
-        let bwp = u16::from_le_bytes(data[to + 6..to + 8].try_into().unwrap());
-        let bw = (bwp & 0x3F).max(1) as usize;
-        let psm = ((bwp >> 6) & 0x3F) as u8;
+        let bw = (data[to + 6] & 0x3F).max(1) as usize;
+        let psm = data[to + 7] & 0x3F;
         let w = u16::from_le_bytes(data[to + 8..to + 10].try_into().unwrap()) as usize;
         let h = u16::from_le_bytes(data[to + 10..to + 12].try_into().unwrap()) as usize;
         if doff >= bound || w == 0 || h == 0 {
             continue;
         }
         match psm {
-            PSM_CT32 => {
+            PSM_CT32 | PSM_CT24 => {
                 let need = w.saturating_mul(h).saturating_mul(4);
                 if doff + need <= bound {
                     vram.write_psmct32(bp, bw, w, h, &data[doff..doff + need]);
@@ -167,6 +166,18 @@ pub fn parse_tex1_with_patches(data: &[u8], patches: &[VramPatch]) -> Result<Tex
                 let need = w.saturating_mul(h).saturating_mul(2);
                 if doff + need <= bound {
                     vram.write_psmct16(bp, bw, w, h, &data[doff..doff + need]);
+                }
+            }
+            PSM_T8 | PSM_T8H => {
+                let need = w.saturating_mul(h);
+                if doff + need <= bound {
+                    vram.write_psmt8(bp, bw, w, h, &data[doff..doff + need]);
+                }
+            }
+            PSM_T4 | PSM_T4HL | PSM_T4HH => {
+                let need = w.saturating_mul(h).div_ceil(2);
+                if doff + need <= bound {
+                    vram.write_psmt4(bp, bw, w, h, &data[doff..doff + need]);
                 }
             }
             _ => {
@@ -266,6 +277,61 @@ impl GsVram {
                 let a = self.addr_ct16(bp, bw, x, y);
                 self.mem[a..a + 2].copy_from_slice(&src[idx..idx + 2]);
                 idx += 2;
+            }
+        }
+    }
+
+    #[inline]
+    fn addr_t8(&self, bp: usize, ppr_idx: usize, x: usize, y: usize) -> usize {
+        let page = (y >> 6) * ppr_idx + (x >> 7);
+        let blk = (bp + page * 32 + BLOCK_32[(y & 63) >> 4][(x & 127) >> 4]) % self.blocks;
+        let col = (y & 15) >> 2;
+        let cy = y & 3;
+        let flip = (col & 1) ^ ((cy >> 1) & 1);
+        let xx = (x & 15) ^ (flip << 2);
+        let word = COL_WORD_32[cy & 1][xx & 7];
+        let byte = ((xx >> 3) << 1) | ((cy >> 1) & 1);
+        blk * 256 + col * 64 + word * 4 + byte
+    }
+
+    #[inline]
+    fn addr_t4(&self, bp: usize, ppr_idx: usize, x: usize, y: usize) -> (usize, usize) {
+        let page = (y >> 7) * ppr_idx + (x >> 7);
+        let blk = (bp + page * 32 + BLOCK_16[(y & 127) >> 4][(x & 127) >> 5]) % self.blocks;
+        let col = (y & 15) >> 2;
+        let cy = y & 3;
+        let flip = (col & 1) ^ ((cy >> 1) & 1);
+        let xx = (x & 31) ^ (flip << 2);
+        let word = COL_WORD_32[cy & 1][xx & 7];
+        let nib = ((xx >> 3) << 1) | ((cy >> 1) & 1);
+        (blk * 256 + col * 64 + word * 4 + (nib >> 1), nib & 1)
+    }
+
+    fn write_psmt8(&mut self, bp: usize, bw: usize, w: usize, h: usize, src: &[u8]) {
+        let ppr_idx = ((bw + 1) >> 1).max(1);
+        let mut idx = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let a = self.addr_t8(bp, ppr_idx, x, y);
+                self.mem[a] = src[idx];
+                idx += 1;
+            }
+        }
+    }
+
+    fn write_psmt4(&mut self, bp: usize, bw: usize, w: usize, h: usize, src: &[u8]) {
+        let ppr_idx = ((bw + 1) >> 1).max(1);
+        let mut px = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let v = (src[px >> 1] >> ((px & 1) * 4)) & 0xF;
+                let (a, shift_bit) = self.addr_t4(bp, ppr_idx, x, y);
+                if shift_bit == 0 {
+                    self.mem[a] = (self.mem[a] & 0xF0) | v;
+                } else {
+                    self.mem[a] = (self.mem[a] & 0x0F) | (v << 4);
+                }
+                px += 1;
             }
         }
     }

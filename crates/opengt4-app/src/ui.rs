@@ -3,8 +3,11 @@
 
 use std::env;
 
+use opengt4_formats::gpb::{Gpb2Archive, GpbImage};
 use opengt4_formats::runway::{SurfaceKind, TrackCondition};
-use opengt4_gfx::Hud2D;
+use opengt4_formats::AssetSource;
+use opengt4_gfx::gfx::TextureId;
+use opengt4_gfx::{Hud2D, Renderer};
 use opengt4_sim::physics::CarSpecs;
 use opengt4_sim::race::{
     format_lap_time, ordinal, AiDifficulty, RaceMode, RacePhase, RaceSession,
@@ -1398,4 +1401,389 @@ pub fn draw_bspec_hud(
         bw - 24.0 * s,
     );
     hud.text_center(&hint, bx + bw * 0.5, by + 34.0 * s, 1.12 * s, [0.76, 0.84, 0.92, 0.90]);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: Disc `gpb2` UI artwork, Intro video / splash, Title Hub, Prize Reveal
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct UiSprite {
+    pub tex: TextureId,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Default)]
+pub struct UiArt {
+    pub title_logo: Option<UiSprite>,
+    pub boot_logo: Option<UiSprite>,
+    pub boot_bg: Option<UiSprite>,
+    pub world_map: Option<UiSprite>,
+    pub home_garage: Option<UiSprite>,
+    pub home_status: Option<UiSprite>,
+    pub home_option: Option<UiSprite>,
+    pub prize_bar: Option<UiSprite>,
+    pub license_badges: [Option<UiSprite>; 5],
+}
+
+fn find_first_gpb(source: &AssetSource, prefix: &str, suffix: &str) -> Option<Gpb2Archive> {
+    let path = source
+        .list_paths()
+        .iter()
+        .find(|p| p.starts_with(prefix) && p.ends_with(suffix))?;
+    let bytes = source.read_file(path).ok()?;
+    Gpb2Archive::parse(bytes).ok()
+}
+
+fn upload_gpb_img(renderer: &mut Renderer, img: Option<GpbImage>, label: &str) -> Option<UiSprite> {
+    let img = img?;
+    let tex = renderer.create_ui_texture(img.width, img.height, &img.rgba, label).ok()?;
+    Some(UiSprite {
+        tex,
+        w: img.width,
+        h: img.height,
+    })
+}
+
+impl UiArt {
+    pub fn load_from_source(source: &AssetSource, renderer: &mut Renderer, map_w: u32, map_h: u32) -> Self {
+        let mut art = Self::default();
+        if let Some(arc) = find_first_gpb(source, "projects/arcade/", "/TopRoot.gpb") {
+            let logo = arc
+                .decode_image("top/JP/gt.png")
+                .or_else(|| arc.decode_image("top/US/gt.png"))
+                .or_else(|| arc.decode_image("top/EU/gt.png"))
+                .or_else(|| arc.decode_image("/gt.png"))
+                .or_else(|| arc.decode_image("GT4_logo.png"));
+            art.title_logo = upload_gpb_img(renderer, logo, "ui_title_logo");
+        }
+        if let Some(arc) = find_first_gpb(source, "projects/boot/", "/ExplainRoot.gpb") {
+            art.boot_logo = upload_gpb_img(renderer, arc.decode_image("GT4logo.png"), "ui_boot_logo");
+            art.boot_bg = upload_gpb_img(renderer, arc.decode_image("opt_bg_4.png"), "ui_boot_bg");
+        }
+        if let Some(arc) = find_first_gpb(source, "projects/gtmode/", "/TopRoot.gpb") {
+            let map_img = arc.decode_world_map(map_w, map_h);
+            art.world_map = upload_gpb_img(renderer, map_img, "ui_world_map");
+        }
+        if let Some(arc) = find_first_gpb(source, "projects/gtmode/", "/HomeRoot.gpb") {
+            art.home_garage = upload_gpb_img(renderer, arc.decode_image("home/garage.png"), "ui_home_garage");
+            art.home_status = upload_gpb_img(renderer, arc.decode_image("home/status.png"), "ui_home_status");
+            art.home_option = upload_gpb_img(renderer, arc.decode_image("home/option.png"), "ui_home_option");
+            let lics = [
+                "common/license_0b.png",
+                "common/license_0a.png",
+                "common/license_ib.png",
+                "common/license_ia.png",
+                "common/license_0s.png",
+            ];
+            for (i, suffix) in lics.iter().enumerate() {
+                art.license_badges[i] = upload_gpb_img(renderer, arc.decode_image(suffix), "ui_lic");
+            }
+        }
+        if let Some(arc) = find_first_gpb(source, "projects/gtmode/", "/GetCarRoot.gpb") {
+            art.prize_bar = upload_gpb_img(renderer, arc.decode_image("save_top_bar_1.png"), "ui_prize_bar");
+        }
+        art
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.title_logo.is_some() || self.world_map.is_some() || self.boot_bg.is_some()
+    }
+
+    pub fn destroy(&mut self, renderer: &mut Renderer) {
+        let mut kill = |slot: &mut Option<UiSprite>| {
+            if let Some(sp) = slot.take() {
+                renderer.destroy_ui_texture(sp.tex);
+            }
+        };
+        kill(&mut self.title_logo);
+        kill(&mut self.boot_logo);
+        kill(&mut self.boot_bg);
+        kill(&mut self.world_map);
+        kill(&mut self.home_garage);
+        kill(&mut self.home_status);
+        kill(&mut self.home_option);
+        kill(&mut self.prize_bar);
+        for slot in &mut self.license_badges {
+            kill(slot);
+        }
+    }
+}
+
+pub const TITLE_ITEM_COUNT: usize = 4;
+
+pub struct TitleUiState<'a> {
+    pub zh: bool,
+    pub selected: usize,
+    pub pulse_t: f32,
+    pub disc_serial: &'a str,
+    pub car_count: usize,
+    pub course_count: usize,
+    pub muted: bool,
+    pub auto_tx: bool,
+    pub options_open: bool,
+    pub options_sel: usize,
+}
+
+/// Draw the boot / `.pss` intro video screen (or disc-art boot splash on lite packs).
+pub fn draw_intro_screen(
+    hud: &mut Hud2D,
+    w: i32,
+    h: i32,
+    video_frame: Option<UiSprite>,
+    art: &UiArt,
+    elapsed_s: f32,
+    zh: bool,
+) {
+    let fw = w as f32;
+    let fh = h as f32;
+    let s = (fh / 720.0).clamp(0.62, 1.5);
+    hud.rect(0.0, 0.0, fw, fh, [0.02, 0.03, 0.05, 1.0]);
+
+    if let Some(vf) = video_frame {
+        // Aspect-fit decoded `.pss` video frame (PS2 field-packed 640x224 displays as 4:3).
+        let disp_aspect = if vf.w == 640 && vf.h == 224 {
+            4.0 / 3.0
+        } else {
+            vf.w as f32 / vf.h.max(1) as f32
+        };
+        let (dw, dh) = if fw / fh > disp_aspect {
+            (fh * disp_aspect, fh)
+        } else {
+            (fw, fw / disp_aspect)
+        };
+        let dx = (fw - dw) * 0.5;
+        let dy = (fh - dh) * 0.5;
+        let fade = (elapsed_s / 0.45).clamp(0.0, 1.0);
+        hud.sprite(vf.tex, dx, dy, dw, dh, 0.0, 0.0, 1.0, 1.0, [fade, fade, fade, 1.0]);
+        // Subtle cinema bars & corner skip hint.
+        hud.rect(0.0, 0.0, fw, 26.0 * s, [0.0, 0.0, 0.0, 0.55]);
+        hud.rect(0.0, fh - 34.0 * s, fw, 34.0 * s, [0.0, 0.0, 0.0, 0.65]);
+    } else {
+        // Lite pack boot splash using official disc silver backdrop & title emblem.
+        let fade = (elapsed_s / 0.65).clamp(0.0, 1.0);
+        if let Some(bg) = art.boot_bg {
+            hud.sprite(bg.tex, 0.0, 0.0, fw, fh, 0.0, 0.0, 1.0, 1.0, [0.22 * fade, 0.26 * fade, 0.34 * fade, 1.0]);
+        }
+        if let Some(logo) = art.title_logo {
+            let lw = (fw * 0.58).min(logo.w as f32 * s * 1.45);
+            let lh = lw * (logo.h as f32 / logo.w.max(1) as f32);
+            hud.sprite(
+                logo.tex,
+                (fw - lw) * 0.5,
+                fh * 0.44 - lh * 0.5,
+                lw,
+                lh,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                [1.0, 1.0, 1.0, fade],
+            );
+        } else {
+            hud.text_center("OPENGT4", fw * 0.5, fh * 0.40, 5.2 * s, [1.0, 1.0, 1.0, fade]);
+        }
+        hud.text_center(
+            tr(zh, "CLEAN-ROOM PURE-RUST ENGINE", "纯 RUST 洁净室竞速引擎"),
+            fw * 0.5,
+            fh * 0.72,
+            1.45 * s,
+            [0.72, 0.84, 0.98, 0.85 * fade],
+        );
+    }
+
+    let blink = 0.55 + 0.45 * (elapsed_s * 3.8).sin().abs();
+    hud.text_right(
+        tr(zh, "PRESS ANY BUTTON TO SKIP", "按任意键跳过"),
+        fw - 18.0 * s,
+        fh - 24.0 * s,
+        1.25 * s,
+        [0.92, 0.95, 1.0, blink],
+    );
+}
+
+/// Draw the classic GT4-style Title Hub over the orbiting 3D showroom car using disc `gpb2` logos.
+pub fn draw_title_screen(hud: &mut Hud2D, w: i32, h: i32, art: &UiArt, st: &TitleUiState<'_>) {
+    let fw = w as f32;
+    let fh = h as f32;
+    let s = (fh / 720.0).clamp(0.62, 1.5);
+    let zh = st.zh;
+
+    // Soft top & bottom gradients so the 3D hero car remains vivid in the center while UI pops.
+    hud.rect_vgrad(0.0, 0.0, fw, fh * 0.46, [0.02, 0.04, 0.09, 0.88], [0.02, 0.04, 0.09, 0.0]);
+    hud.rect_vgrad(0.0, fh * 0.58, fw, fh * 0.42, [0.02, 0.04, 0.09, 0.0], [0.02, 0.04, 0.09, 0.94]);
+
+    // Official disc title emblem centered in the upper third.
+    if let Some(logo) = art.title_logo {
+        let lw = (fw * 0.46).min(logo.w as f32 * s * 1.15);
+        let lh = lw * (logo.h as f32 / logo.w.max(1) as f32);
+        hud.sprite(
+            logo.tex,
+            (fw - lw) * 0.5,
+            24.0 * s,
+            lw,
+            lh,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            [1.0, 1.0, 1.0, 0.98],
+        );
+    } else {
+        hud.text_center("OPENGT4", fw * 0.5, 42.0 * s, 4.6 * s, [0.98, 0.99, 1.0, 1.0]);
+    }
+
+    // Subtle crimson/blue racing accent stripe + dataset metadata.
+    let bar_w = fw * 0.62;
+    let bar_x = (fw - bar_w) * 0.5;
+    let bar_y = fh * 0.61;
+    hud.rect(bar_x, bar_y, bar_w * 0.5, 2.5 * s, [0.16, 0.46, 0.92, 0.95]);
+    hud.rect(bar_x + bar_w * 0.5, bar_y, bar_w * 0.5, 2.5 * s, [0.90, 0.16, 0.16, 0.95]);
+
+    if st.options_open {
+        // Inline compact options drawer.
+        let pw = (420.0 * s).min(fw - 36.0 * s);
+        let ph = 186.0 * s;
+        let px = (fw - pw) * 0.5;
+        let py = fh * 0.64;
+        hud.rect(px, py, pw, ph, [0.04, 0.07, 0.14, 0.94]);
+        hud.rect_outline(px, py, pw, ph, 1.6, [0.36, 0.68, 1.0, 0.90]);
+        hud.text_center(tr(zh, "OPTIONS", "系统选项"), fw * 0.5, py + 12.0 * s, 1.85 * s, [1.0, 0.92, 0.42, 1.0]);
+        let rows = [
+            (tr(zh, "LANGUAGE", "界面语言"), if zh { "简体/繁体中文" } else { "ENGLISH" }),
+            (tr(zh, "TRANSMISSION", "默认变速箱"), if st.auto_tx { tr(zh, "AUTOMATIC (AT)", "自动挡 (AT)") } else { tr(zh, "MANUAL (MT)", "手动挡 (MT)") }),
+            (tr(zh, "AUDIO", "声音开关"), if st.muted { tr(zh, "MUTED", "静音") } else { tr(zh, "ON", "开启") }),
+            (tr(zh, "BACK", "返回主菜单"), ""),
+        ];
+        for (i, (lbl, val)) in rows.iter().enumerate() {
+            let ry = py + 46.0 * s + i as f32 * 32.0 * s;
+            let sel = i == st.options_sel;
+            if sel {
+                hud.rect(px + 14.0 * s, ry - 4.0 * s, pw - 28.0 * s, 28.0 * s, [0.16, 0.46, 0.86, 0.92]);
+            }
+            hud.text_shadow(lbl, px + 26.0 * s, ry + 2.0 * s, 1.45 * s, [1.0, 1.0, 1.0, 1.0]);
+            if !val.is_empty() {
+                hud.text_right(val, px + pw - 26.0 * s, ry + 2.0 * s, 1.45 * s, [1.0, 0.86, 0.34, 1.0]);
+            }
+        }
+        return;
+    }
+
+    // Horizontal 4-card GT4 main hub (ARCADE / GT MODE / OPTIONS / EXIT).
+    let cards: [(&str, &str, &str, &str, [f32; 4]); TITLE_ITEM_COUNT] = [
+        ("GT MODE", "GT 生涯模式", "World Map & Career", "世界地图与生涯", [0.96, 0.72, 0.18, 1.0]),
+        ("ARCADE MODE", "街机模式", "Quick Race & Time Trial", "自由展厅与快速比赛", [0.20, 0.62, 1.0, 1.0]),
+        ("OPTIONS", "选项设置", "Language, AT/MT, Audio", "语言 / 变速箱 / 音频", [0.42, 0.86, 0.64, 1.0]),
+        ("EXIT", "退出游戏", "Close Engine", "退出程序", [0.88, 0.32, 0.28, 1.0]),
+    ];
+    let margin = 20.0 * s;
+    let gap = 10.0 * s;
+    let cw = ((fw - margin * 2.0 - gap * (TITLE_ITEM_COUNT as f32 - 1.0)) / TITLE_ITEM_COUNT as f32).max(100.0 * s);
+    let ch = 106.0 * s;
+    let cy = fh * 0.66;
+    let pulse = 0.65 + 0.35 * (st.pulse_t * 4.2).sin().abs();
+
+    for (i, (te, tz, se, sz, accent)) in cards.iter().enumerate() {
+        let cx = margin + i as f32 * (cw + gap);
+        let sel = i == st.selected;
+        let lift = if sel { -6.0 * s } else { 0.0 };
+        let bg = if sel {
+            [0.10, 0.22, 0.42, 0.94]
+        } else {
+            [0.04, 0.07, 0.13, 0.82]
+        };
+        hud.rect(cx, cy + lift, cw, ch, bg);
+        hud.rect(cx, cy + lift, cw, 4.5 * s, *accent);
+        hud.rect_outline(
+            cx,
+            cy + lift,
+            cw,
+            ch,
+            if sel { 2.2 } else { 1.0 },
+            if sel { [1.0, 0.90, 0.42, pulse] } else { [0.24, 0.38, 0.60, 0.55] },
+        );
+        let title_fit = hud.truncate_text(tr(zh, te, tz), 1.85 * s, cw - 16.0 * s);
+        let sub_fit = hud.truncate_text(tr(zh, se, sz), 1.12 * s, cw - 16.0 * s);
+        hud.text_center(&title_fit, cx + cw * 0.5, cy + lift + 26.0 * s, 1.85 * s, [1.0, 1.0, 1.0, 1.0]);
+        hud.text_center(&sub_fit, cx + cw * 0.5, cy + lift + 64.0 * s, 1.12 * s, [0.76, 0.85, 0.95, 0.92]);
+    }
+
+    // Footer status & controls.
+    let info = format!("{}  |  {} CARS  |  {} COURSES", st.disc_serial, st.car_count, st.course_count);
+    hud.text_shadow(&info, margin, fh - 26.0 * s, 1.10 * s, [0.64, 0.74, 0.86, 0.85]);
+    hud.text_right(
+        tr(zh, "L/R: SELECT   ENTER/A: START", "左右: 选择   A/回车: 进入"),
+        fw - margin,
+        fh - 26.0 * s,
+        1.18 * s,
+        [0.92, 0.95, 1.0, 0.90],
+    );
+}
+
+pub struct PrizeRevealUiState<'a> {
+    pub zh: bool,
+    pub car_name: &'a str,
+    pub event_name: &'a str,
+    pub specs: CarSpecs,
+    pub pulse_t: f32,
+}
+
+/// Dramatic GT4-style Prize Car Spotlight Reveal overlay (`GetCarRoot.gpb`).
+pub fn draw_prize_reveal_screen(hud: &mut Hud2D, w: i32, h: i32, art: &UiArt, st: &PrizeRevealUiState<'_>) {
+    let fw = w as f32;
+    let fh = h as f32;
+    let s = (fh / 720.0).clamp(0.62, 1.5);
+    let zh = st.zh;
+
+    hud.rect_vgrad(0.0, 0.0, fw, 128.0 * s, [0.02, 0.03, 0.07, 0.94], [0.02, 0.03, 0.07, 0.0]);
+    hud.rect_vgrad(0.0, fh - 156.0 * s, fw, 156.0 * s, [0.02, 0.03, 0.07, 0.0], [0.02, 0.03, 0.07, 0.95]);
+
+    if let Some(bar) = art.prize_bar {
+        let bw = fw * 0.86;
+        let bh = 28.0 * s;
+        hud.sprite(bar.tex, (fw - bw) * 0.5, 14.0 * s, bw, bh, 0.0, 0.0, 1.0, 1.0, [1.0, 0.90, 0.54, 0.90]);
+    } else {
+        hud.rect(fw * 0.12, 18.0 * s, fw * 0.76, 3.0 * s, [1.0, 0.82, 0.24, 0.95]);
+    }
+
+    hud.text_center(
+        tr(zh, "CONGRATULATIONS! PRIZE CAR AWARDED", "恭喜获得赛事奖品车！"),
+        fw * 0.5,
+        24.0 * s,
+        2.35 * s,
+        [1.0, 0.88, 0.30, 1.0],
+    );
+    let ev_fit = hud.truncate_text(st.event_name, 1.35 * s, fw - 48.0 * s);
+    hud.text_center(&ev_fit, fw * 0.5, 62.0 * s, 1.35 * s, [0.78, 0.88, 1.0, 0.92]);
+
+    // Bottom hero nameplate + specs card.
+    let card_w = (540.0 * s).min(fw - 32.0 * s);
+    let card_h = 88.0 * s;
+    let card_x = (fw - card_w) * 0.5;
+    let card_y = fh - card_h - 40.0 * s;
+    hud.rect(card_x, card_y, card_w, card_h, [0.04, 0.07, 0.13, 0.88]);
+    hud.rect(card_x, card_y, card_w, 3.0 * s, [1.0, 0.80, 0.24, 1.0]);
+    hud.rect_outline(card_x, card_y, card_w, card_h, 1.4, [0.96, 0.78, 0.30, 0.85]);
+
+    let name_fit = hud.truncate_text(st.car_name, 2.25 * s, card_w - 28.0 * s);
+    hud.text_center(&name_fit, fw * 0.5, card_y + 14.0 * s, 2.25 * s, [1.0, 1.0, 1.0, 1.0]);
+    let spec_line = format!(
+        "{} PS  |  {:.0} Nm  |  {:.0} kg  |  {}  |  {}-SPD",
+        st.specs.horsepower_ps(),
+        st.specs.peak_torque_nm,
+        st.specs.mass_kg,
+        st.specs.drivetrain.label(),
+        st.specs.max_gear()
+    );
+    hud.text_center(&spec_line, fw * 0.5, card_y + 52.0 * s, 1.35 * s, [0.76, 0.88, 1.0, 0.95]);
+
+    let blink = 0.55 + 0.45 * (st.pulse_t * 4.0).sin().abs();
+    hud.text_center(
+        tr(zh, "PRESS A / ENTER TO ADD TO GARAGE", "按 A / 回车 收入车库"),
+        fw * 0.5,
+        fh - 24.0 * s,
+        1.25 * s,
+        [1.0, 0.94, 0.64, blink],
+    );
 }

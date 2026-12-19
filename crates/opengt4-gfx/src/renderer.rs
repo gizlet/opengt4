@@ -1539,13 +1539,16 @@ impl Renderer {
 
         let vp = proj.mul(view);
         let frustum = Frustum::from_view_proj(vp);
-        let max_wheel_dist_sq = if low_q { 28.0 * 28.0 } else { 95.0 * 95.0 };
-        let simple_wheel_dist_sq = if low_q { 8.5 * 8.5 } else { 48.0 * 48.0 };
-        let lod_dist_sq = if low_q { 8.5 * 8.5 } else { 72.0 * 72.0 };
-        let driver_dist_sq = if low_q { 22.0 * 22.0 } else { 55.0 * 55.0 };
-        let glass_dist_sq = if low_q { 14.0 * 14.0 } else { 140.0 * 140.0 };
-        let max_shadow_dist_sq = if low_q { 45.0 * 45.0 } else { 95.0 * 95.0 };
-        let max_part_dist_sq = if low_q { 62.0 * 62.0 } else { 240.0 * 240.0 };
+        // Handheld distances measured on Mali-G31 (Panfrost): switching AI cars to the QEM
+        // `lod1` + lean wheels any closer than 18 m is *slower* (V30 Hong Kong 6-car bench:
+        // 8.5 m -> 30.0 FPS vs 18 m -> 48.3 FPS), so keep these tiers.
+        let max_wheel_dist_sq = if low_q { 38.0 * 38.0 } else { 95.0 * 95.0 };
+        let simple_wheel_dist_sq = if low_q { 12.0 * 12.0 } else { 48.0 * 48.0 };
+        let lod_dist_sq = if low_q { 18.0 * 18.0 } else { 72.0 * 72.0 };
+        let driver_dist_sq = if low_q { 26.0 * 26.0 } else { 55.0 * 55.0 };
+        let glass_dist_sq = if low_q { 26.0 * 26.0 } else { 140.0 * 140.0 };
+        let max_shadow_dist_sq = if low_q { 52.0 * 52.0 } else { 95.0 * 95.0 };
+        let max_part_dist_sq = if low_q { 72.0 * 72.0 } else { 240.0 * 240.0 };
 
         // Pre-filter visible cars against the world-space frustum and sort front-to-back so
         // the nearest (hero) car populates depth first for Mali-G31 Early-Z / HSR rejection.
@@ -2477,19 +2480,13 @@ impl Renderer {
                 stats.triangles += hud_verts / 3;
             }
         } else if let Some(stex) = scale_tex {
-            // True PS2 1/8-res separable Bloom: on Handheld/GLES GPUs (Mali-G31 Panfrost), run
-            // the 3 extra FBO passes where bloom shines dramatically (Showroom, Night, Dusk, or
-            // tunnel-exit flash) and skip them on bright daylight/snow/overcast races to save
-            // ~3-5 ms of per-frame FBO tile-flush overhead while preserving crisp blit color grading.
+            // True PS2 1/8-res separable Bloom (80x60 = 4,800 px at 640x480). Always run when
+            // enabled: skipping it on daylight courses measured *slower* on Mali-G31 (V30 Tsukuba
+            // 31.2 -> 32.8 FPS with bloom restored).
             let flip_f = if flip_v { 1.0 } else { 0.0 };
             let bw = (out_w / 8).clamp(64, 160);
             let bh = (out_h / 8).clamp(48, 120);
-            let run_bloom_passes = want_bloom
-                && (!low_q
-                    || is_showroom
-                    || env.sky_mode == 1
-                    || env.sky_mode == 2
-                    || self.exposure_boost > 0.02);
+            let run_bloom_passes = want_bloom;
             let bloom_tex = if run_bloom_passes {
                 if let Some((rt_a, rt_b)) = self.ensure_bloom_rts(bw, bh) {
                     let tex_a = self.gpu.render_target_texture(rt_a);

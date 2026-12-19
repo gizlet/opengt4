@@ -642,6 +642,10 @@ pub struct CarState {
     /// Seconds spent pinned (throttle held in a forward gear while barely moving); drives the
     /// barrier-escape assist so no car can stay wedged against geometry.
     pub wedge_timer: f32,
+    /// Seconds remaining of "recently touched a barrier or another car" (set on every contact);
+    /// the escape assist only engages while this is positive, so slow launches on low-grip
+    /// surfaces (snow, dirt) are never mistaken for a wedged car.
+    pub wall_touch_timer: f32,
     /// Last ribbon `v` (meters) the race session projected this car onto; continuity hint for
     /// physics-side ribbon lookups on self-overlapping layouts.
     pub ribbon_v: f32,
@@ -698,6 +702,7 @@ impl CarState {
             slipstream_factor: 0.0,
             brake_heat: 0.0,
             wedge_timer: 0.0,
+            wall_touch_timer: 0.0,
             ribbon_v: f32::NAN,
             void_timer: 0.0,
             susp_travel: [0.0; 4],
@@ -812,7 +817,7 @@ impl CarState {
     }
 
     /// Barrier-escape assist: a car holding throttle in a forward gear but pinned below
-    /// `1.2 m/s` (nose/door against a guardrail, corner pocket, or kerb wall) first pivots toward
+    /// `2.2 m/s` while in contact (nose/door against a guardrail, corner pocket, or kerb wall) first pivots toward
     /// the racing ribbon and gets nudged back toward the road center; if it is still pinned after
     /// `1.1 s` it is rolled back onto the ribbon centerline at walking pace.
     fn update_wedge_escape(
@@ -827,8 +832,9 @@ impl CarState {
             && input.throttle > 0.35
             && input.brake < 0.2
             && self.gear >= 1
-            && self.on_ground;
-        if pushing && self.speed_mps.min(moved_speed) < 1.5 {
+            && self.on_ground
+            && self.wall_touch_timer > 0.0;
+        if pushing && self.speed_mps.min(moved_speed) < 2.2 {
             self.wedge_timer += dt;
         } else {
             self.wedge_timer = (self.wedge_timer - dt * 2.0).max(0.0);
@@ -1266,7 +1272,9 @@ impl CarState {
         // 3-sphere oriented body-vs-wall swept collision (center + front bumper + rear bumper):
         // eliminates nose/tail clipping through guardrails, prevents high-speed tunneling, and
         // naturally deflects oblique/head-on impacts parallel to the wall so cars never wedge.
+        self.wall_touch_timer = (self.wall_touch_timer - dt).max(0.0);
         if let Some((wn, front_hit)) = self.resolve_body_walls(runway, specs, prev_pos, prev_fwd) {
+            self.wall_touch_timer = 0.6;
             let vn = self.vel[0] * wn[0] + self.vel[2] * wn[1];
             let cur_fwd = self.forward();
             let cur_right = self.right();

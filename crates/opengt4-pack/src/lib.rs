@@ -43,10 +43,35 @@ pub enum PackMode {
     Subset,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PackPreset {
+    #[default]
+    Custom,
+    /// Compact handheld showcase (~20 balanced cars, ~10 diverse circuits incl. rally/wet/endurance).
+    Lite,
+    /// Expanded roster (~64 diverse cars, ~24 circuits across every category).
+    Standard,
+    /// Complete disc conversion (all playable cars & courses, streaming ETC2 memory).
+    Full,
+}
+
+impl PackPreset {
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "lite" | "compact" | "handheld" => Some(Self::Lite),
+            "standard" | "std" | "medium" => Some(Self::Standard),
+            "full" | "all" | "complete" => Some(Self::Full),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PackOptions {
     pub format: PackFormat,
     pub mode: PackMode,
+    pub preset: PackPreset,
     pub include_bgm: bool,
     /// When `> 0` and `include_bgm` is set, cap bundled `.ads` tracks to a balanced
     /// menu + race subset of full-length songs (ignoring short jingles).
@@ -74,6 +99,7 @@ impl Default for PackOptions {
         Self {
             format: PackFormat::Og4V2,
             mode: PackMode::Standalone,
+            preset: PackPreset::Custom,
             include_bgm: false,
             bgm_limit: 0,
             bgm_tracks: Vec::new(),
@@ -128,9 +154,11 @@ pub fn pack_source(
 
     let car_filter: HashSet<&str> = opts.cars.iter().map(String::as_str).collect();
     let course_filter: HashSet<&str> = opts.courses.iter().map(String::as_str).collect();
-    let selective = opts.mode == PackMode::Subset
-        || !car_filter.is_empty()
-        || !course_filter.is_empty();
+    let filter_cars = !car_filter.is_empty()
+        || (opts.mode == PackMode::Subset && course_filter.is_empty());
+    let filter_courses = !course_filter.is_empty()
+        || (opts.mode == PackMode::Subset && car_filter.is_empty());
+    let selective = filter_cars || filter_courses;
 
     let all_paths = source.list_paths();
     let all_refs: Vec<&str> = all_paths.iter().map(String::as_str).collect();
@@ -147,7 +175,7 @@ pub fn pack_source(
                 !selective && opts.include_bgm
             }
         } else {
-            should_include(path, opts, selective, &car_filter, &course_filter)
+            should_include(path, opts, selective, filter_cars, filter_courses, &car_filter, &course_filter)
         };
         if keep {
             selected.push(path);
@@ -206,6 +234,8 @@ fn should_include(
     path: &str,
     opts: &PackOptions,
     selective: bool,
+    filter_cars: bool,
+    filter_courses: bool,
     car_filter: &HashSet<&str>,
     course_filter: &HashSet<&str>,
 ) -> bool {
@@ -224,42 +254,22 @@ fn should_include(
         }
         "car" => {
             if let Some(rest) = path.strip_prefix("car/menu/") {
-                if !selective {
-                    true
-                } else {
-                    car_filter.contains(rest)
-                }
+                !filter_cars || car_filter.contains(rest)
             } else if let Some(rest) = path.strip_prefix("car/lod/") {
                 let stem = rest.strip_suffix(".pat").unwrap_or(rest);
-                if !selective {
-                    opts.include_lod
-                } else {
-                    opts.include_lod && car_filter.contains(stem)
-                }
+                opts.include_lod && (!filter_cars || car_filter.contains(stem))
             } else if let Some(rest) = path.strip_prefix("car/open/") {
-                if !selective {
-                    true
-                } else {
-                    car_filter.contains(rest)
-                }
+                !filter_cars || car_filter.contains(rest)
             } else {
                 false
             }
         }
         "crs" => {
             if let Some(rest) = path.strip_prefix("crs/bestline/") {
-                if !selective {
-                    true
-                } else {
-                    course_filter.contains(rest)
-                }
+                !filter_courses || course_filter.contains(rest)
             } else if let Some(rest) = path.strip_prefix("crs/") {
                 let stem = rest.split('.').next().unwrap_or(rest);
-                if !selective {
-                    true
-                } else {
-                    course_filter.contains(stem)
-                }
+                !filter_courses || course_filter.contains(stem)
             } else {
                 false
             }
@@ -397,11 +407,22 @@ mod tests {
         let cars: HashSet<&str> = ["car_01"].into_iter().collect();
         let courses: HashSet<&str> = ["track_01"].into_iter().collect();
 
-        assert!(should_include("specdb/DB/GENERIC_CAR.idi", &opts, true, &cars, &courses));
-        assert!(should_include("car/menu/car_01", &opts, true, &cars, &courses));
-        assert!(!should_include("car/menu/car_02", &opts, true, &cars, &courses));
-        assert!(should_include("crs/track_01", &opts, true, &cars, &courses));
-        assert!(!should_include("bgm/track.ads", &opts, true, &cars, &courses));
-        assert!(!should_include("dnas/blob", &opts, false, &cars, &courses));
+        assert!(should_include("specdb/DB/GENERIC_CAR.idi", &opts, true, true, true, &cars, &courses));
+        assert!(should_include("car/menu/car_01", &opts, true, true, true, &cars, &courses));
+        assert!(!should_include("car/menu/car_02", &opts, true, true, true, &cars, &courses));
+        assert!(should_include("crs/track_01", &opts, true, true, true, &cars, &courses));
+        assert!(!should_include("bgm/track.ads", &opts, true, true, true, &cars, &courses));
+        assert!(!should_include("dnas/blob", &opts, false, true, true, &cars, &courses));
+        // When filtering only cars (`filter_courses == false`), courses remain included.
+        assert!(should_include("crs/other_track", &opts, true, true, false, &cars, &courses));
+    }
+
+    #[test]
+    fn pack_preset_parses_aliases() {
+        assert_eq!(PackPreset::parse_str("lite"), Some(PackPreset::Lite));
+        assert_eq!(PackPreset::parse_str("Standard"), Some(PackPreset::Standard));
+        assert_eq!(PackPreset::parse_str("FULL"), Some(PackPreset::Full));
+        assert_eq!(PackPreset::parse_str("custom"), Some(PackPreset::Custom));
+        assert_eq!(PackPreset::parse_str("unknown"), None);
     }
 }

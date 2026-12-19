@@ -9,7 +9,7 @@
 //! - `meshes/courses/<id>.og4msh` — zlib-compressed pre-atlased, 64 m-chunked
 //!   course world with baked `Vls0` node bitmasks, `Env0`, and raw `RNW4` bytes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -198,8 +198,15 @@ pub fn pack_source_v2(
 
     let car_filter: HashSet<&str> = opts.cars.iter().map(String::as_str).collect();
     let course_filter: HashSet<&str> = opts.courses.iter().map(String::as_str).collect();
-    let selective =
-        opts.mode == PackMode::Subset || !car_filter.is_empty() || !course_filter.is_empty();
+    let filter_cars = !car_filter.is_empty()
+        || (opts.mode == PackMode::Subset
+            && course_filter.is_empty()
+            && opts.preset == crate::PackPreset::Custom);
+    let filter_courses = !course_filter.is_empty()
+        || (opts.mode == PackMode::Subset
+            && car_filter.is_empty()
+            && opts.preset == crate::PackPreset::Custom);
+    let selective = filter_cars || filter_courses || opts.preset != crate::PackPreset::Custom;
 
     let mut car_ids: BTreeMap<String, String> = BTreeMap::new(); // id -> best VFS path
     let mut course_ids: BTreeMap<String, String> = BTreeMap::new();
@@ -221,7 +228,7 @@ pub fn pack_source_v2(
                     if !rest.contains('/')
                         && !rest.contains('.')
                         && !rest.is_empty()
-                        && (!selective || car_filter.contains(rest))
+                        && (!filter_cars || car_filter.contains(rest))
                     {
                         car_ids.insert(rest.to_string(), path.clone());
                         continue;
@@ -230,7 +237,7 @@ pub fn pack_source_v2(
                     if !rest.contains('/')
                         && !rest.contains('.')
                         && !rest.is_empty()
-                        && (!selective || car_filter.contains(rest))
+                        && (!filter_cars || car_filter.contains(rest))
                     {
                         car_ids.entry(rest.to_string()).or_insert_with(|| path.clone());
                         continue;
@@ -239,7 +246,7 @@ pub fn pack_source_v2(
                     if !rest.contains('/')
                         && !rest.contains('.')
                         && !rest.is_empty()
-                        && (!selective || car_filter.contains(rest))
+                        && (!filter_cars || car_filter.contains(rest))
                     {
                         open_top_ids.push(rest);
                     }
@@ -251,7 +258,7 @@ pub fn pack_source_v2(
                     if !rest.contains('/')
                         && !rest.contains('.')
                         && !rest.is_empty()
-                        && (!selective || course_filter.contains(rest))
+                        && (!filter_courses || course_filter.contains(rest))
                     {
                         course_ids.insert(rest.to_string(), path.clone());
                         continue;
@@ -263,16 +270,7 @@ pub fn pack_source_v2(
             "character" if opts.include_ui && path == "character/driver.mdl" => {
                 copy_paths.push(path)
             }
-            "font"
-                if opts.include_ui
-                    && matches!(
-                        path.as_str(),
-                        "font/tw_menu.kf"
-                            | "font/tw_race.kf"
-                            | "font/menu.fnt"
-                            | "font/race.fnt"
-                    ) =>
-            {
+            "font" if opts.include_ui && (path.ends_with(".kf") || path.ends_with(".fnt")) => {
                 copy_paths.push(path)
             }
             "sound"
@@ -319,7 +317,9 @@ pub fn pack_source_v2(
                                     || path.ends_with("/HomeRoot.gpb")
                                     || path.ends_with("/UsedCarRoot.gpb")
                                     || path.ends_with("/TuningRoot.gpb")
-                                    || path.ends_with("/EventHallRoot.gpb"))))) =>
+                                    || path.ends_with("/EventHallRoot.gpb")
+                                    || path.ends_with("/LicenseRoot.gpb")
+                                    || path.ends_with("/MissionRoot.gpb"))))) =>
             {
                 copy_paths.push(path)
             }
@@ -328,10 +328,39 @@ pub fn pack_source_v2(
         }
     }
 
+    // Apply data-driven tiered preset selection (`Lite` / `Standard` / `Full`) when explicit
+    // `--car` / `--course` filters were not given.
+    let specdb_opt = SpecDatabase::load(source).ok().flatten();
+    if opts.preset != crate::PackPreset::Custom {
+        if !filter_cars {
+            let max_cars = match opts.preset {
+                crate::PackPreset::Lite => 20,
+                crate::PackPreset::Standard => 64,
+                crate::PackPreset::Full | crate::PackPreset::Custom => usize::MAX,
+            };
+            if max_cars < car_ids.len() {
+                car_ids = select_diverse_cars(car_ids, specdb_opt.as_ref(), max_cars);
+            }
+        }
+        if !filter_courses {
+            let max_courses = match opts.preset {
+                crate::PackPreset::Lite => 10,
+                crate::PackPreset::Standard => 24,
+                crate::PackPreset::Full | crate::PackPreset::Custom => usize::MAX,
+            };
+            course_ids = select_diverse_courses(
+                course_ids,
+                source,
+                max_courses,
+                opts.preset == crate::PackPreset::Full,
+            );
+        }
+    }
+
     // Copy compact PS2 `ENGN` intake & exhaust banks for packed cars (~60 KiB each).
     if opts.include_sound && !car_ids.is_empty() {
         let mut sound_ids: HashSet<u16> = HashSet::new();
-        if let Ok(Some(db)) = SpecDatabase::load(source) {
+        if let Some(db) = specdb_opt.as_ref() {
             for cid in car_ids.keys() {
                 if let Some(rec) = db.cars.get(cid) {
                     if rec.sound_id != 0 {
@@ -361,10 +390,14 @@ pub fn pack_source_v2(
         ..Default::default()
     };
 
-    // Content-hash-deduplicated texture queue for parallel ETC2 encoding.
-    let mut unique_textures: HashMap<String, BakedTexture> = HashMap::new();
+    // Streaming content-hash-deduplicated ETC2 encoder: flushes uncompressed RGBA8 batches
+    // incrementally so Standard/Full packs stay low-RAM instead of buffering the entire disc.
+    let mut seen_tex_keys: HashSet<String> = HashSet::new();
+    let mut pending_textures: Vec<(String, BakedTexture)> = Vec::new();
+    let mut encoded: Vec<(String, EncodedEtc2Texture)> = Vec::new();
     let register_textures = |out: BakeOutput,
-                             unique: &mut HashMap<String, BakedTexture>|
+                             seen: &mut HashSet<String>,
+                             pending: &mut Vec<(String, BakedTexture)>|
      -> (BakedMesh, Option<BakedMesh>, Vec<TexKeyRef>) {
         let mut keys = Vec::with_capacity(out.textures.len());
         for t in out.textures {
@@ -375,9 +408,52 @@ pub fn pack_source_v2(
                 clamp_t: t.clamp_t,
                 is_atlas: t.is_atlas,
             });
-            unique.entry(key).or_insert(t);
+            if seen.insert(key.clone()) {
+                pending.push((key, t));
+            }
         }
         (out.mesh, out.lod1, keys)
+    };
+    let flush_pending_etc2 = |pending: &mut Vec<(String, BakedTexture)>,
+                              encoded: &mut Vec<(String, EncodedEtc2Texture)>| {
+        if pending.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(pending);
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(batch.len().max(1));
+        if threads <= 1 {
+            for (k, t) in batch {
+                let etc = encode_etc2_mipchain(&t.rgba, t.width, t.height, t.has_alpha);
+                encoded.push((k, etc));
+            }
+        } else {
+            let chunk_size = batch.len().div_ceil(threads);
+            let mut results: Vec<Vec<(String, EncodedEtc2Texture)>> = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                let mut iter = batch.into_iter();
+                loop {
+                    let sub: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                    if sub.is_empty() {
+                        break;
+                    }
+                    handles.push(s.spawn(move || {
+                        sub.into_iter()
+                            .map(|(k, t)| {
+                                let etc = encode_etc2_mipchain(&t.rgba, t.width, t.height, t.has_alpha);
+                                (k, etc)
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for part in results.drain(..) {
+                encoded.extend(part);
+            }
+        }
     };
 
     let total_steps = copy_paths.len() + car_ids.len() + course_ids.len() + 1;
@@ -444,7 +520,8 @@ pub fn pack_source_v2(
             let mut b_opts = BakeOptions::car(&skip, opts.max_texture_dim);
             b_opts.secondary_lod_ratio = if opts.generate_lod { Some(0.32) } else { None };
             let baked = bake_model_sets(std::slice::from_ref(&car.body), &b_opts);
-            let (body, body_lod1, tex_keys) = register_textures(baked, &mut unique_textures);
+            let (body, body_lod1, tex_keys) =
+                register_textures(baked, &mut seen_tex_keys, &mut pending_textures);
             paints.push(BakedPaint {
                 preview_rgb: car.paint_preview_rgb,
                 tex_keys,
@@ -457,7 +534,7 @@ pub fn pack_source_v2(
             .as_ref()
             .and_then(|w| bake_normalized_wheel(w, opts.max_texture_dim))
             .map(|o| {
-                let (m, _, k) = register_textures(o, &mut unique_textures);
+                let (m, _, k) = register_textures(o, &mut seen_tex_keys, &mut pending_textures);
                 (m, k)
             });
         let wheel_rear = base_car
@@ -465,9 +542,12 @@ pub fn pack_source_v2(
             .as_ref()
             .and_then(|w| bake_normalized_wheel(w, opts.max_texture_dim))
             .map(|o| {
-                let (m, _, k) = register_textures(o, &mut unique_textures);
+                let (m, _, k) = register_textures(o, &mut seen_tex_keys, &mut pending_textures);
                 (m, k)
             });
+        if pending_textures.len() >= 96 {
+            flush_pending_etc2(&mut pending_textures, &mut encoded);
+        }
 
         let asset = BakedCarAsset {
             name: id.clone(),
@@ -511,13 +591,14 @@ pub fn pack_source_v2(
             b_opts.road_ribbon = Some(&ribbon_pts);
         }
         let baked = bake_model_sets(&course.world_sets, &b_opts);
-        let (world, _, world_tex_keys) = register_textures(baked, &mut unique_textures);
+        let (world, _, world_tex_keys) =
+            register_textures(baked, &mut seen_tex_keys, &mut pending_textures);
         let sky = if !course.sky_sets.is_empty() {
             let mut s_opts = BakeOptions::course(&empty_skip, opts.max_texture_dim, None);
             s_opts.unlit_all = true;
             s_opts.chunk_course = false;
             let sb = bake_model_sets(&course.sky_sets, &s_opts);
-            let (m, _, k) = register_textures(sb, &mut unique_textures);
+            let (m, _, k) = register_textures(sb, &mut seen_tex_keys, &mut pending_textures);
             Some((m, k))
         } else {
             None
@@ -527,11 +608,14 @@ pub fn pack_source_v2(
             h_opts.unlit_all = true;
             h_opts.chunk_course = false;
             let hb = bake_model_sets(&course.horizon_sets, &h_opts);
-            let (m, _, k) = register_textures(hb, &mut unique_textures);
+            let (m, _, k) = register_textures(hb, &mut seen_tex_keys, &mut pending_textures);
             Some((m, k))
         } else {
             None
         };
+        if pending_textures.len() >= 96 {
+            flush_pending_etc2(&mut pending_textures, &mut encoded);
+        }
         let vls_coords = course
             .vls
             .as_ref()
@@ -563,49 +647,12 @@ pub fn pack_source_v2(
         packed_courses.push(id.clone());
     }
 
-    // 4. Encode all unique textures to ETC2 RGB8/RGBA8 mipchains in parallel.
+    // 4. Flush remaining unique textures to ETC2 and write sorted `textures.og4tex`.
     step += 1;
-    let tex_count = unique_textures.len();
+    let tex_count = seen_tex_keys.len();
     on_progress(step, total_steps, &format!("encode {tex_count} ETC2 textures"));
-    let mut items: Vec<(String, BakedTexture)> = unique_textures.into_iter().collect();
-    items.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(items.len().max(1));
-    let mut encoded: Vec<(String, EncodedEtc2Texture)> = Vec::with_capacity(items.len());
-    if threads <= 1 {
-        for (k, t) in items {
-            let etc = encode_etc2_mipchain(&t.rgba, t.width, t.height, t.has_alpha);
-            encoded.push((k, etc));
-        }
-    } else {
-        let chunk_size = items.len().div_ceil(threads);
-        let mut results: Vec<Vec<(String, EncodedEtc2Texture)>> = std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            let mut iter = items.into_iter();
-            loop {
-                let batch: Vec<_> = iter.by_ref().take(chunk_size).collect();
-                if batch.is_empty() {
-                    break;
-                }
-                handles.push(s.spawn(move || {
-                    batch
-                        .into_iter()
-                        .map(|(k, t)| {
-                            let etc = encode_etc2_mipchain(&t.rgba, t.width, t.height, t.has_alpha);
-                            (k, etc)
-                        })
-                        .collect::<Vec<_>>()
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        for part in results.drain(..) {
-            encoded.extend(part);
-        }
-    }
+    flush_pending_etc2(&mut pending_textures, &mut encoded);
+    encoded.sort_by(|a, b| a.0.cmp(&b.0));
 
     let tex_path = meta_dir.join("textures.og4tex");
     let tex_bytes = write_texture_pack_with_spec(&tex_path, encoded, OG4TEX_SPEC, |k| k.to_string())
@@ -995,6 +1042,140 @@ fn map_pe(e: game_kit_pack::PackError) -> Error {
     Error::Format(e.to_string())
 }
 
+/// Data-driven balanced car subset selector for `PackPreset::{Lite, Standard}`:
+/// round-robins across drivetrain & power-tier buckets from `SpecDB` with zero hardcoded IDs.
+fn select_diverse_cars(
+    all: BTreeMap<String, String>,
+    db: Option<&SpecDatabase>,
+    limit: usize,
+) -> BTreeMap<String, String> {
+    if all.len() <= limit {
+        return all;
+    }
+    let mut buckets: [Vec<(String, String, bool)>; 12] = Default::default();
+    for (id, path) in all {
+        let (dt, ps, starter) = db
+            .and_then(|d| d.car(&id))
+            .map_or((0u8, 220u16, false), |r| {
+                (r.drivetrain_code.min(4), r.peak_ps, r.price_cr > 0 && r.price_cr <= 10_000)
+            });
+        let p_tier = if ps < 140 {
+            0
+        } else if ps < 260 {
+            1
+        } else if ps < 450 {
+            2
+        } else {
+            3
+        };
+        let bidx = ((dt as usize) * 3 + p_tier.min(2)) % buckets.len();
+        buckets[bidx].push((id, path, starter));
+    }
+    // Sort affordable starter cars (`<= 10,000 Cr`) to the front of each bucket so Career Mode
+    // is always immediately playable in `Lite` and `Standard` presets.
+    for b in &mut buckets {
+        b.sort_by_key(|(id, _, starter)| (!*starter, id.clone()));
+    }
+    let mut out = BTreeMap::new();
+    let mut cursor = [0usize; 12];
+    while out.len() < limit {
+        let mut added = false;
+        for b in 0..buckets.len() {
+            if out.len() >= limit {
+                break;
+            }
+            if cursor[b] < buckets[b].len() {
+                let (id, path, _) = buckets[b][cursor[b]].clone();
+                cursor[b] += 1;
+                out.insert(id, path);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    out
+}
+
+/// Data-driven diverse course subset selector for `PackPreset::{Lite, Standard, Full}`:
+/// skips photo-mode stages (`ss_*`), prioritizes forward layouts, and guarantees balanced
+/// representation across tarmac circuits, city streets, wet, dirt rally, snow rally, and long
+/// endurance courses (`>= 8 km`) purely from `RNW4` headers and surface keywords.
+fn select_diverse_courses(
+    all: BTreeMap<String, String>,
+    source: &AssetSource,
+    limit: usize,
+    include_reverse: bool,
+) -> BTreeMap<String, String> {
+    // Buckets: 0=endurance(>=8km), 1=wet, 2=dirt, 3=snow, 4=city, 5=circuit
+    let mut buckets: [Vec<(String, String)>; 6] = Default::default();
+    for (id, path) in all {
+        let low = id.to_ascii_lowercase();
+        if low.starts_with("ss_") || low.starts_with("gymkhana") || low.starts_with("testcourse_") {
+            continue;
+        }
+        if !include_reverse && low.starts_with("r_") {
+            continue;
+        }
+        let cond = opengt4_formats::runway::TrackCondition::from_course_name(&id);
+        let len_m = source
+            .read_file(&path)
+            .ok()
+            .and_then(|raw| {
+                let rnw = mdls::extract_course_rnw4_bytes(&raw)?;
+                if rnw.len() >= 0x40 {
+                    let l = f32::from_le_bytes(rnw[0x14..0x18].try_into().ok()?);
+                    let rc = u16::from_le_bytes(rnw[0x3C..0x3E].try_into().ok()?);
+                    (l.is_finite() && l > 950.0 && rc >= 16).then_some(l)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0.0);
+        if len_m <= 0.0 && !include_reverse {
+            continue;
+        }
+        let bidx = if len_m >= 8000.0 && cond == opengt4_formats::runway::TrackCondition::Dry {
+            0
+        } else if cond == opengt4_formats::runway::TrackCondition::Wet {
+            1
+        } else if cond == opengt4_formats::runway::TrackCondition::Dirt {
+            2
+        } else if cond == opengt4_formats::runway::TrackCondition::Snow {
+            3
+        } else if ["hongkong", "seoul", "newyork", "seattle", "paris", "route", "montecarlo", "lasvegas", "capri", "assisi"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            4
+        } else {
+            5
+        };
+        buckets[bidx].push((id, path));
+    }
+    let mut out = BTreeMap::new();
+    let mut cursor = [0usize; 6];
+    while out.len() < limit {
+        let mut added = false;
+        for b in 0..buckets.len() {
+            if out.len() >= limit {
+                break;
+            }
+            if cursor[b] < buckets[b].len() {
+                let (id, path) = buckets[b][cursor[b]].clone();
+                cursor[b] += 1;
+                out.insert(id, path);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,5 +1262,17 @@ mod tests {
         assert_eq!(got.vls_coords, vec![[1.0, 2.0], [30.0, 40.0]]);
         assert_eq!(got.rnw4_bytes, b"RNW4test");
         assert!(got.world_tex_keys[0].clamp_s && !got.world_tex_keys[0].clamp_t && got.world_tex_keys[0].is_atlas);
+    }
+
+    #[test]
+    fn select_diverse_cars_respects_limit_and_returns_deterministic_subset() {
+        let mut all = BTreeMap::new();
+        for i in 0..40 {
+            all.insert(format!("car_{i:02}"), format!("car/menu/car_{i:02}"));
+        }
+        let sub = select_diverse_cars(all.clone(), None, 12);
+        assert_eq!(sub.len(), 12);
+        let full = select_diverse_cars(all, None, 100);
+        assert_eq!(full.len(), 40);
     }
 }

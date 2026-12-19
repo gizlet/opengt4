@@ -1053,6 +1053,60 @@ pub fn draw_race_hud_ex(
         );
     }
 
+    // Rally & Endurance Co-Driver Pace Note Callout Badge (top-center, clear of mirror & timers).
+    if let Some(note) = race.active_pace_note {
+        if race.phase == RacePhase::Racing && !race.camera.look_back {
+            use opengt4_sim::race::PaceNoteSeverity;
+            let (accent, arrow_txt, callout) = match note.severity {
+                PaceNoteSeverity::Hairpin => (
+                    [1.0, 0.22, 0.16, 0.98],
+                    if note.is_right { ">> R !" } else { "! L <<" },
+                    if note.is_right { tr(zh, "HAIRPIN R", "右发夹弯") } else { tr(zh, "HAIRPIN L", "左发夹弯") },
+                ),
+                PaceNoteSeverity::Sharp => (
+                    [1.0, 0.54, 0.14, 0.98],
+                    if note.is_right { ">> R" } else { "<< L" },
+                    if note.is_right { tr(zh, "SHARP R", "右急弯") } else { tr(zh, "SHARP L", "左急弯") },
+                ),
+                PaceNoteSeverity::Medium => (
+                    [1.0, 0.82, 0.18, 0.96],
+                    if note.is_right { "> R" } else { "< L" },
+                    if note.is_right { tr(zh, "MEDIUM R", "右中弯") } else { tr(zh, "MEDIUM L", "左中弯") },
+                ),
+                PaceNoteSeverity::Fast => (
+                    [0.34, 0.94, 0.48, 0.95],
+                    if note.is_right { "/ R" } else { "\\ L" },
+                    if note.is_right { tr(zh, "FAST R", "右高速弯") } else { tr(zh, "FAST L", "左高速弯") },
+                ),
+                PaceNoteSeverity::Crest => (
+                    [0.36, 0.86, 1.0, 0.96],
+                    "^^ CREST ^^",
+                    tr(zh, "BLIND CREST", "盲坡顶"),
+                ),
+            };
+            let pw = 136.0 * s;
+            let ph = 52.0 * s;
+            let px = (fw - pw) * 0.5;
+            let py = if extras.mirror_on
+                && matches!(
+                    race.camera.mode,
+                    opengt4_sim::race::RaceCameraMode::Bumper | opengt4_sim::race::RaceCameraMode::Hood
+                )
+            {
+                92.0 * s
+            } else {
+                20.0 * s
+            };
+            hud.rect(px, py, pw, ph, [0.04, 0.05, 0.08, 0.84]);
+            hud.rect(px, py, pw, 4.0 * s, accent);
+            hud.rect_outline(px, py, pw, ph, 1.4, accent);
+            hud.text_center(arrow_txt, px + pw * 0.5, py + 7.0 * s, 1.85 * s, accent);
+            let dist_rounded = ((note.dist_m / 10.0).round() as i32 * 10).max(20);
+            let sub = format!("{callout}  {dist_rounded}m");
+            hud.text_center(&sub, px + pw * 0.5, py + 31.0 * s, 1.22 * s, [0.95, 0.97, 1.0, 0.96]);
+        }
+    }
+
     if p.wrong_way && race.phase == RacePhase::Racing {
         if let Some(ww) = auth_hud.and_then(|a| a.wrongway) {
             let sz = 58.0 * s;

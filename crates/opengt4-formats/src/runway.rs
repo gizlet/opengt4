@@ -72,11 +72,23 @@ pub enum TrackCondition {
 impl TrackCondition {
     pub fn from_course_name(name: &str) -> Self {
         let low = name.to_ascii_lowercase();
-        if low.contains("wet") {
+        if low.contains("wet") || low.contains("rain") {
             Self::Wet
-        } else if low.contains("snow") || low.contains("ice") {
+        } else if low.contains("snow")
+            || low.contains("ice")
+            || low.contains("chamonix")
+        {
             Self::Snow
-        } else if low.contains("dirt") || low.contains("canyon") || low.contains("maze") {
+        } else if low.contains("dirt")
+            || low.contains("canyon")
+            || low.contains("maze")
+            || low.contains("tahiti")
+            || low.contains("swiss")
+            || low.contains("cathedral")
+            || low.contains("smoky")
+            || low.contains("smtsouth")
+            || low.contains("rally")
+        {
             Self::Dirt
         } else {
             Self::Dry
@@ -435,6 +447,19 @@ impl Runway {
 
     /// Apply a course-level surface condition (`Wet`/`Dirt`/`Snow`/`Dry`).
     pub fn set_condition(&mut self, cond: TrackCondition) {
+        self.condition = cond;
+    }
+
+    /// Infer and apply `TrackCondition` from course identifier keywords plus `RNW4` loose-surface
+    /// triangle density (so dirt/snow/wet courses behave identically in `og4-v2` and raw ISO).
+    pub fn infer_condition(&mut self, course_name: &str) {
+        let mut cond = TrackCondition::from_course_name(course_name);
+        if cond == TrackCondition::Dry && !self.road_tris.is_empty() {
+            let loose = self.road_tris.iter().filter(|t| t.surface == 5).count();
+            if loose * 5 >= self.road_tris.len() * 2 {
+                cond = TrackCondition::Dirt;
+            }
+        }
         self.condition = cond;
     }
 
@@ -820,9 +845,14 @@ impl Runway {
                     0 => match self.condition {
                         TrackCondition::Wet => SurfaceKind::Wet,
                         TrackCondition::Snow => SurfaceKind::Snow,
-                        TrackCondition::Dry | TrackCondition::Dirt => SurfaceKind::Asphalt,
+                        TrackCondition::Dirt => SurfaceKind::Dirt,
+                        TrackCondition::Dry => SurfaceKind::Asphalt,
                     },
-                    1 => SurfaceKind::Curb,
+                    1 => match self.condition {
+                        TrackCondition::Snow => SurfaceKind::Snow,
+                        TrackCondition::Dirt => SurfaceKind::Dirt,
+                        _ => SurfaceKind::Curb,
+                    },
                     5 => match self.condition {
                         TrackCondition::Snow => SurfaceKind::Snow,
                         _ => SurfaceKind::Dirt,
@@ -1496,5 +1526,15 @@ mod tests {
             assert!(dv < 12.0, "ribbon_grid v mismatch: exp={v_exp} got={v_got}");
             assert!((lat_got - 3.5).abs() < 0.8, "ribbon_grid lat mismatch: got={lat_got}");
         }
+    }
+
+    #[test]
+    fn rally_condition_inference_maps_dirt_and_snow_surfaces() {
+        assert_eq!(TrackCondition::from_course_name("grandcanyon"), TrackCondition::Dirt);
+        assert_eq!(TrackCondition::from_course_name("tahiti_maze"), TrackCondition::Dirt);
+        assert_eq!(TrackCondition::from_course_name("smtsouth"), TrackCondition::Dirt);
+        assert_eq!(TrackCondition::from_course_name("nursnow"), TrackCondition::Snow);
+        assert_eq!(TrackCondition::from_course_name("icerace"), TrackCondition::Snow);
+        assert_eq!(TrackCondition::from_course_name("rain_circuit"), TrackCondition::Wet);
     }
 }

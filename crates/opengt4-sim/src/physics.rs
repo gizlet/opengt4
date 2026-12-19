@@ -901,14 +901,21 @@ impl CarState {
         let steer_rate = if steer_cmd.abs() > 0.05 { 8.2 } else { 11.0 };
         self.steer_angle += (desired_steer - self.steer_angle) * (dt * steer_rate).min(1.0);
 
-        // Surface grip & rolling resistance.
-        let (surf_grip, surf_drag) = match self.surface {
+        // Surface grip & rolling resistance (AWD excels on loose Dirt/Snow rally surfaces).
+        let (base_surf_grip, surf_drag) = match self.surface {
             SurfaceKind::Asphalt => (1.0, 1.0),
             SurfaceKind::Curb => (0.90, 1.15),
             SurfaceKind::Wet => (0.76, 1.18),
             SurfaceKind::Dirt => (0.72, 1.65),
             SurfaceKind::Snow => (0.56, 1.85),
             SurfaceKind::OffTrack => (0.62, 3.2),
+        };
+        let surf_grip = if matches!(self.surface, SurfaceKind::Dirt | SurfaceKind::Snow)
+            && specs.drivetrain == Drivetrain::Awd
+        {
+            base_surf_grip * 1.10
+        } else {
+            base_surf_grip
         };
         let avg_wear = 0.25
             * (self.tire_wear[0] + self.tire_wear[1] + self.tire_wear[2] + self.tire_wear[3]);
@@ -1057,8 +1064,16 @@ impl CarState {
             let alpha_r = (vr_lat / vx.abs()).atan();
 
             let lock_mul = if brake_lock_front { 0.55 } else { 1.0 };
-            let stiff_f = 9.6 * lock_mul;
-            let stiff_r = if input.handbrake { 3.2 } else { 10.8 };
+            // Loose Dirt/Snow rally surfaces have softer progressive slip angles so cars hold
+            // deep controllable powerslides rather than snapping like dry tarmac slicks.
+            let (base_stiff_f, base_stiff_r) = match self.surface {
+                SurfaceKind::Dirt => (5.6, 5.2),
+                SurfaceKind::Snow => (4.4, 4.1),
+                SurfaceKind::Wet => (7.8, 8.6),
+                _ => (9.6, 10.8),
+            };
+            let stiff_f = base_stiff_f * lock_mul;
+            let stiff_r = if input.handbrake { 3.2 } else { base_stiff_r };
             let rear_spin_mul = if !self.tcs_enabled
                 && extra_slip > 0.3
                 && matches!(specs.drivetrain, Drivetrain::Fr | Drivetrain::Mr | Drivetrain::Rr)

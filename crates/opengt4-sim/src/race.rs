@@ -578,6 +578,23 @@ impl RaceCamera {
     }
 }
 
+/// Severity class for co-driver rally & long-circuit corner pace notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaceNoteSeverity {
+    Hairpin,
+    Sharp,
+    Medium,
+    Fast,
+    Crest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaceNote {
+    pub severity: PaceNoteSeverity,
+    pub is_right: bool,
+    pub dist_m: f32,
+}
+
 pub struct RaceSession {
     pub course_id: String,
     pub course_name: String,
@@ -642,6 +659,8 @@ pub struct RaceSession {
     pub player_tunnel: f32,
     /// Eye-adaptation exposure flash (`0.0..=0.40`) when bursting out of a tunnel into daylight.
     pub tunnel_exposure: f32,
+    /// Active co-driver corner/crest pace note on rally Dirt/Snow and 8 km+ endurance circuits.
+    pub active_pace_note: Option<PaceNote>,
 }
 
 impl RaceSession {
@@ -810,6 +829,7 @@ impl RaceSession {
             tunnel_factors: Vec::new(),
             player_tunnel: 0.0,
             tunnel_exposure: 0.0,
+            active_pace_note: None,
         }
     }
 
@@ -1661,12 +1681,25 @@ impl RaceSession {
                     self.camera
                         .add_shake((p_state.speed_mps / 55.0).min(1.0) * dt * 2.8);
                 }
+                SurfaceKind::Dirt | SurfaceKind::Snow if p_state.speed_mps > 7.0 => {
+                    self.camera
+                        .add_shake((p_state.speed_mps / 48.0).min(1.0) * dt * 2.4);
+                }
                 SurfaceKind::OffTrack if p_state.speed_mps > 5.0 => {
                     self.camera
                         .add_shake((p_state.speed_mps / 45.0).min(1.0) * dt * 4.2);
                 }
                 _ => {}
             }
+        }
+        // Co-driver pace note extraction on rally Dirt/Snow & 8 km+ endurance stages.
+        let show_pace = matches!(self.runway.condition, TrackCondition::Dirt | TrackCondition::Snow)
+            || self.runway.track_length >= 8000.0;
+        if !locked && show_pace {
+            let pv = self.racers[self.player_idx].v_coord;
+            self.active_pace_note = extract_upcoming_pace_note(&self.runway, pv, p_state.speed_mps);
+        } else {
+            self.active_pace_note = None;
         }
         if self.phase == RacePhase::Countdown {
             self.camera.apply_grid_flyover(
@@ -1887,6 +1920,87 @@ impl RaceSession {
             }
         }
     }
+}
+
+/// Extract the most urgent upcoming corner or blind crest from `runway.ribbon`
+/// for rally Dirt/Snow stages and long 8 km+ endurance circuits.
+pub fn extract_upcoming_pace_note(runway: &Runway, car_v: f32, speed_mps: f32) -> Option<PaceNote> {
+    if runway.ribbon.len() < 6 {
+        return None;
+    }
+    let look_max = (75.0 + speed_mps * 2.1).clamp(85.0, 195.0);
+    let mut best_k = 0.0f32;
+    let mut best_sk = 0.0f32;
+    let mut best_dist = 0.0f32;
+    let mut crest_dist: Option<f32> = None;
+
+    let mut d = 22.0f32;
+    while d <= look_max {
+        if let Some(rp) = runway.sample_ribbon_at(car_v + d) {
+            let k = rp.signed_curvature.abs();
+            // Weight nearer sharp bends slightly higher so imminent hairpins take priority.
+            let score = k * (1.15 - (d / look_max) * 0.35);
+            if score > best_k {
+                best_k = score;
+                best_sk = rp.signed_curvature;
+                best_dist = d;
+            }
+            if crest_dist.is_none() && d >= 28.0 && d <= 115.0 {
+                if let (Some(p0), Some(p1), Some(p2)) = (
+                    runway.sample_ribbon_at(car_v + d - 16.0),
+                    Some(rp),
+                    runway.sample_ribbon_at(car_v + d + 18.0),
+                ) {
+                    let s_up = (p1.center[1] - p0.center[1]) / 16.0;
+                    let s_dn = (p2.center[1] - p1.center[1]) / 18.0;
+                    if s_up > 0.035 && (s_up - s_dn) > 0.068 {
+                        crest_dist = Some(d);
+                    }
+                }
+            }
+        }
+        d += 12.0;
+    }
+
+    let raw_k = best_sk.abs();
+    if raw_k >= 0.030 {
+        return Some(PaceNote {
+            severity: PaceNoteSeverity::Hairpin,
+            is_right: best_sk > 0.0,
+            dist_m: best_dist,
+        });
+    }
+    if raw_k >= 0.019 {
+        return Some(PaceNote {
+            severity: PaceNoteSeverity::Sharp,
+            is_right: best_sk > 0.0,
+            dist_m: best_dist,
+        });
+    }
+    if let Some(cd) = crest_dist {
+        if raw_k < 0.015 {
+            return Some(PaceNote {
+                severity: PaceNoteSeverity::Crest,
+                is_right: true,
+                dist_m: cd,
+            });
+        }
+    }
+    if raw_k >= 0.012 {
+        return Some(PaceNote {
+            severity: PaceNoteSeverity::Medium,
+            is_right: best_sk > 0.0,
+            dist_m: best_dist,
+        });
+    }
+    if raw_k >= 0.0082 {
+        return Some(PaceNote {
+            severity: PaceNoteSeverity::Fast,
+            is_right: best_sk > 0.0,
+            dist_m: best_dist,
+        });
+    }
+    None
 }
 
 /// 2D Separating Axis Theorem intersection test between two oriented vehicle boxes.
@@ -2389,5 +2503,47 @@ mod tests {
                 assert!(depth < 0.14, "cars clipped deeply into each other: depth={depth}");
             }
         }
+    }
+
+    #[test]
+    fn pace_note_detects_upcoming_hairpin_and_crest() {
+        use opengt4_formats::runway::RibbonPoint;
+
+        let mut rnw = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+            min: [-200.0, 0.0, -200.0],
+            max: [200.0, 10.0, 200.0],
+        });
+        rnw.track_length = 200.0;
+        rnw.ribbon = (0..40)
+            .map(|i| {
+                let v = i as f32 * 5.0;
+                let k: f32 = if (85.0..=110.0).contains(&v) { 0.036 } else { 0.0 };
+                RibbonPoint {
+                    left: [-6.0, 0.0, v],
+                    center: [0.0, 0.0, v],
+                    right: [6.0, 0.0, v],
+                    v_coord: v,
+                    half_width: 6.0,
+                    road_half_width: 5.5,
+                    tangent: [0.0, 0.0, 1.0],
+                    curvature: k.abs(),
+                    signed_curvature: k,
+                    racing_offset: 0.0,
+                }
+            })
+            .collect();
+        let note = extract_upcoming_pace_note(&rnw, 20.0, 30.0).expect("should detect hairpin");
+        assert_eq!(note.severity, PaceNoteSeverity::Hairpin);
+        assert!(note.is_right);
+        assert!(note.dist_m > 30.0 && note.dist_m < 110.0);
+
+        // Flat straight with a blind crest around v = 80 m (rising +8% then dropping -8%).
+        for rp in &mut rnw.ribbon {
+            rp.signed_curvature = 0.0;
+            let d = (rp.v_coord - 80.0).abs();
+            rp.center[1] = (4.0 - d * 0.08).max(0.0);
+        }
+        let crest = extract_upcoming_pace_note(&rnw, 20.0, 28.0).expect("should detect crest");
+        assert_eq!(crest.severity, PaceNoteSeverity::Crest);
     }
 }

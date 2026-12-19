@@ -1640,6 +1640,29 @@ impl Renderer {
             ) {
                 shadow_quads += 1;
             }
+            // Tight 4-wheel tire contact AO darkening for grounded road contact on nearby cars.
+            if is_showroom || dist_sq <= 48.0 * 48.0 {
+                let wp = gpu.wheels;
+                let w_ao = (sh_alpha * 0.78).min(0.62);
+                for &(wx, wz, wr) in &[
+                    (-wp.half_track, wp.front_z, wp.radius_front * 0.95),
+                    (wp.half_track, wp.front_z, wp.radius_front * 0.95),
+                    (-wp.half_track, wp.rear_z, wp.radius_rear * 0.98),
+                    (wp.half_track, wp.rear_z, wp.radius_rear * 0.98),
+                ] {
+                    let rx = (wr * 0.68).clamp(0.18, 0.34);
+                    let rz = (wr * 1.05).clamp(0.26, 0.48);
+                    if push_quad(
+                        m.transform_point([wx - rx, 0.024, wz - rz]),
+                        m.transform_point([wx + rx, 0.024, wz - rz]),
+                        m.transform_point([wx + rx, 0.024, wz + rz]),
+                        m.transform_point([wx - rx, 0.024, wz + rz]),
+                        [0.0, 0.0, 0.0, w_ao],
+                    ) {
+                        shadow_quads += 1;
+                    }
+                }
+            }
         }
         let mut brake_quads = 0u32;
         let low_light = !is_showroom && (env.sky_mode != 0 || tf > 0.12);
@@ -1680,10 +1703,16 @@ impl Renderer {
                     ) {
                         brake_quads += 1;
                     }
-                    // Wet / night elongated asphalt taillight reflection streak underneath bumper.
-                    if env.sky_mode == 2 || env.sky_mode == 3 {
+                    // Wet / night / tunnel elongated asphalt taillight reflection streak underneath bumper.
+                    if env.sky_mode == 2 || env.sky_mode == 3 || tf > 0.20 {
                         let sm = inst.shadow_matrix;
-                        let ra = if env.sky_mode == 3 { 0.48 } else { 0.36 };
+                        let ra = if env.sky_mode == 3 {
+                            0.50
+                        } else if env.sky_mode == 2 {
+                            0.38
+                        } else {
+                            (0.28 + tf * 0.22).min(0.46)
+                        };
                         if push_quad(
                             sm.transform_point([side - 0.30, 0.042, bz - 0.1]),
                             sm.transform_point([side + 0.30, 0.042, bz - 0.1]),
@@ -1694,6 +1723,18 @@ impl Renderer {
                             brake_quads += 1;
                         }
                     }
+                }
+                // High-mount 3rd center brake light (CHMSL) for realistic rear silhouette.
+                let chmsl_y = (by + 0.34).min(gpu.body_min_y + body_lift + gpu.body_size[1] * 0.88);
+                let chmsl_z = bz - 0.16;
+                if push_quad(
+                    m.transform_point([-0.14, chmsl_y - 0.032, chmsl_z]),
+                    m.transform_point([0.14, chmsl_y - 0.032, chmsl_z]),
+                    m.transform_point([0.14, chmsl_y + 0.032, chmsl_z]),
+                    m.transform_point([-0.14, chmsl_y + 0.032, chmsl_z]),
+                    [1.85, 0.16, 0.08, 0.84],
+                ) {
+                    brake_quads += 1;
                 }
                 // Glowing cherry-red front brake rotors tucked inside front wheels under braking.
                 if !is_showroom && dist_sq <= 38.0 * 38.0 {
@@ -1762,7 +1803,8 @@ impl Renderer {
                 }
             }
 
-            // Exhaust afterfire flame burst on high-RPM downshift / throttle lift.
+            // Exhaust afterfire flame burst on high-RPM downshift / throttle lift
+            // (dual symmetric tailpipes on wide sports/GT cars, single left pipe on compact cars).
             if inst.afterfire > 0.01 {
                 let af = inst.afterfire.clamp(0.0, 1.0);
                 let ex_y = (gpu.body_min_y + body_lift + 0.18).clamp(0.16, 0.42);
@@ -1770,29 +1812,56 @@ impl Renderer {
                 let ex_z = bz + 0.05;
                 let r_out = 0.24 * (0.65 + 0.55 * af);
                 let r_in = r_out * 0.48;
-                if push_quad(
-                    m.transform_point([-ex_x - r_out, ex_y - r_out * 0.8, ex_z]),
-                    m.transform_point([-ex_x + r_out, ex_y - r_out * 0.8, ex_z]),
-                    m.transform_point([-ex_x + r_out, ex_y + r_out * 0.8, ex_z]),
-                    m.transform_point([-ex_x - r_out, ex_y + r_out * 0.8, ex_z]),
-                    [1.90, 0.78, 0.16, 0.85 * af],
-                ) {
-                    brake_quads += 1;
-                }
-                if push_quad(
-                    m.transform_point([-ex_x - r_in, ex_y - r_in, ex_z + 0.02]),
-                    m.transform_point([-ex_x + r_in, ex_y - r_in, ex_z + 0.02]),
-                    m.transform_point([-ex_x + r_in, ex_y + r_in, ex_z + 0.02]),
-                    m.transform_point([-ex_x - r_in, ex_y + r_in, ex_z + 0.02]),
-                    [1.45, 1.75, 2.00, 0.92 * af],
-                ) {
-                    brake_quads += 1;
+                let pipes_x: &[f32] = if gpu.half_width >= 0.88 {
+                    &[-ex_x, ex_x]
+                } else {
+                    &[-ex_x]
+                };
+                for &px in pipes_x {
+                    if push_quad(
+                        m.transform_point([px - r_out, ex_y - r_out * 0.8, ex_z]),
+                        m.transform_point([px + r_out, ex_y - r_out * 0.8, ex_z]),
+                        m.transform_point([px + r_out, ex_y + r_out * 0.8, ex_z]),
+                        m.transform_point([px - r_out, ex_y + r_out * 0.8, ex_z]),
+                        [1.90, 0.78, 0.16, 0.85 * af],
+                    ) {
+                        brake_quads += 1;
+                    }
+                    if push_quad(
+                        m.transform_point([px - r_in, ex_y - r_in, ex_z + 0.02]),
+                        m.transform_point([px + r_in, ex_y - r_in, ex_z + 0.02]),
+                        m.transform_point([px + r_in, ex_y + r_in, ex_z + 0.02]),
+                        m.transform_point([px - r_in, ex_y + r_in, ex_z + 0.02]),
+                        [1.45, 1.75, 2.00, 0.92 * af],
+                    ) {
+                        brake_quads += 1;
+                    }
                 }
             }
 
-            // Soft additive forward headlight ground pools in night / dusk / wet conditions.
-            if low_light && dist_sq <= 70.0 * 70.0 {
+            // Soft additive forward headlight ground pools + xenon lens flares in night / dusk / wet / tunnel.
+            if low_light && dist_sq <= 75.0 * 75.0 {
                 let front_z = gpu.rear_z_edge - gpu.body_size[2].max(3.2);
+                let hl_x = bx * 0.94;
+                let hl_y = (by - 0.05).max(0.42);
+                let hl_a = if env.sky_mode == 2 || tf > 0.30 {
+                    0.82
+                } else if env.sky_mode == 1 {
+                    0.52
+                } else {
+                    0.46
+                };
+                for &side in &[-hl_x, hl_x] {
+                    if push_quad(
+                        m.transform_point([side - 0.24, hl_y - 0.14, front_z - 0.03]),
+                        m.transform_point([side + 0.24, hl_y - 0.14, front_z - 0.03]),
+                        m.transform_point([side + 0.24, hl_y + 0.14, front_z - 0.03]),
+                        m.transform_point([side - 0.24, hl_y + 0.14, front_z - 0.03]),
+                        [1.75, 1.82, 1.98, hl_a],
+                    ) {
+                        brake_quads += 1;
+                    }
+                }
                 let sm = inst.shadow_matrix;
                 let (near_col, far_col) = if env.sky_mode == 2 || tf > 0.35 {
                     let boost = if env.sky_mode == 2 { 1.0 } else { (0.55 + tf * 0.55).min(1.05) };

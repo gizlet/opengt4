@@ -97,6 +97,9 @@ pub struct Rep4Camera {
     pub eye_x: Rep4Channel,
     pub eye_y: Rep4Channel,
     pub eye_z: Rep4Channel,
+    pub aim_x: Option<Rep4Channel>,
+    pub aim_y: Option<Rep4Channel>,
+    pub aim_z: Option<Rep4Channel>,
     pub fov: Rep4Channel,
 }
 
@@ -129,6 +132,9 @@ impl Rep4Bank {
             let ch0 = r_u32(data, e + 0x34) as usize;
             let ch1 = r_u32(data, e + 0x38) as usize;
             let ch2 = r_u32(data, e + 0x3C) as usize;
+            let ch3 = r_u32(data, e + 0x40) as usize;
+            let ch4 = r_u32(data, e + 0x44) as usize;
+            let ch5 = r_u32(data, e + 0x48) as usize;
             let ch6 = r_u32(data, e + 0x4C) as usize;
             let Some(eye_x) = Rep4Channel::parse_from_chunk(data, ch0) else {
                 continue;
@@ -139,6 +145,9 @@ impl Rep4Bank {
             let Some(eye_z) = Rep4Channel::parse_from_chunk(data, ch2) else {
                 continue;
             };
+            let aim_x = Rep4Channel::parse_from_chunk(data, ch3);
+            let aim_y = Rep4Channel::parse_from_chunk(data, ch4);
+            let aim_z = Rep4Channel::parse_from_chunk(data, ch5);
             let fov = Rep4Channel::parse_from_chunk(data, ch6)
                 .unwrap_or_else(|| Rep4Channel::constant(32.0));
             cameras.push(Rep4Camera {
@@ -148,6 +157,9 @@ impl Rep4Bank {
                 eye_x,
                 eye_y,
                 eye_z,
+                aim_x,
+                aim_y,
+                aim_z,
                 fov,
             });
         }
@@ -229,7 +241,19 @@ impl Rep4Bank {
         });
 
         let eye = [cam.eye_x.eval(u), cam.eye_y.eval(u), cam.eye_z.eval(u)];
-        let tgt = [car_pos[0], car_pos[1] + 0.85, car_pos[2]];
+        let mut tgt = [car_pos[0], car_pos[1] + 0.85, car_pos[2]];
+        // Blend optional disc aim-target track gently when it lies close to the target car.
+        if let (Some(ax), Some(ay), Some(az)) = (&cam.aim_x, &cam.aim_y, &cam.aim_z) {
+            let aim = [ax.eval(u), ay.eval(u), az.eval(u)];
+            let d_car = length([aim[0] - car_pos[0], aim[1] - car_pos[1], aim[2] - car_pos[2]]);
+            if d_car.is_finite() && d_car > 0.25 && d_car < 18.0 {
+                tgt = [
+                    tgt[0] * 0.72 + aim[0] * 0.28,
+                    tgt[1] * 0.72 + aim[1] * 0.28,
+                    tgt[2] * 0.72 + aim[2] * 0.28,
+                ];
+            }
+        }
         let dist = length([tgt[0] - eye[0], tgt[1] - eye[1], tgt[2] - eye[2]]);
         // Guard against any non-world camera entry far from the car (> 600 m).
         if !dist.is_finite() || dist > 600.0 || dist < 1.0 {
@@ -252,11 +276,11 @@ impl Rep4Bank {
         Some((eye, tgt, fov))
     }
 
-    /// Serialize to a tiny self-contained binary blob (`R4CB`) for embedding in `og4-v2` courses.
+    /// Serialize to a tiny self-contained binary blob (`R4CB` v2) for embedding in `og4-v2` courses.
     pub fn to_compact_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 + self.cameras.len() * 96);
+        let mut out = Vec::with_capacity(16 + self.cameras.len() * 128);
         out.extend_from_slice(COMPACT_MAGIC);
-        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
         out.extend_from_slice(&(self.cameras.len().min(u16::MAX as usize) as u16).to_le_bytes());
         let push_ch = |buf: &mut Vec<u8>, ch: &Rep4Channel| {
             let n = ch.samples.len().min(u8::MAX as usize);
@@ -274,17 +298,24 @@ impl Rep4Bank {
             push_ch(&mut out, &cam.eye_y);
             push_ch(&mut out, &cam.eye_z);
             push_ch(&mut out, &cam.fov);
+            let has_aim = cam.aim_x.is_some() && cam.aim_y.is_some() && cam.aim_z.is_some();
+            out.push(u8::from(has_aim));
+            if has_aim {
+                push_ch(&mut out, cam.aim_x.as_ref().unwrap());
+                push_ch(&mut out, cam.aim_y.as_ref().unwrap());
+                push_ch(&mut out, cam.aim_z.as_ref().unwrap());
+            }
         }
         out
     }
 
-    /// Deserialize from a compact `R4CB` blob stored inside `og4-v2`.
+    /// Deserialize from a compact `R4CB` blob (v1 or v2) stored inside `og4-v2`.
     pub fn from_compact_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 8 || &bytes[0..4] != COMPACT_MAGIC {
             return None;
         }
         let ver = u16::from_le_bytes(bytes[4..6].try_into().ok()?);
-        if ver != 1 {
+        if ver != 1 && ver != 2 {
             return None;
         }
         let count = u16::from_le_bytes(bytes[6..8].try_into().ok()?) as usize;
@@ -317,6 +348,17 @@ impl Rep4Bank {
             let eye_y = read_ch(&mut p)?;
             let eye_z = read_ch(&mut p)?;
             let fov = read_ch(&mut p)?;
+            let (aim_x, aim_y, aim_z) = if ver >= 2 {
+                let has_aim = *bytes.get(p)? != 0;
+                p += 1;
+                if has_aim {
+                    (Some(read_ch(&mut p)?), Some(read_ch(&mut p)?), Some(read_ch(&mut p)?))
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (None, None, None)
+            };
             cameras.push(Rep4Camera {
                 cam_type,
                 s_start,
@@ -324,6 +366,9 @@ impl Rep4Bank {
                 eye_x,
                 eye_y,
                 eye_z,
+                aim_x,
+                aim_y,
+                aim_z,
                 fov,
             });
         }

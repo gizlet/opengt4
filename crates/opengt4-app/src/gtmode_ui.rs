@@ -19,6 +19,7 @@ pub enum GtSubPage {
     Setup,
     EventHall,
     Licenses,
+    ReplayTheater,
     Controls,
 }
 

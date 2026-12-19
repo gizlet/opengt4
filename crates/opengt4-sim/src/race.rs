@@ -176,11 +176,12 @@ pub struct RaceEntry {
     pub is_player: bool,
 }
 
-pub const MAX_SKID_MARKS: usize = 240;
+pub const MAX_SKID_MARKS: usize = 320;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SkidMark {
     pub p: [Vec3; 4],
+    pub color: [f32; 3],
     pub age: f32,
     pub life: f32,
     pub peak_alpha: f32,
@@ -803,6 +804,7 @@ impl RaceSession {
                 course_id: replay_course_id,
                 car_ids: replay_car_ids,
                 frames: Vec::with_capacity(1024),
+                lap_times: Vec::new(),
             },
             replay_accum: 0.0,
             tunnel_factors: Vec::new(),
@@ -1019,6 +1021,7 @@ impl RaceSession {
         self.active_ghost.clear();
         self.ghost_accum = 0.0;
         self.replay.frames.clear();
+        self.replay.lap_times.clear();
         self.replay_accum = 0.0;
         self.camera.look_back = false;
         if self.mode == RaceMode::FreeRun {
@@ -1385,6 +1388,7 @@ impl RaceSession {
                         if self.best_sector_times[2].is_none_or(|b| s3 < b) {
                             self.best_sector_times[2] = Some(s3);
                         }
+                        self.replay.lap_times.push(self.race_clock);
                         self.current_sector = 0;
                         self.sector_start_t = 0.0;
                         if self.mode == RaceMode::TimeTrial
@@ -1606,19 +1610,41 @@ impl RaceSession {
                 let cars = self
                     .racers
                     .iter()
-                    .map(|r| ReplayCarFrame {
-                        pos: r.state.pos,
-                        yaw: r.state.yaw,
-                        pitch: r.state.pitch_visual,
-                        roll: r.state.roll_visual,
-                        steer: r.state.steer_angle,
-                        wheel_spin: r.state.wheel_spin,
-                        rpm: r.state.rpm,
-                        speed_mps: r.state.speed_mps,
-                        gear: r.state.gear,
-                        braking: r.state.braking,
-                        afterfire: (r.state.afterfire_timer / 0.16).clamp(0.0, 1.0),
-                        lat_g: r.state.g_lat,
+                    .map(|r| {
+                        let surf_code: u8 = match r.state.surface {
+                            SurfaceKind::Asphalt => 0,
+                            SurfaceKind::Curb => 1,
+                            SurfaceKind::Wet => 2,
+                            SurfaceKind::Dirt => 3,
+                            SurfaceKind::Snow => 4,
+                            SurfaceKind::OffTrack => 5,
+                        };
+                        let tun = if !self.tunnel_factors.is_empty() {
+                            self.runway
+                                .project_onto_ribbon(r.state.pos[0], r.state.pos[2])
+                                .and_then(|(ri, _, _, _)| self.tunnel_factors.get(ri).copied())
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        ReplayCarFrame {
+                            pos: r.state.pos,
+                            yaw: r.state.yaw,
+                            pitch: r.state.pitch_visual,
+                            roll: r.state.roll_visual,
+                            steer: r.state.steer_angle,
+                            wheel_spin: r.state.wheel_spin,
+                            rpm: r.state.rpm,
+                            speed_mps: r.state.speed_mps,
+                            gear: r.state.gear,
+                            braking: r.state.braking,
+                            afterfire: (r.state.afterfire_timer / 0.16).clamp(0.0, 1.0),
+                            lat_g: r.state.g_lat,
+                            throttle: r.state.throttle_applied,
+                            surface: surf_code,
+                            tire_slip: r.state.tire_slip,
+                            tunnel_factor: tun,
+                        }
                     })
                     .collect();
                 self.replay.frames.push(ReplayFrame { t: self.race_clock, cars });
@@ -1702,18 +1728,40 @@ impl RaceSession {
             let fwd = st.forward();
             let right = st.right();
             let ht = specs.half_track.clamp(0.55, 0.95);
+            let fz = specs.wheelbase * 0.48;
             let rz = specs.wheelbase * 0.48;
 
-            // Continuous fading rubber skidmarks behind rear tires on asphalt.
-            let skid_now = !locked
-                && st.on_ground
-                && st.surface == SurfaceKind::Asphalt
+            // Continuous fading tire marks: dark rubber on asphalt, brown gravel ruts on dirt/offtrack,
+            // icy blue-slate tracks on snow.
+            let loose_rut = matches!(
+                st.surface,
+                SurfaceKind::Dirt | SurfaceKind::Snow | SurfaceKind::OffTrack
+            ) && st.speed_mps > 5.0;
+            let asphalt_skid = st.surface == SurfaceKind::Asphalt
                 && st.speed_mps > 6.0
                 && (st.tire_slip > 0.18
                     || (st.braking
                         && st.speed_mps > 13.0
                         && (st.tire_slip > 0.10 || !st.abs_enabled)));
+            let skid_now = !locked && st.on_ground && (asphalt_skid || loose_rut);
             if skid_now {
+                let (mark_rgb, mark_hw, peak_alpha) = match st.surface {
+                    SurfaceKind::Dirt | SurfaceKind::OffTrack => (
+                        [0.28, 0.21, 0.12],
+                        0.175f32,
+                        (0.32 + st.tire_slip * 0.30).clamp(0.32, 0.56),
+                    ),
+                    SurfaceKind::Snow => (
+                        [0.56, 0.66, 0.78],
+                        0.175f32,
+                        (0.34 + st.tire_slip * 0.28).clamp(0.34, 0.58),
+                    ),
+                    _ => (
+                        [0.04, 0.04, 0.05],
+                        0.145f32,
+                        (0.36 + (st.tire_slip - 0.16).max(0.14) * 0.62).clamp(0.36, 0.68),
+                    ),
+                };
                 let y = st.pos[1] + 0.032;
                 let cur_l = [
                     st.pos[0] - fwd[0] * rz - right[0] * ht,
@@ -1728,14 +1776,11 @@ impl RaceSession {
                 if let Some([pl, pr]) = self.racers[i].prev_skid_rear {
                     let step_d = length([cur_l[0] - pl[0], 0.0, cur_l[2] - pl[2]]);
                     if (0.55..=4.5).contains(&step_d) {
-                        let hw = 0.145f32;
-                        let peak_alpha =
-                            (0.36 + (st.tire_slip - 0.16).max(0.14) * 0.62).clamp(0.36, 0.68);
                         for &(a, b) in &[(pl, cur_l), (pr, cur_r)] {
                             let seg = [b[0] - a[0], 0.0, b[2] - a[2]];
                             let sl = length(seg).max(1e-3);
-                            let sx = -seg[2] / sl * hw;
-                            let sz = seg[0] / sl * hw;
+                            let sx = -seg[2] / sl * mark_hw;
+                            let sz = seg[0] / sl * mark_hw;
                             let quad = [
                                 [a[0] - sx, a[1], a[2] - sz],
                                 [a[0] + sx, a[1], a[2] + sz],
@@ -1747,6 +1792,7 @@ impl RaceSession {
                             }
                             self.skidmarks.push_back(SkidMark {
                                 p: quad,
+                                color: mark_rgb,
                                 age: 0.0,
                                 life: 18.0,
                                 peak_alpha,
@@ -1766,63 +1812,77 @@ impl RaceSession {
             let dust = matches!(st.surface, SurfaceKind::OffTrack | SurfaceKind::Dirt)
                 && st.speed_mps > 4.5;
             let snow = st.surface == SurfaceKind::Snow && st.speed_mps > 4.5;
-            let spray = st.surface == SurfaceKind::Wet && st.speed_mps > 8.5;
+            let wet_road = st.surface == SurfaceKind::Wet
+                || (self.runway.condition == TrackCondition::Wet
+                    && matches!(st.surface, SurfaceKind::Asphalt | SurfaceKind::Curb));
+            let spray = wet_road && st.speed_mps > 7.5;
             let lockup = st.braking && st.speed_mps > 12.0 && (!st.abs_enabled || st.tire_slip > 0.16);
             let launch_spin = !locked && st.throttle_applied > 0.72 && st.speed_mps > 1.5 && st.speed_mps < 16.0 && st.tire_slip > 0.18;
-            let smoke = st.surface == SurfaceKind::Asphalt
+            let smoke = !wet_road
+                && st.surface == SurfaceKind::Asphalt
                 && ((st.tire_slip > 0.19 && st.speed_mps > 3.5) || lockup || launch_spin);
             let max_p = self.max_particles.max(32);
             if (dust || snow || spray || smoke) && self.particles.len() < max_p {
                 let (rgb, peak_alpha, size0, grow, carry, life_base) = if dust {
-                    let s_k = ((st.speed_mps - 4.5) / 36.0).clamp(0.25, 1.0);
-                    ([0.68, 0.56, 0.39], 0.24 + s_k * 0.20, 0.42, 1.80, 0.34, 0.78)
+                    let s_k = ((st.speed_mps - 4.5) / 34.0).clamp(0.28, 1.0);
+                    ([0.70, 0.57, 0.39], 0.28 + s_k * 0.24, 0.46, 2.05, 0.36, 0.84)
                 } else if snow {
-                    let s_k = ((st.speed_mps - 4.5) / 36.0).clamp(0.25, 1.0);
-                    ([0.94, 0.97, 1.0], 0.24 + s_k * 0.18, 0.40, 1.75, 0.38, 0.76)
+                    let s_k = ((st.speed_mps - 4.5) / 34.0).clamp(0.28, 1.0);
+                    ([0.94, 0.97, 1.0], 0.28 + s_k * 0.22, 0.44, 1.95, 0.40, 0.82)
                 } else if spray {
-                    let s_k = ((st.speed_mps - 8.5) / 38.0).clamp(0.26, 1.0);
-                    ([0.84, 0.90, 0.96], 0.22 + s_k * 0.24, 0.48, 2.45, 0.52, 0.68)
+                    let s_k = ((st.speed_mps - 7.5) / 36.0).clamp(0.28, 1.0);
+                    ([0.84, 0.91, 0.98], 0.25 + s_k * 0.28, 0.52, 2.65, 0.56, 0.72)
                 } else {
                     let s_int = ((st.tire_slip - 0.15) / 0.50).clamp(0.42, 1.0);
                     ([0.93, 0.95, 0.98], 0.26 + s_int * 0.24, 0.44, 2.05, 0.40, 0.86)
                 };
-                for &side in &[-ht, ht] {
-                    if self.next_rand() > 0.84 {
-                        continue;
+                // Spawn dense plumes behind rear tires, plus lighter front-wheel spray/dust/snow
+                // and front brake-lockup smoke for realistic 4-wheel trail volume.
+                let axles: &[(f32, f32, f32)] = if spray || dust || snow {
+                    &[(-rz - 0.12, 0.86, 1.0), (fz - 0.24, 0.42, 0.72)]
+                } else if lockup {
+                    &[(fz - 0.18, 0.78, 0.88), (-rz - 0.10, 0.45, 0.78)]
+                } else {
+                    &[(-rz - 0.10, 0.84, 1.0)]
+                };
+                for &(long_off, prob, scale_mul) in axles {
+                    for &side in &[-ht, ht] {
+                        if self.particles.len() >= max_p || self.next_rand() > prob {
+                            continue;
+                        }
+                        let jx = (self.next_rand() - 0.5) * 0.26;
+                        let jz = (self.next_rand() - 0.5) * 0.26;
+                        let pos = [
+                            st.pos[0] + fwd[0] * long_off + right[0] * side + jx,
+                            st.pos[1] + 0.18,
+                            st.pos[2] + fwd[2] * long_off + right[2] * side + jz,
+                        ];
+                        let vy = if dust || snow {
+                            (1.05 + self.next_rand() * 0.85) * scale_mul
+                        } else if spray {
+                            (0.88 + self.next_rand() * 0.72 + (st.speed_mps * 0.018).min(0.75)) * scale_mul
+                        } else {
+                            (0.70 + self.next_rand() * 0.58) * scale_mul
+                        };
+                        let life = life_base + self.next_rand() * 0.36;
+                        self.particles.push(SimParticle {
+                            pos,
+                            vel: [
+                                st.vel[0] * carry + jx * 2.0,
+                                vy,
+                                st.vel[2] * carry + jz * 2.0,
+                            ],
+                            size: size0 * scale_mul,
+                            grow: grow * scale_mul,
+                            age: 0.0,
+                            life,
+                            peak_alpha: peak_alpha * scale_mul,
+                            color: [rgb[0], rgb[1], rgb[2], 0.0],
+                            gravity: 0.0,
+                            floor_y: st.pos[1],
+                            additive: false,
+                        });
                     }
-                    let jx = (self.next_rand() - 0.5) * 0.24;
-                    let jz = (self.next_rand() - 0.5) * 0.24;
-                    let back = rz + 0.08 + self.next_rand() * 0.22;
-                    let pos = [
-                        st.pos[0] - fwd[0] * back + right[0] * side + jx,
-                        st.pos[1] + 0.18,
-                        st.pos[2] - fwd[2] * back + right[2] * side + jz,
-                    ];
-                    let vy = if dust || snow {
-                        0.95 + self.next_rand() * 0.75
-                    } else if spray {
-                        0.80 + self.next_rand() * 0.65 + (st.speed_mps * 0.015).min(0.6)
-                    } else {
-                        0.70 + self.next_rand() * 0.58
-                    };
-                    let life = life_base + self.next_rand() * 0.36;
-                    self.particles.push(SimParticle {
-                        pos,
-                        vel: [
-                            st.vel[0] * carry + jx * 2.0,
-                            vy,
-                            st.vel[2] * carry + jz * 2.0,
-                        ],
-                        size: size0,
-                        grow,
-                        age: 0.0,
-                        life,
-                        peak_alpha,
-                        color: [rgb[0], rgb[1], rgb[2], 0.0],
-                        gravity: 0.0,
-                        floor_y: st.pos[1],
-                        additive: false,
-                    });
                 }
             }
         }
@@ -2163,6 +2223,7 @@ mod tests {
         // Skidmark alpha holds early and fades to zero at life end.
         let mut sk = SkidMark {
             p: [[0.0; 3]; 4],
+            color: [0.04, 0.04, 0.05],
             age: 1.0,
             life: 10.0,
             peak_alpha: 0.5,

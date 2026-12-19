@@ -834,7 +834,8 @@ fn map_node_action(id: &str) -> MapNodeAction {
         "TunerCar" => sub(GtSubPage::Tuning, None, None),
         "GTAuto" => sub(GtSubPage::GtAuto, None, None),
         "PhotoTravel" => sub(GtSubPage::Setup, None, None),
-        "ReplayTheater" | "MusicTheater" => sub(GtSubPage::Controls, None, None),
+        "ReplayTheater" => sub(GtSubPage::ReplayTheater, None, None),
+        "MusicTheater" => sub(GtSubPage::Controls, None, None),
         "RealCircuit" | "RoadTrack" | "CityCourse" | "DirtAndSnow" | "DrivingPark" => {
             MapNodeAction::Showroom
         }

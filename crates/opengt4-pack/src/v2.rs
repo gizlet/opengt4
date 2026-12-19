@@ -24,6 +24,7 @@ use opengt4_formats::math::Aabb;
 use opengt4_formats::mdls::{
     self, CourseEnv, WheelPlacement,
 };
+use opengt4_formats::specdb::SpecDatabase;
 use opengt4_formats::{AssetSource, Error, Result};
 
 use crate::bake::{
@@ -252,6 +253,34 @@ pub fn pack_source_v2(
             }
             "bgm" | "music" if bgm_selected.contains(path.as_str()) => copy_paths.push(path),
             _ => skipped += 1,
+        }
+    }
+
+    // Copy compact PS2 `ENGN` intake & exhaust banks for packed cars (~60 KiB each).
+    if opts.include_sound && !car_ids.is_empty() {
+        let mut sound_ids: HashSet<u16> = HashSet::new();
+        if let Ok(Some(db)) = SpecDatabase::load(source) {
+            for cid in car_ids.keys() {
+                if let Some(rec) = db.cars.get(cid) {
+                    if rec.sound_id != 0 {
+                        sound_ids.insert(rec.sound_id);
+                    }
+                }
+            }
+        }
+        if !sound_ids.is_empty() {
+            let mut want_sounds: HashSet<String> = HashSet::new();
+            for sid in sound_ids {
+                for fam in ["engine", "normal0", "turbo0"] {
+                    want_sounds.insert(format!("sound/{fam}/{sid:05}"));
+                }
+            }
+            for &p in &all_refs {
+                if want_sounds.contains(p) {
+                    copy_paths.push(p);
+                    skipped = skipped.saturating_sub(1);
+                }
+            }
         }
     }
 

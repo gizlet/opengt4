@@ -953,6 +953,7 @@ mod tests {
             gear_count: 2,
             reverse_ratio_x1000: 4000,
             final_drive_x1000: 3630,
+            ..Default::default()
         };
         let bounds = Aabb {
             min: [-0.8, 0.0, -1.7],

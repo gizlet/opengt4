@@ -1,8 +1,11 @@
-//! Pure-Rust real-time software audio mixer: procedural multi-harmonic engine
-//! synthesis, tire screech, off-track gravel rumble, one-shot SFX, and optional
-//! decoded PS2 `.ads` BGM playback via SDL2 audio queue.
+//! Pure-Rust real-time software audio mixer: authentic PS2 `ENGN` RPM-layered
+//! VAG ADPCM dual-load (intake + exhaust) sampling with seamless procedural
+//! fallback, gearbox/turbo whine, backfire & BOV SFX, per-surface tire/road/rain
+//! ambience, lightweight tunnel reverb, Doppler pitch scaling, and streaming
+//! `.ads` BGM with smooth fade-out/fade-in cross-transitions.
 
 use opengt4_formats::ads::AdsStream;
+use opengt4_formats::engn::{EngineBank, EngineSoundSet};
 
 pub const SAMPLE_RATE: u32 = 44_100;
 
@@ -15,6 +18,10 @@ pub enum SfxEvent {
     UiConfirm,
     Shift,
     Impact(f32),
+    Backfire,
+    TurboBov,
+    PitStop,
+    Penalty,
 }
 
 struct Tone {
@@ -24,8 +31,10 @@ struct Tone {
     total: usize,
     gain: f32,
     is_noise: bool,
+    chirp_hz_per_sec: f32,
 }
 
+/// Real-time vehicle & acoustic state sampled once per audio buffer fill.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EngineAudioState {
     pub active: bool,
@@ -36,23 +45,155 @@ pub struct EngineAudioState {
     pub tire_slip: f32,
     pub off_track: bool,
     pub cylinders: u8,
+    /// `0=asphalt, 1=curb, 2=grass/gravel, 3=wet, 4=dirt/snow`.
+    pub surface: u8,
+    pub is_turbo: bool,
+    pub is_raining: bool,
+    pub in_tunnel: bool,
+    /// Pass-by pitch ratio (`<= 0.0` treated as `1.0`).
+    pub doppler: f32,
+    pub gear: i8,
+    pub braking: bool,
+    pub afterfire: bool,
+}
+
+struct BankPlayer {
+    bank: EngineBank,
+    phases: Vec<f64>,
+}
+
+impl BankPlayer {
+    fn new(bank: EngineBank) -> Self {
+        let n = bank.layers.len();
+        Self { bank, phases: vec![0.0; n] }
+    }
+
+    #[inline]
+    fn sample(&mut self, rpm: f32, inv_out_sr: f64) -> f32 {
+        let layers = &self.bank.layers;
+        let n = layers.len();
+        if n == 0 {
+            return 0.0;
+        }
+        // Locate bracketing RPM layers (sorted ascending by base_rpm).
+        let (i0, i1, t) = if n == 1 || rpm <= layers[0].base_rpm {
+            (0, 0, 0.0f32)
+        } else if rpm >= layers[n - 1].base_rpm {
+            (n - 1, n - 1, 0.0f32)
+        } else {
+            let mut hi = 1;
+            while hi + 1 < n && layers[hi].base_rpm < rpm {
+                hi += 1;
+            }
+            let lo = hi - 1;
+            let span = (layers[hi].base_rpm - layers[lo].base_rpm).max(1.0);
+            let frac = ((rpm - layers[lo].base_rpm) / span).clamp(0.0, 1.0);
+            (lo, hi, frac)
+        };
+
+        let s0 = sample_layer(&layers[i0], &mut self.phases[i0], rpm, inv_out_sr);
+        if i0 == i1 {
+            s0
+        } else {
+            let s1 = sample_layer(&layers[i1], &mut self.phases[i1], rpm, inv_out_sr);
+            // Equal-power crossfade avoids a mid-zone loudness dip between RPM slices.
+            let ang = t * std::f32::consts::FRAC_PI_2;
+            s0 * ang.cos() + s1 * ang.sin()
+        }
+    }
+}
+
+#[inline]
+fn sample_layer(
+    layer: &opengt4_formats::engn::EngineSampleLayer,
+    phase: &mut f64,
+    rpm: f32,
+    inv_out_sr: f64,
+) -> f32 {
+    let buf = &layer.samples;
+    let len = buf.len();
+    if len == 0 {
+        return 0.0;
+    }
+    let ratio = (rpm / layer.base_rpm.max(100.0)).clamp(0.35, 2.8) as f64;
+    let inc = layer.sample_rate as f64 * ratio * inv_out_sr;
+    let idx = *phase as usize;
+    let frac = (*phase - idx as f64) as f32;
+    let a = buf[idx % len];
+    let b = buf[(idx + 1) % len];
+    let mut next = *phase + inc;
+    let len_f = len as f64;
+    if next >= len_f {
+        next -= (next / len_f).floor() * len_f;
+    }
+    *phase = next;
+    (a + (b - a) * frac) * layer.gain
+}
+
+/// Compact 4-comb Schroeder reverb (~28 KiB) for tunnels & underpasses.
+struct TunnelReverb {
+    bufs: [Vec<f32>; 4],
+    pos: [usize; 4],
+    lp: [f32; 4],
+}
+
+impl TunnelReverb {
+    fn new() -> Self {
+        Self {
+            bufs: [vec![0.0; 1103], vec![0.0; 1487], vec![0.0; 1997], vec![0.0; 2503]],
+            pos: [0; 4],
+            lp: [0.0; 4],
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, mono: f32) -> [f32; 2] {
+        const FB: [f32; 4] = [0.58, 0.54, 0.50, 0.46];
+        let mut out = [0.0f32; 4];
+        for i in 0..4 {
+            let p = self.pos[i];
+            let d = self.bufs[i][p];
+            self.lp[i] += 0.32 * (d - self.lp[i]);
+            self.bufs[i][p] = mono + self.lp[i] * FB[i];
+            self.pos[i] = if p + 1 >= self.bufs[i].len() { 0 } else { p + 1 };
+            out[i] = d;
+        }
+        [(out[0] + out[2]) * 0.42, (out[1] + out[3]) * 0.42]
+    }
 }
 
 pub struct AudioMixer {
     pub muted: bool,
     pub bgm_enabled: bool,
     pub bgm_volume: f32,
+    pub sfx_volume: f32,
     bgm_fade: f32,
     bgm_fade_step: f32,
+    bgm_next_fade_step: f32,
+    bgm: Option<AdsStream>,
+    bgm_pending: Option<AdsStream>,
+    intake_player: Option<BankPlayer>,
+    exhaust_player: Option<BankPlayer>,
     phase: f64,
+    gear_phase: f64,
+    turbo_phase: f64,
+    curb_phase: f32,
     noise_state: u32,
     lp_tire: f32,
     hp_tire: f32,
     lp_gravel: f32,
+    lp_wet: f32,
+    lp_rain: f32,
     lp_eng: f32,
+    rpm_smooth: f32,
+    load_smooth: f32,
+    prev_throttle: f32,
+    backfire_cd: usize,
+    bov_cd: usize,
     limiter_phase: f32,
+    reverb: TunnelReverb,
+    reverb_mix: f32,
     tones: Vec<Tone>,
-    bgm: Option<AdsStream>,
     scratch: Vec<i16>,
 }
 
@@ -68,44 +209,92 @@ impl AudioMixer {
             muted: false,
             bgm_enabled: true,
             bgm_volume: 0.26,
+            sfx_volume: 1.0,
             bgm_fade: 1.0,
             bgm_fade_step: 0.0,
+            bgm_next_fade_step: 0.0,
+            bgm: None,
+            bgm_pending: None,
+            intake_player: None,
+            exhaust_player: None,
             phase: 0.0,
+            gear_phase: 0.0,
+            turbo_phase: 0.0,
+            curb_phase: 0.0,
             noise_state: 0x1234_5678,
             lp_tire: 0.0,
             hp_tire: 0.0,
             lp_gravel: 0.0,
+            lp_wet: 0.0,
+            lp_rain: 0.0,
             lp_eng: 0.0,
+            rpm_smooth: 900.0,
+            load_smooth: 0.0,
+            prev_throttle: 0.0,
+            backfire_cd: 0,
+            bov_cd: 0,
             limiter_phase: 0.0,
+            reverb: TunnelReverb::new(),
+            reverb_mix: 0.0,
             tones: Vec::new(),
-            bgm: None,
             scratch: Vec::with_capacity(8192),
         }
     }
 
-    pub fn set_bgm_stream(&mut self, stream: Option<AdsStream>) {
-        self.bgm = stream;
-        self.bgm_fade = 1.0;
-        self.bgm_fade_step = 0.0;
+    pub fn set_engine_sound(&mut self, set: Option<EngineSoundSet>) {
+        match set {
+            Some(s) => {
+                self.intake_player = s.intake.map(BankPlayer::new);
+                self.exhaust_player = s.exhaust.map(BankPlayer::new);
+            }
+            None => {
+                self.intake_player = None;
+                self.exhaust_player = None;
+            }
+        }
+        self.rpm_smooth = 900.0;
+        self.load_smooth = 0.0;
     }
 
-    pub fn set_bgm_stream_fade(&mut self, stream: Option<AdsStream>, fade_sec: f32) {
+    pub fn has_engine_sound(&self) -> bool {
+        self.intake_player.is_some() || self.exhaust_player.is_some()
+    }
+
+    pub fn set_bgm_stream(&mut self, stream: Option<AdsStream>) {
         self.bgm = stream;
-        if fade_sec > 0.005 {
-            self.bgm_fade = 0.0;
-            self.bgm_fade_step = 1.0 / (fade_sec * SAMPLE_RATE as f32);
+        self.bgm_pending = None;
+        self.bgm_fade = 1.0;
+        self.bgm_fade_step = 0.0;
+        self.bgm_next_fade_step = 0.0;
+    }
+
+    /// Transition to `stream` smoothly: if a track is already playing, fades it out over
+    /// `0.25 s`, swaps in the new track, and fades it in over `fade_sec`.
+    pub fn set_bgm_stream_fade(&mut self, stream: Option<AdsStream>, fade_sec: f32) {
+        let in_step = if fade_sec > 0.005 {
+            1.0 / (fade_sec * SAMPLE_RATE as f32)
         } else {
-            self.bgm_fade = 1.0;
-            self.bgm_fade_step = 0.0;
+            1.0
+        };
+        if self.bgm.is_some() && self.bgm_fade > 0.02 && fade_sec > 0.005 {
+            self.bgm_pending = stream;
+            self.bgm_fade_step = -1.0 / (0.25 * SAMPLE_RATE as f32);
+            self.bgm_next_fade_step = in_step;
+        } else {
+            self.bgm = stream;
+            self.bgm_pending = None;
+            self.bgm_fade = if fade_sec > 0.005 { 0.0 } else { 1.0 };
+            self.bgm_fade_step = if fade_sec > 0.005 { in_step } else { 0.0 };
+            self.bgm_next_fade_step = 0.0;
         }
     }
 
     pub fn is_bgm_finished(&self) -> bool {
-        self.bgm.as_ref().is_some_and(|b| b.finished)
+        self.bgm_pending.is_none() && self.bgm.as_ref().is_some_and(|b| b.finished)
     }
 
     pub fn has_bgm(&self) -> bool {
-        self.bgm.is_some()
+        self.bgm.is_some() || self.bgm_pending.is_some()
     }
 
     pub fn trigger(&mut self, ev: SfxEvent) {
@@ -114,24 +303,46 @@ impl AudioMixer {
         }
         let sr = SAMPLE_RATE as f32;
         match ev {
-            SfxEvent::CountdownLow => self.push_tone(440.0, (sr * 0.16) as usize, 0.28, false),
-            SfxEvent::CountdownGo => self.push_tone(880.0, (sr * 0.36) as usize, 0.34, false),
+            SfxEvent::CountdownLow => self.push_tone(440.0, (sr * 0.16) as usize, 0.28, false, 0.0),
+            SfxEvent::CountdownGo => self.push_tone(880.0, (sr * 0.36) as usize, 0.34, false, 0.0),
             SfxEvent::LapChime => {
-                self.push_tone(660.0, (sr * 0.12) as usize, 0.22, false);
-                self.push_tone(990.0, (sr * 0.24) as usize, 0.22, false);
+                self.push_tone(660.0, (sr * 0.12) as usize, 0.22, false, 0.0);
+                self.push_tone(990.0, (sr * 0.24) as usize, 0.22, false, 0.0);
             }
-            SfxEvent::UiMove => self.push_tone(520.0, (sr * 0.045) as usize, 0.14, false),
-            SfxEvent::UiConfirm => self.push_tone(780.0, (sr * 0.09) as usize, 0.20, false),
-            SfxEvent::Shift => self.push_tone(120.0, (sr * 0.06) as usize, 0.16, true),
+            SfxEvent::UiMove => self.push_tone(520.0, (sr * 0.045) as usize, 0.14, false, 0.0),
+            SfxEvent::UiConfirm => self.push_tone(780.0, (sr * 0.09) as usize, 0.20, false, 0.0),
+            SfxEvent::Shift => self.push_tone(140.0, (sr * 0.06) as usize, 0.16, true, 0.0),
             SfxEvent::Impact(strength) => {
                 let g = (strength * 0.45).clamp(0.08, 0.48);
-                self.push_tone(95.0, (sr * 0.22) as usize, g, true);
+                self.push_tone(95.0, (sr * 0.22) as usize, g, true, 0.0);
+            }
+            SfxEvent::Backfire => {
+                self.push_tone(160.0, (sr * 0.075) as usize, 0.34, true, 0.0);
+                self.push_tone(72.0, (sr * 0.11) as usize, 0.22, false, -260.0);
+            }
+            SfxEvent::TurboBov => {
+                self.push_tone(2600.0, (sr * 0.16) as usize, 0.11, true, -9000.0);
+                self.push_tone(3200.0, (sr * 0.11) as usize, 0.06, false, -14000.0);
+            }
+            SfxEvent::PitStop => {
+                self.push_tone(520.0, (sr * 0.14) as usize, 0.18, false, 480.0);
+                self.push_tone(740.0, (sr * 0.20) as usize, 0.18, false, 0.0);
+            }
+            SfxEvent::Penalty => {
+                self.push_tone(310.0, (sr * 0.28) as usize, 0.24, false, -180.0);
             }
         }
     }
 
-    fn push_tone(&mut self, freq: f32, total: usize, gain: f32, is_noise: bool) {
-        if self.tones.len() < 16 {
+    fn push_tone(
+        &mut self,
+        freq: f32,
+        total: usize,
+        gain: f32,
+        is_noise: bool,
+        chirp_hz_per_sec: f32,
+    ) {
+        if self.tones.len() < 20 {
             self.tones.push(Tone {
                 freq,
                 phase: 0.0,
@@ -139,6 +350,7 @@ impl AudioMixer {
                 total: total.max(1),
                 gain,
                 is_noise,
+                chirp_hz_per_sec,
             });
         }
     }
@@ -162,98 +374,246 @@ impl AudioMixer {
         }
 
         let inv_sr = 1.0 / SAMPLE_RATE as f64;
-        let cyl = eng.cylinders.clamp(4, 10) as f64;
-        let firing_hz = (eng.rpm.clamp(650.0, 9500.0) as f64 / 60.0) * (cyl * 0.5);
-        let load = eng.throttle.clamp(0.0, 1.0);
-        let rpm_norm = ((eng.rpm - 800.0) / (eng.redline.max(5000.0) - 800.0)).clamp(0.0, 1.1);
+        let inv_sr_f = 1.0 / SAMPLE_RATE as f32;
+        let cyl = eng.cylinders.clamp(4, 12) as f64;
+        let target_rpm = eng.rpm.clamp(600.0, 12_000.0);
+        let redline = eng.redline.max(5000.0);
+        let target_load = eng.throttle.clamp(0.0, 1.0);
         let slip = eng.tire_slip.clamp(0.0, 1.0);
-        let speed_norm = (eng.speed_mps / 65.0).clamp(0.0, 1.0);
+        let speed_norm = (eng.speed_mps / 65.0).clamp(0.0, 1.2);
+        let doppler = if eng.doppler > 0.01 { eng.doppler.clamp(0.65, 1.45) } else { 1.0 };
+        let sfx_vol = self.sfx_volume.clamp(0.0, 1.5);
+        let surface = if eng.surface != 0 {
+            eng.surface
+        } else if eng.off_track {
+            2
+        } else {
+            0
+        };
+
+        // Detect sharp throttle-lift events for turbo BOV chirp & exhaust afterfire pop.
+        if eng.active {
+            let lift = self.prev_throttle - target_load;
+            if eng.is_turbo && lift > 0.45 && target_rpm > 3800.0 && self.bov_cd == 0 {
+                self.trigger(SfxEvent::TurboBov);
+                self.bov_cd = (SAMPLE_RATE as usize) / 2;
+            }
+            if (eng.afterfire || (lift > 0.55 && target_rpm > redline * 0.74))
+                && self.backfire_cd == 0
+            {
+                self.trigger(SfxEvent::Backfire);
+                self.backfire_cd = (SAMPLE_RATE as usize) * 3 / 5;
+            }
+        }
+        self.prev_throttle = target_load;
+        self.bov_cd = self.bov_cd.saturating_sub(frames);
+        self.backfire_cd = self.backfire_cd.saturating_sub(frames);
+
+        let use_sampled = self.intake_player.is_some() || self.exhaust_player.is_some();
+        let rev_target = if eng.in_tunnel { 0.46f32 } else { 0.0f32 };
 
         for i in 0..frames {
             let mut l = 0.0f32;
             let mut r = 0.0f32;
             let n = self.next_noise();
 
-            if eng.active {
-                self.phase = (self.phase + firing_hz * inv_sr) % 1.0;
-                let p = (self.phase * std::f64::consts::TAU) as f32;
+            // Smooth RPM/load & tunnel reverb wet mix to eliminate block-boundary zippering.
+            self.rpm_smooth += 0.008 * (target_rpm - self.rpm_smooth);
+            self.load_smooth += 0.006 * (target_load - self.load_smooth);
+            self.reverb_mix += 0.0008 * (rev_target - self.reverb_mix);
+            let rpm_s = self.rpm_smooth;
+            let load_s = self.load_smooth;
+            let rpm_norm = ((rpm_s - 800.0) / (redline - 800.0)).clamp(0.0, 1.15);
 
-                // Firing fundamental + crank/exhaust harmonics + subtle growl.
-                let mut raw = (p * 0.5).sin() * 0.28
-                    + p.sin() * 0.50
-                    + (p * 1.5).sin() * (0.14 + 0.14 * load)
-                    + (p * 2.0).sin() * (0.28 + 0.26 * load)
-                    + (p * 3.0).sin() * (0.12 + 0.20 * load)
-                    + (p * 4.0).sin() * (0.06 + 0.12 * load * rpm_norm)
-                    + (self.phase as f32 * 2.0 - 1.0) * (0.10 + 0.14 * load);
+            if eng.active {
+                let mut e_raw = if use_sampled {
+                    let pitch_rpm = rpm_s * doppler;
+                    let intake = self
+                        .intake_player
+                        .as_mut()
+                        .map_or(0.0, |p| p.sample(pitch_rpm, inv_sr));
+                    let exhaust = self
+                        .exhaust_player
+                        .as_mut()
+                        .map_or(0.0, |p| p.sample(pitch_rpm, inv_sr));
+                    let sig = match (self.intake_player.is_some(), self.exhaust_player.is_some()) {
+                        (true, true) => {
+                            intake * (0.58 - 0.16 * load_s) + exhaust * (0.36 + 0.64 * load_s)
+                        }
+                        (true, false) => intake,
+                        (false, true) => exhaust,
+                        (false, false) => 0.0,
+                    };
+                    // Gentle load-reactive low-pass filter so off-throttle feels warm & enclosed.
+                    let cutoff = (0.14 + rpm_norm * 0.24 + load_s * 0.34).clamp(0.10, 0.85);
+                    self.lp_eng += cutoff * (sig - self.lp_eng);
+                    self.lp_eng * (0.28 + load_s * 0.18 + rpm_norm * 0.08)
+                } else {
+                    let firing_hz = ((rpm_s * doppler) as f64 / 60.0) * (cyl * 0.5);
+                    self.phase = (self.phase + firing_hz * inv_sr) % 1.0;
+                    let p = (self.phase * std::f64::consts::TAU) as f32;
+                    let raw = (p * 0.5).sin() * 0.28
+                        + p.sin() * 0.50
+                        + (p * 1.5).sin() * (0.14 + 0.14 * load_s)
+                        + (p * 2.0).sin() * (0.28 + 0.26 * load_s)
+                        + (p * 3.0).sin() * (0.12 + 0.20 * load_s)
+                        + (p * 4.0).sin() * (0.06 + 0.12 * load_s * rpm_norm)
+                        + (self.phase as f32 * 2.0 - 1.0) * (0.10 + 0.14 * load_s);
+                    let cutoff = (0.06 + rpm_norm * 0.18 + load_s * 0.16).clamp(0.04, 0.48);
+                    self.lp_eng += cutoff * (raw - self.lp_eng);
+                    self.lp_eng * (0.09 + load_s * 0.09 + rpm_norm * 0.05).min(0.24)
+                };
 
                 // Soft rev-limiter stutter near redline.
-                if eng.rpm >= eng.redline * 0.985 && load > 0.3 {
-                    self.limiter_phase = (self.limiter_phase + 22.0 / SAMPLE_RATE as f32) % 1.0;
+                if rpm_s >= redline * 0.985 && load_s > 0.3 {
+                    self.limiter_phase = (self.limiter_phase + 22.0 * inv_sr_f) % 1.0;
                     if self.limiter_phase > 0.55 {
-                        raw *= 0.2;
+                        e_raw *= 0.2;
                     }
                 }
 
-                // Dynamic low-pass filter opening with RPM & throttle load.
-                let cutoff = (0.06 + rpm_norm * 0.18 + load * 0.16).clamp(0.04, 0.48);
-                self.lp_eng += cutoff * (raw - self.lp_eng);
-                let eng_gain = (0.09 + load * 0.09 + rpm_norm * 0.05).min(0.24);
-                let e_sig = (self.lp_eng * eng_gain).clamp(-0.35, 0.35);
+                // Subtle transmission whine scaled by road speed and gear load.
+                if eng.speed_mps > 3.0 && eng.gear != 0 {
+                    let rev_boost = if eng.gear < 0 { 2.4 } else { 1.0 };
+                    let g_hz = (360.0 + eng.speed_mps as f64 * 26.0) * doppler as f64;
+                    self.gear_phase = (self.gear_phase + g_hz * inv_sr) % 1.0;
+                    let tri = ((self.gear_phase as f32 * 4.0 - 2.0).abs() - 1.0) * 0.011 * rev_boost;
+                    e_raw += tri * (0.25 + 0.75 * load_s) * speed_norm.min(1.0);
+                }
+
+                // Soft turbo spool whistle under boost.
+                if eng.is_turbo && load_s > 0.30 && rpm_s > 2500.0 {
+                    let spool = ((rpm_s - 2500.0) / (redline - 2500.0).max(1500.0)).clamp(0.0, 1.0)
+                        * ((load_s - 0.30) / 0.70);
+                    let t_hz = (1800.0 + spool as f64 * 3200.0) * doppler as f64;
+                    self.turbo_phase = (self.turbo_phase + t_hz * inv_sr) % 1.0;
+                    let whistle = (self.turbo_phase * std::f64::consts::TAU).sin() as f32;
+                    e_raw += whistle * spool * 0.018;
+                }
+
+                let e_sig = e_raw.clamp(-0.42, 0.42) * sfx_vol;
                 l += e_sig;
                 r += e_sig;
 
-                // Wind noise at speed.
-                if speed_norm > 0.15 {
-                    let wind = n * (speed_norm - 0.15) * 0.045;
+                // Aerodynamic wind rush at speed.
+                if speed_norm > 0.14 {
+                    let wind = n * (speed_norm - 0.14) * 0.048 * sfx_vol;
                     l += wind;
                     r += wind;
                 }
 
-                // Band-passed tire screech when slipping on asphalt.
-                if slip > 0.18 && !eng.off_track && eng.speed_mps > 4.0 {
-                    self.lp_tire += 0.22 * (n - self.lp_tire);
-                    self.hp_tire += 0.06 * (self.lp_tire - self.hp_tire);
-                    let bp = self.lp_tire - self.hp_tire;
-                    let sg = ((slip - 0.18) / 0.82) * 0.26 * (eng.speed_mps / 18.0).clamp(0.2, 1.0);
-                    l += bp * sg;
-                    r += bp * sg * 0.92;
+                // Per-surface tire & road sound.
+                match surface {
+                    1 if eng.speed_mps > 3.0 => {
+                        // Rumble strip periodic thump + mild tire scrub.
+                        let hz = (14.0 + eng.speed_mps * 1.15).clamp(14.0, 58.0);
+                        self.curb_phase = (self.curb_phase + hz * inv_sr_f) % 1.0;
+                        let pulse = if self.curb_phase < 0.45 { 1.0 } else { -0.4 };
+                        self.lp_gravel += 0.09 * (pulse * 0.55 + n * 0.45 - self.lp_gravel);
+                        let cg = (eng.speed_mps / 28.0).clamp(0.18, 1.0) * 0.24 * sfx_vol;
+                        l += self.lp_gravel * cg;
+                        r += self.lp_gravel * cg * 0.94;
+                    }
+                    2 if eng.speed_mps > 2.0 => {
+                        // Grass / gravel low rumble.
+                        self.lp_gravel += 0.045 * (n - self.lp_gravel);
+                        let gg = (eng.speed_mps / 25.0).clamp(0.1, 1.0) * 0.25 * sfx_vol;
+                        l += self.lp_gravel * gg;
+                        r += self.lp_gravel * gg;
+                    }
+                    3 if eng.speed_mps > 3.0 => {
+                        // Wet asphalt continuous spray hiss + muted lower-pitched tire slip.
+                        self.lp_wet += 0.28 * (n - self.lp_wet);
+                        let spray = (speed_norm * speed_norm).min(1.0) * 0.14 * sfx_vol;
+                        l += self.lp_wet * spray;
+                        r += self.lp_wet * spray * 0.96;
+                        if slip > 0.22 {
+                            self.lp_tire += 0.14 * (n - self.lp_tire);
+                            self.hp_tire += 0.04 * (self.lp_tire - self.hp_tire);
+                            let sg = ((slip - 0.22) / 0.78) * 0.14 * sfx_vol;
+                            l += (self.lp_tire - self.hp_tire) * sg;
+                            r += (self.lp_tire - self.hp_tire) * sg;
+                        }
+                    }
+                    4 if eng.speed_mps > 2.0 => {
+                        // Dirt / snow crunchy wide-band slide noise.
+                        self.lp_gravel += 0.11 * (n - self.lp_gravel);
+                        let dg = (eng.speed_mps / 26.0).clamp(0.12, 1.0)
+                            * (0.14 + slip * 0.20)
+                            * sfx_vol;
+                        l += self.lp_gravel * dg;
+                        r += self.lp_gravel * dg;
+                    }
+                    _ => {
+                        // Dry asphalt band-passed tire screech under slip.
+                        if slip > 0.18 && eng.speed_mps > 4.0 {
+                            self.lp_tire += 0.22 * (n - self.lp_tire);
+                            self.hp_tire += 0.06 * (self.lp_tire - self.hp_tire);
+                            let bp = self.lp_tire - self.hp_tire;
+                            let sg = ((slip - 0.18) / 0.82)
+                                * 0.26
+                                * (eng.speed_mps / 18.0).clamp(0.2, 1.0)
+                                * sfx_vol;
+                            l += bp * sg;
+                            r += bp * sg * 0.92;
+                        }
+                    }
                 }
 
-                // Low rumble on grass / gravel.
-                if eng.off_track && eng.speed_mps > 2.0 {
-                    self.lp_gravel += 0.04 * (n - self.lp_gravel);
-                    let gg = (eng.speed_mps / 25.0).clamp(0.1, 1.0) * 0.24;
-                    l += self.lp_gravel * gg;
-                    r += self.lp_gravel * gg;
+                // Ambient rainfall hiss.
+                if eng.is_raining {
+                    self.lp_rain += 0.36 * (n - self.lp_rain);
+                    let rain = (n - self.lp_rain) * 0.032 * sfx_vol;
+                    l += rain;
+                    r += rain;
                 }
             }
 
-            // One-shot SFX tones.
+            // One-shot SFX tones (countdown, UI, shift, impact, backfire, BOV, pit, penalty).
             for t in &mut self.tones {
                 if t.remaining == 0 {
                     continue;
                 }
                 let env = t.remaining as f32 / t.total as f32;
+                t.freq = (t.freq + t.chirp_hz_per_sec * inv_sr_f).clamp(40.0, 14_000.0);
                 let s = if t.is_noise {
-                    let c = (t.freq / SAMPLE_RATE as f32 * 6.0).clamp(0.01, 0.4);
+                    let c = (t.freq * inv_sr_f * 6.0).clamp(0.01, 0.55);
                     t.phase += c * (n - t.phase);
-                    t.phase * t.gain * env * 2.4
+                    t.phase * t.gain * env * 2.4 * sfx_vol
                 } else {
-                    t.phase += t.freq / SAMPLE_RATE as f32;
-                    (t.phase * std::f32::consts::TAU).sin() * t.gain * env
+                    t.phase += t.freq * inv_sr_f;
+                    (t.phase * std::f32::consts::TAU).sin() * t.gain * env * sfx_vol
                 };
                 l += s;
                 r += s;
                 t.remaining -= 1;
             }
 
-            // Optional streaming `.ads` BGM (chunk-decoded on demand, with smooth fade-in).
+            // Apply compact tunnel reverb to vehicle + SFX bus (never to BGM).
+            if self.reverb_mix > 0.002 {
+                let wet = self.reverb.process((l + r) * 0.5);
+                l += wet[0] * self.reverb_mix;
+                r += wet[1] * self.reverb_mix;
+            }
+
+            // Streaming `.ads` BGM with smooth fade-out -> swap -> fade-in transition.
             if self.bgm_enabled {
-                if let Some(bgm) = &mut self.bgm {
-                    if self.bgm_fade < 1.0 && self.bgm_fade_step > 0.0 {
-                        self.bgm_fade = (self.bgm_fade + self.bgm_fade_step).min(1.0);
+                if self.bgm_fade_step != 0.0 {
+                    self.bgm_fade += self.bgm_fade_step;
+                    if self.bgm_fade <= 0.0 && self.bgm_fade_step < 0.0 {
+                        self.bgm_fade = 0.0;
+                        self.bgm = self.bgm_pending.take();
+                        if self.bgm.is_some() {
+                            self.bgm_fade_step = self.bgm_next_fade_step.max(1e-4);
+                        } else {
+                            self.bgm_fade_step = 0.0;
+                        }
+                    } else if self.bgm_fade >= 1.0 && self.bgm_fade_step > 0.0 {
+                        self.bgm_fade = 1.0;
+                        self.bgm_fade_step = 0.0;
                     }
+                }
+                if let Some(bgm) = &mut self.bgm {
                     let g = self.bgm_volume.clamp(0.0, 1.0) * self.bgm_fade;
                     let [bl, br] = bgm.next_stereo_frame(SAMPLE_RATE);
                     l += bl * g;
@@ -267,5 +627,52 @@ impl AudioMixer {
 
         self.tones.retain(|t| t.remaining > 0);
         &self.scratch
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opengt4_formats::engn::EngineSampleLayer;
+
+    #[test]
+    fn mixer_renders_sampled_engn_with_fx_and_reverb() {
+        let wave: Vec<f32> = (0..512).map(|i| (i as f32 * 0.25).sin() * 0.5).collect();
+        let bank = EngineBank {
+            layers: vec![
+                EngineSampleLayer { base_rpm: 1000.0, sample_rate: 8000.0, gain: 1.0, samples: wave.clone() },
+                EngineSampleLayer { base_rpm: 6000.0, sample_rate: 14000.0, gain: 1.0, samples: wave },
+            ],
+        };
+        let mut mixer = AudioMixer::new();
+        mixer.set_engine_sound(Some(EngineSoundSet {
+            sound_id: 1,
+            intake: Some(bank.clone()),
+            exhaust: Some(bank),
+        }));
+        assert!(mixer.has_engine_sound());
+        mixer.trigger(SfxEvent::Backfire);
+        mixer.trigger(SfxEvent::TurboBov);
+
+        let st = EngineAudioState {
+            active: true,
+            rpm: 4200.0,
+            redline: 8000.0,
+            throttle: 0.85,
+            speed_mps: 38.0,
+            tire_slip: 0.4,
+            surface: 3,
+            is_turbo: true,
+            is_raining: true,
+            in_tunnel: true,
+            doppler: 1.08,
+            gear: 3,
+            ..Default::default()
+        };
+        let pcm = mixer.render_frames(1024, st);
+        assert_eq!(pcm.len(), 2048);
+        let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak > 500, "expected audible sampled output, got peak={peak}");
+        assert!(peak < 32767, "unexpected hard clip");
     }
 }

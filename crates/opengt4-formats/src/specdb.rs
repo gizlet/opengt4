@@ -257,7 +257,7 @@ impl GtdbTable {
 }
 
 /// Decoded factory vehicle specification and localized names from `SpecDB`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CarSpecRecord {
     pub model_code: String,
     pub label: String,
@@ -290,6 +290,8 @@ pub struct CarSpecRecord {
     pub gear_count: u8,
     pub reverse_ratio_x1000: u16,
     pub final_drive_x1000: u16,
+    /// Five-digit `ENGN` bank ID from `ENGINE.dbt` (`sound/engine/{:05}`).
+    pub sound_id: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -417,6 +419,7 @@ impl SpecDatabase {
                 gear_count: 0,
                 reverse_ratio_x1000: 0,
                 final_drive_x1000: 0,
+                sound_id: 0,
             };
 
             let eng_key = format!("en_{}_a", gc.label);
@@ -429,6 +432,7 @@ impl SpecDatabase {
                         rec.aspiration = str_at(&uni_strings, read_u32(r, 12));
                         rec.peak_ps_rpm = str_at(&uni_strings, read_u32(r, 16));
                         rec.peak_tq_rpm = str_at(&uni_strings, read_u32(r, 20));
+                        rec.sound_id = read_u16(r, 24);
                         rec.peak_ps = read_u16(r, 26);
                         rec.peak_torque_kgm_x100 = read_u16(r, 28);
                         rec.redline_rpm = (r[80] as u16) * 100;

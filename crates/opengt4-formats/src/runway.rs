@@ -134,6 +134,14 @@ pub struct Runway {
     pub condition: TrackCondition,
     tri_grid: HashMap<(i32, i32), Vec<u32>>,
     wall_grid: HashMap<(i32, i32), Vec<u32>>,
+    ribbon_grid: HashMap<(i32, i32), Vec<u32>>,
+}
+
+const RIBBON_CELL_SIZE: f32 = 64.0;
+
+#[inline]
+fn ribbon_cell_of(x: f32, z: f32) -> (i32, i32) {
+    ((x / RIBBON_CELL_SIZE).floor() as i32, (z / RIBBON_CELL_SIZE).floor() as i32)
 }
 
 #[inline]
@@ -331,7 +339,7 @@ impl Runway {
 
         // Ribbon (40-byte entries: left vec3, center vec3, right vec3, vCoord f32).
         let mut raw_ribbon: Vec<RibbonPoint> = Vec::with_capacity(ribbon_count);
-        if ribbon_off > 0 && ribbon_count <= 4096 && ribbon_off + ribbon_count * 40 <= bound {
+        if ribbon_off > 0 && ribbon_count <= 16384 && ribbon_off + ribbon_count * 40 <= bound {
             for i in 0..ribbon_count {
                 let o = ribbon_off + i * 40;
                 let left = [r_f32(data, o), r_f32(data, o + 4), r_f32(data, o + 8)];
@@ -394,6 +402,7 @@ impl Runway {
             condition: TrackCondition::Dry,
             tri_grid,
             wall_grid,
+            ribbon_grid: HashMap::new(),
         };
         runway.finalize_ribbon();
 
@@ -503,7 +512,7 @@ impl Runway {
                         a.v_coord + dv * t
                     };
                     rp.half_width = a.half_width + (b.half_width - a.half_width) * t;
-                    if dense.len() < 2048 {
+                    if dense.len() < 8192 {
                         dense.push(rp);
                     }
                 }
@@ -766,6 +775,30 @@ impl Runway {
         for i in 0..n {
             let lim = (self.ribbon[i].road_half_width - 1.8).clamp(0.0, 3.6);
             self.ribbon[i].racing_offset = raw_off[i].clamp(-lim, lim);
+        }
+        self.rebuild_ribbon_grid();
+    }
+
+    fn rebuild_ribbon_grid(&mut self) {
+        self.ribbon_grid.clear();
+        let n = self.ribbon.len();
+        if n < 2 {
+            return;
+        }
+        let seg_count = if self.is_circuit { n } else { n - 1 };
+        for i in 0..seg_count {
+            let a = self.ribbon[i].center;
+            let b = self.ribbon[(i + 1) % n].center;
+            let (cx0, cz0) = ribbon_cell_of(a[0].min(b[0]) - 8.0, a[2].min(b[2]) - 8.0);
+            let (cx1, cz1) = ribbon_cell_of(a[0].max(b[0]) + 8.0, a[2].max(b[2]) + 8.0);
+            if (cx1 - cx0) > 32 || (cz1 - cz0) > 32 {
+                continue;
+            }
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    self.ribbon_grid.entry((cx, cz)).or_default().push(i as u32);
+                }
+            }
         }
     }
 
@@ -1059,16 +1092,15 @@ impl Runway {
 
     /// Project a world position onto the closest ribbon segment and return
     /// `(ribbon_index, v_coord_meters, signed_lateral_offset, closest_center)`.
+    /// Uses a 64 m spatial hash grid for O(1) local lookup (crucial for 20 km+ endurance circuits),
+    /// falling back to a full scan whenever the query point is far from the track corridor.
     pub fn project_onto_ribbon(&self, x: f32, z: f32) -> Option<(usize, f32, f32, Vec3)> {
         let n = self.ribbon.len();
         if n < 2 {
             return None;
         }
         let seg_count = if self.is_circuit { n } else { n - 1 };
-        let mut best_d2 = f32::INFINITY;
-        let mut best = (0usize, 0.0f32, 0.0f32, self.ribbon[0].center);
-
-        for i in 0..seg_count {
+        let eval_seg = |i: usize, best_d2: &mut f32, best: &mut (usize, f32, f32, Vec3)| {
             let j = (i + 1) % n;
             let a = self.ribbon[i];
             let b = self.ribbon[j];
@@ -1082,8 +1114,8 @@ impl Runway {
             let dx = x - cx;
             let dz = z - cz;
             let d2 = dx * dx + dz * dz;
-            if d2 < best_d2 {
-                best_d2 = d2;
+            if d2 < *best_d2 {
+                *best_d2 = d2;
                 let mut dv = b.v_coord - a.v_coord;
                 if dv < 0.0 && self.is_circuit {
                     dv += self.track_length;
@@ -1093,8 +1125,32 @@ impl Runway {
                 let rx = -abz / len;
                 let rz = abx / len;
                 let lat = dx * rx + dz * rz;
-                best = (i, v, lat, [cx, cy, cz]);
+                *best = (i, v, lat, [cx, cy, cz]);
             }
+        };
+
+        let mut best_d2 = f32::INFINITY;
+        let mut best = (0usize, 0.0f32, 0.0f32, self.ribbon[0].center);
+
+        if !self.ribbon_grid.is_empty() && seg_count > 64 {
+            let (cx, cz) = ribbon_cell_of(x, z);
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(list) = self.ribbon_grid.get(&(cx + dx, cz + dz)) {
+                        for &idx in list {
+                            eval_seg(idx as usize, &mut best_d2, &mut best);
+                        }
+                    }
+                }
+            }
+            // Guaranteed globally exact whenever closest segment is within one cell radius (64 m).
+            if best_d2 <= RIBBON_CELL_SIZE * RIBBON_CELL_SIZE {
+                return Some(best);
+            }
+        }
+
+        for i in 0..seg_count {
+            eval_seg(i, &mut best_d2, &mut best);
         }
         Some(best)
     }
@@ -1195,7 +1251,9 @@ impl Runway {
             condition: TrackCondition::Dry,
             tri_grid: HashMap::new(),
             wall_grid: HashMap::new(),
+            ribbon_grid: HashMap::new(),
         };
+        rw.rebuild_ribbon_grid();
         let p0 = rw.ribbon[0];
         let yaw = p0.tangent[0].atan2(p0.tangent[2]);
         for i in 0..6 {
@@ -1376,5 +1434,67 @@ mod tests {
             -10.35 + push_pit[0]
         );
         assert!(wn_pit[0] < -0.9, "thin pit normal wrong: {wn_pit:?}");
+    }
+
+    #[test]
+    fn spatial_ribbon_grid_matches_endurance_scale_circuit() {
+        // Synthesize a 256-segment 20.8 km closed circuit to exercise the O(1) ribbon_grid path.
+        let r = 3310.0f32;
+        let segs = 256usize;
+        let mut ribbon = Vec::with_capacity(segs);
+        let mut acc = 0.0f32;
+        for i in 0..segs {
+            let a = (i as f32) * std::f32::consts::TAU / segs as f32;
+            let cx = a.cos() * r;
+            let cz = a.sin() * r;
+            ribbon.push(RibbonPoint {
+                left: [a.cos() * (r - 6.0), 0.0, a.sin() * (r - 6.0)],
+                center: [cx, 0.0, cz],
+                right: [a.cos() * (r + 6.0), 0.0, a.sin() * (r + 6.0)],
+                v_coord: acc,
+                half_width: 6.0,
+                road_half_width: 6.0,
+                tangent: [-a.sin(), 0.0, a.cos()],
+                curvature: 1.0 / r,
+                signed_curvature: -1.0 / r,
+                racing_offset: 0.0,
+            });
+            acc += std::f32::consts::TAU * r / segs as f32;
+        }
+        let mut rw = Runway {
+            track_length: acc,
+            bounds: Aabb {
+                min: [-r - 20.0, -5.0, -r - 20.0],
+                max: [r + 20.0, 15.0, r + 20.0],
+            },
+            grid: Vec::new(),
+            checkpoints: vec![acc * 0.33, acc * 0.66],
+            ribbon,
+            road_verts: Vec::new(),
+            road_tris: Vec::new(),
+            wall_segments: Vec::new(),
+            is_circuit: true,
+            condition: TrackCondition::Dry,
+            tri_grid: HashMap::new(),
+            wall_grid: HashMap::new(),
+            ribbon_grid: HashMap::new(),
+        };
+        rw.rebuild_ribbon_grid();
+        assert!(!rw.ribbon_grid.is_empty());
+        for k in 0..16 {
+            let v_exp = (k as f32 + 0.37) * acc / 16.0;
+            let p = rw.sample_ribbon_at(v_exp).unwrap();
+            let rx = -p.tangent[2];
+            let rz = p.tangent[0];
+            let (_, v_got, lat_got, _) = rw
+                .project_onto_ribbon(p.center[0] + rx * 3.5, p.center[2] + rz * 3.5)
+                .unwrap();
+            let mut dv = (v_got - v_exp).abs();
+            if dv > acc * 0.5 {
+                dv = acc - dv;
+            }
+            assert!(dv < 12.0, "ribbon_grid v mismatch: exp={v_exp} got={v_got}");
+            assert!((lat_got - 3.5).abs() < 0.8, "ribbon_grid lat mismatch: got={lat_got}");
+        }
     }
 }

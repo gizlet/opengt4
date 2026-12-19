@@ -188,7 +188,7 @@ impl Vls0 {
         let node_count = r_u32(data, 0x30) as usize;
         let nodes_off = r_u32(data, 0x34) as usize;
         if node_count == 0
-            || node_count > 4096
+            || node_count > 16384
             || nodes_off < 0x38
             || nodes_off.checked_add(node_count.checked_mul(16)?)? > bound
         {
@@ -1361,7 +1361,7 @@ fn scan_model_draws(code: &[u8], shape_count: usize, texset_count: usize) -> Vec
     let mut out = Vec::new();
     let mut cur_ts = 0usize;
     let mut i = 0usize;
-    let limit = code.len().min(8192);
+    let limit = code.len().min(65536);
     while i < limit {
         let op = code[i];
         i += 1;

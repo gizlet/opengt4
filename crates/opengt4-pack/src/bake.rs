@@ -302,9 +302,9 @@ struct BatchKey {
     alpha_mode: u8,
     is_wrapped: bool,
     unlit: bool,
-    vls_tag: u8,
     untextured: bool,
     tex_idx: u32,
+    vls_tag: u8,
     chunk_x: i16,
     chunk_z: i16,
 }
@@ -646,7 +646,9 @@ pub fn bake_model_sets(model_sets: &[ModelSet], opts: &BakeOptions<'_>) -> BakeO
             return;
         }
         let pad = if is_wrapped { ATLAS_PAD_WRAP } else { ATLAS_PAD_CLAMP };
-        let max_dim = if opts.is_course {
+        let max_dim = if is_wrapped {
+            ATLAS_MAX_DIM
+        } else if opts.is_course {
             ATLAS_CLAMP_COURSE_DIM
         } else {
             ATLAS_MAX_DIM
@@ -1204,10 +1206,16 @@ fn append_sub_to_batch(
     chunk_course: bool,
     chunk_size: f32,
 ) {
-    if sub.indices.is_empty() {
+    if sub.indices.is_empty() || skey.vls_tag == 253 {
+        // Drop empty buffers and shapes strictly invisible from every VLS node (`pop == 0`).
         return;
     }
-    let split_tris = chunk_course && !sub.vls_always;
+    // Always spatially chunk large course geometry (including `vls_always` roads/terrain and
+    // courses lacking `Vls0`) so monolithic draws never defeat frustum or distance culling.
+    let split_tris = chunk_course
+        && (!sub.vls_always
+            || sub.bounds.radius() > chunk_size * 0.85
+            || sub.indices.len() > 900);
     if !split_tris {
         let bkey = BatchKey {
             alpha_mode: skey.alpha_mode,

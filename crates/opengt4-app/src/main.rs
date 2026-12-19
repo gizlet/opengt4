@@ -24,8 +24,8 @@ use opengt4_gfx::gfx::{BackendPreference, GfxDevice};
 use opengt4_gfx::input::{Button, InputHost};
 use opengt4_gfx::sdl::*;
 use opengt4_gfx::{
-    AudioMixer, CarGpuHandle, CarRender, EngineAudioState, FrameStats, ParticleRender, Renderer,
-    SfxEvent, ShadingMode, SAMPLE_RATE,
+    mirror_rect_px, AudioMixer, CarGpuHandle, CarRender, EngineAudioState, FrameStats,
+    ParticleRender, QualityPreset, Renderer, SfxEvent, ShadingMode, SAMPLE_RATE,
 };
 use opengt4_pack::v2::{BakedCarAsset, PackV2Reader};
 use opengt4_pack::{self, PackFormat, PackMode, PackOptions};
@@ -36,8 +36,8 @@ use opengt4_sim::{CameraMode, SimCatalog, ViewerCamera};
 
 use crate::save::SaveData;
 use crate::ui::{
-    draw_perf_overlay, draw_race_hud, draw_showroom_ui, step_render_scale, PerfOverlay,
-    ShowroomUiState, UiLang, PAUSE_ITEM_COUNT, SHOWROOM_ROWS,
+    draw_perf_overlay, draw_race_hud, draw_race_hud_ex, draw_showroom_ui, step_render_scale,
+    HudExtras, PerfOverlay, ShowroomUiState, UiLang, PAUSE_ITEM_COUNT, SHOWROOM_ROWS,
 };
 
 fn main() {
@@ -310,6 +310,7 @@ struct AppArgs {
     height: i32,
     render_scale: Option<f32>,
     draw_dist: Option<f32>,
+    quality: Option<QualityPreset>,
     max_tex_dim: u32,
     backend: BackendPreference,
     vsync: Option<bool>,
@@ -352,6 +353,7 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
         height: 720,
         render_scale: None,
         draw_dist: None,
+        quality: None,
         max_tex_dim: 0,
         backend: BackendPreference::Auto,
         vsync: None,
@@ -433,6 +435,11 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
             "--skip-countdown" => cfg.skip_countdown = true,
             "--no-audio" => cfg.no_audio = true,
             "--no-bgm" => cfg.no_bgm = true,
+            "--quality" => {
+                i += 1;
+                let v = args.get(i).ok_or("--quality requires handheld|balanced|high")?;
+                cfg.quality = QualityPreset::from_str_opt(v);
+            }
             "--lod" => cfg.prefer_lod = true,
             "--all-parts" => cfg.all_parts = true,
             "--shading" => {
@@ -1203,6 +1210,17 @@ fn run_game(
         .render_scale
         .or(save_data.render_scale)
         .unwrap_or_else(|| default_render_scale(renderer.gpu().caps().is_gles, init_dw, init_dh));
+    if let Some(q) = cfg
+        .quality
+        .or_else(|| save_data.quality.as_deref().and_then(QualityPreset::from_str_opt))
+    {
+        renderer.set_quality(q);
+    }
+    if let Some(m) = save_data.mirror {
+        if renderer.quality != QualityPreset::Handheld {
+            renderer.mirror_enabled = m;
+        }
+    }
     if let Some(dd) = cfg.draw_dist {
         renderer.draw_dist = dd;
     }
@@ -1333,18 +1351,36 @@ fn run_game(
             Screen::Race(sess, handles) => {
                 let (cars, parts) = collect_race_render(sess, handles);
                 let cur_scale = renderer.render_scale;
+                let mirror_drawn = prepare_mirror_pose(&mut renderer, sess);
+                let view = sess.camera.view_matrix();
+                let proj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
+                let sun_screen = if renderer.quality != QualityPreset::Handheld
+                    && renderer.env.sky_mode <= 1
+                    && renderer.env.sun_intensity > 0.1
+                {
+                    project_sun_screen(view, proj, sess.camera.eye, renderer.env.sun_dir, cfg.width, cfg.height)
+                } else {
+                    None
+                };
+                let extras = HudExtras {
+                    quality_label: renderer.quality.label(zh),
+                    mirror_on: renderer.mirror_enabled,
+                    mirror_rect: mirror_drawn.then(|| mirror_rect_px(cfg.width, cfg.height)),
+                    sun_screen,
+                    hide_hud: false,
+                };
                 renderer.render_race_to_ppm(
                     cfg.width,
                     cfg.height,
-                    sess.camera.view_matrix(),
-                    sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist),
+                    view,
+                    proj,
                     sess.camera.eye,
                     &cars,
                     &parts,
                     false,
                     out,
                     |hud| {
-                        draw_race_hud(
+                        draw_race_hud_ex(
                             hud,
                             cfg.width,
                             cfg.height,
@@ -1354,6 +1390,7 @@ fn run_game(
                             bgm_label.as_deref(),
                             cur_scale,
                             zh,
+                            &extras,
                         )
                     },
                 )?;
@@ -1614,7 +1651,7 @@ fn run_game(
                         } else {
                             0
                         };
-                        let is_toggle_row = (2..=7).contains(&pause_sel);
+                        let is_toggle_row = (2..=9).contains(&pause_sel);
                         if (confirm && !is_toggle_row) || (lr_delta != 0 && is_toggle_row) {
                             mixer.trigger(SfxEvent::UiConfirm);
                             let mut save_dirty = false;
@@ -1655,6 +1692,20 @@ fn run_game(
                                     save_dirty = true;
                                 }
                                 6 => {
+                                    let next_q = renderer.quality.step(lr_delta);
+                                    renderer.set_quality(next_q);
+                                    if next_q != QualityPreset::Handheld && save_data.mirror.is_none() {
+                                        renderer.mirror_enabled = true;
+                                    }
+                                    save_data.quality = Some(next_q.as_str().to_string());
+                                    save_dirty = true;
+                                }
+                                7 => {
+                                    renderer.mirror_enabled = !renderer.mirror_enabled;
+                                    save_data.mirror = Some(renderer.mirror_enabled);
+                                    save_dirty = true;
+                                }
+                                8 => {
                                     lang = if zh { UiLang::En } else { UiLang::Zh };
                                     zh = lang.resolve_zh();
                                     sess.course_name =
@@ -1673,12 +1724,12 @@ fn run_game(
                                     save_data.lang = Some(lang.as_str().to_string());
                                     save_dirty = true;
                                 }
-                                7 => {
+                                9 => {
                                     mixer.muted = !mixer.muted;
                                     save_data.muted = Some(mixer.muted);
                                     save_dirty = true;
                                 }
-                                8 => {
+                                10 => {
                                     if audio_ok && !catalog.bgm_tracks.is_empty() {
                                         let ctx_pl = catalog.bgm_playlist(true);
                                         let pl = if ctx_pl.len() > 1 {
@@ -1691,7 +1742,7 @@ fn run_game(
                                             load_bgm_track(source, pl, bgm_race_idx, &mut mixer);
                                     }
                                 }
-                                9 => transition_to_showroom = true,
+                                11 => transition_to_showroom = true,
                                 _ => running = false,
                             }
                             if save_dirty {
@@ -2042,17 +2093,35 @@ fn run_game(
             Screen::Race(sess, handles) => {
                 let (cars, parts) = collect_race_render(sess, handles);
                 let cur_scale = renderer.render_scale;
+                let mirror_drawn = prepare_mirror_pose(&mut renderer, sess);
+                let view = sess.camera.view_matrix();
+                let proj = sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist);
+                let sun_screen = if renderer.quality != QualityPreset::Handheld
+                    && renderer.env.sky_mode <= 1
+                    && renderer.env.sun_intensity > 0.1
+                {
+                    project_sun_screen(view, proj, sess.camera.eye, renderer.env.sun_dir, dw, dh)
+                } else {
+                    None
+                };
+                let extras = HudExtras {
+                    quality_label: renderer.quality.label(zh),
+                    mirror_on: renderer.mirror_enabled,
+                    mirror_rect: mirror_drawn.then(|| mirror_rect_px(dw, dh)),
+                    sun_screen,
+                    hide_hud: false,
+                };
                 last_frame_stats = renderer.render_race_frame(
                     dw,
                     dh,
-                    sess.camera.view_matrix(),
-                    sess.camera.proj_matrix_with_far(aspect, renderer.draw_dist),
+                    view,
+                    proj,
                     sess.camera.eye,
                     &cars,
                     &parts,
                     false,
                     |hud| {
-                        draw_race_hud(
+                        draw_race_hud_ex(
                             hud,
                             dw,
                             dh,
@@ -2062,6 +2131,7 @@ fn run_game(
                             bgm_label.as_deref(),
                             cur_scale,
                             zh,
+                            &extras,
                         );
                         if let Some(p) = &perf_opt {
                             draw_perf_overlay(hud, dw, dh, p);
@@ -2143,6 +2213,51 @@ fn showroom_frame_params(
         hidden: false,
     };
     (view, proj, eye, [inst])
+}
+
+fn project_sun_screen(
+    view: GfxMat4,
+    proj: GfxMat4,
+    eye: [f32; 3],
+    sun_dir: [f32; 3],
+    w: i32,
+    h: i32,
+) -> Option<[f32; 3]> {
+    let sp = [eye[0] + sun_dir[0] * 500.0, eye[1] + sun_dir[1] * 500.0, eye[2] + sun_dir[2] * 500.0];
+    let vp = proj.mul(view);
+    let m = vp.0;
+    let cx = m[0] * sp[0] + m[4] * sp[1] + m[8] * sp[2] + m[12];
+    let cy = m[1] * sp[0] + m[5] * sp[1] + m[9] * sp[2] + m[13];
+    let cw = m[3] * sp[0] + m[7] * sp[1] + m[11] * sp[2] + m[15];
+    if cw <= 0.1 {
+        return None;
+    }
+    let nx = cx / cw;
+    let ny = cy / cw;
+    if nx.abs() > 1.25 || ny.abs() > 1.25 || sun_dir[1] < 0.02 {
+        return None;
+    }
+    let sx = (nx * 0.5 + 0.5) * w as f32;
+    let sy = (0.5 - ny * 0.5) * h as f32;
+    let edge = (1.0 - (nx.abs().max(ny.abs()) - 0.7).max(0.0) / 0.55).clamp(0.0, 1.0);
+    Some([sx, sy, edge])
+}
+
+fn prepare_mirror_pose(renderer: &mut Renderer, sess: &RaceSession) -> bool {
+    let show = renderer.mirror_enabled
+        && renderer.quality != QualityPreset::Handheld
+        && !sess.camera.look_back
+        && sess.phase == RacePhase::Racing;
+    if show {
+        let st = sess.player().state;
+        let fwd = st.forward();
+        let eye = [st.pos[0] - fwd[0] * 0.4, st.pos[1] + 1.48, st.pos[2] - fwd[2] * 0.4];
+        let back = [-fwd[0], -0.04, -fwd[2]];
+        renderer.mirror_pose = Some((eye, back));
+    } else {
+        renderer.mirror_pose = None;
+    }
+    show
 }
 
 fn collect_race_render(

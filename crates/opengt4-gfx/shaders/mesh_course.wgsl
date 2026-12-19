@@ -50,9 +50,15 @@ fn vs_main(in: VsIn) -> VsOut {
     }
     let sun_tint = mix(shd_tint, lit_tint, ndotl * 0.55 + hemi * 0.45);
     let vcol = in.color.rgb * (255.0 / 128.0) + vec3<f32>(frame.eye_pos.w);
-    let vlit = vcol * sun_tint * max(frame.sun_dir.w, 0.5);
-
-    let dist = length(frame.eye_pos.xyz - in.pos);
+    let to_eye = frame.eye_pos.xyz - in.pos;
+    let dist = max(length(to_eye), 0.001);
+    var vlit = vcol * sun_tint * max(frame.sun_dir.w, 0.5);
+    if (sky_mode == 3 && n.y > 0.85) {
+        let ndv = clamp(to_eye.y / dist, 0.0, 1.0);
+        let omv = 1.0 - ndv;
+        let fres = omv * omv * omv;
+        vlit = vlit * 0.80 + frame.fog_color.rgb * (fres * 0.52);
+    }
     let inv_span = 1.0 / max(frame.fog_range.y - frame.fog_range.x, 1.0);
     let fog = clamp((dist - frame.fog_range.x) * inv_span, 0.0, frame.fog_range.z);
 

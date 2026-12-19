@@ -10,4 +10,7 @@ pub mod shader;
 
 pub use audio::{AudioMixer, EngineAudioState, SfxEvent, SAMPLE_RATE};
 pub use hud2d::Hud2D;
-pub use renderer::{CarGpuHandle, CarRender, FrameStats, ParticleRender, Renderer, ShadingMode};
+pub use renderer::{
+    mirror_rect_px, CarGpuHandle, CarRender, FrameStats, ParticleRender, QualityPreset, Renderer,
+    ShadingMode,
+};

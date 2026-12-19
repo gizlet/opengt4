@@ -1539,15 +1539,16 @@ impl Renderer {
 
         let vp = proj.mul(view);
         let frustum = Frustum::from_view_proj(vp);
-        let max_wheel_dist_sq = if low_q { 38.0 * 38.0 } else { 95.0 * 95.0 };
-        let simple_wheel_dist_sq = if low_q { 12.0 * 12.0 } else { 48.0 * 48.0 };
-        let lod_dist_sq = if low_q { 18.0 * 18.0 } else { 72.0 * 72.0 };
-        let driver_dist_sq = if low_q { 26.0 * 26.0 } else { 55.0 * 55.0 };
-        let glass_dist_sq = if low_q { 26.0 * 26.0 } else { 140.0 * 140.0 };
-        let max_shadow_dist_sq = if low_q { 52.0 * 52.0 } else { 95.0 * 95.0 };
-        let max_part_dist_sq = if low_q { 72.0 * 72.0 } else { 240.0 * 240.0 };
+        let max_wheel_dist_sq = if low_q { 28.0 * 28.0 } else { 95.0 * 95.0 };
+        let simple_wheel_dist_sq = if low_q { 8.5 * 8.5 } else { 48.0 * 48.0 };
+        let lod_dist_sq = if low_q { 8.5 * 8.5 } else { 72.0 * 72.0 };
+        let driver_dist_sq = if low_q { 22.0 * 22.0 } else { 55.0 * 55.0 };
+        let glass_dist_sq = if low_q { 14.0 * 14.0 } else { 140.0 * 140.0 };
+        let max_shadow_dist_sq = if low_q { 45.0 * 45.0 } else { 95.0 * 95.0 };
+        let max_part_dist_sq = if low_q { 62.0 * 62.0 } else { 240.0 * 240.0 };
 
-        // Pre-filter visible cars against the world-space frustum before building batched quads.
+        // Pre-filter visible cars against the world-space frustum and sort front-to-back so
+        // the nearest (hero) car populates depth first for Mali-G31 Early-Z / HSR rejection.
         let mut visible_idx: Vec<(usize, f32)> = Vec::with_capacity(cars.len());
         for (ci, inst) in cars.iter().enumerate() {
             if inst.hidden {
@@ -1567,6 +1568,7 @@ impl Renderer {
             let dz = center[2] - eye[2];
             visible_idx.push((ci, dx * dx + dy * dy + dz * dz));
         }
+        visible_idx.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
 
         let tf = if is_showroom { 0.0 } else { self.tunnel_factor.clamp(0.0, 1.0) };
         let mut env = self.env;
@@ -1657,8 +1659,9 @@ impl Renderer {
             ) {
                 shadow_quads += 1;
             }
-            // Tight 4-wheel tire contact AO darkening for grounded road contact on nearby cars.
-            if is_showroom || dist_sq <= 48.0 * 48.0 {
+            // Tight 4-wheel tire contact AO darkening for grounded road contact on hero & nearby cars.
+            let ao_dist_sq = if low_q { 22.0 * 22.0 } else { 48.0 * 48.0 };
+            if is_showroom || inst.is_hero || dist_sq <= ao_dist_sq {
                 let wp = gpu.wheels;
                 let w_ao = (sh_alpha * 0.78).min(0.62);
                 for &(wx, wz, wr) in &[
@@ -2174,8 +2177,8 @@ impl Renderer {
                 stats.ubo_uploads += 1;
             }
 
-            // Loop 1: opaque car bodies (hero & close cars get full M16 clearcoat EnvMap;
-            // distant AI LODs use vertex-lit `car_fast` to eliminate fragment clearcoat cost).
+            // Loop 1: opaque car bodies (hero car always keeps crisp LOD0 + full clearcoat EnvMap;
+            // AI rivals beyond `lod_dist_sq` switch to QEM LOD1 + lean vertex-lit `car_fast`).
             for &(ci, gpu, dist_sq) in &visible_cars {
                 let inst = &cars[ci];
                 if inst.ghost {
@@ -2183,7 +2186,7 @@ impl Renderer {
                 }
                 let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
                 let body_xform = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
-                let use_lod = !is_showroom && dist_sq > lod_dist_sq;
+                let use_lod = !is_showroom && !inst.is_hero && dist_sq > lod_dist_sq;
                 let body_mesh = if use_lod {
                     gpu.body_lod1.as_ref().unwrap_or(&gpu.body)
                 } else {
@@ -2205,8 +2208,8 @@ impl Renderer {
                 let wp = gpu.wheels;
                 let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
                 let body_xform = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
-                if is_showroom || dist_sq <= max_wheel_dist_sq {
-                    let use_simple = !is_showroom && dist_sq > simple_wheel_dist_sq;
+                if is_showroom || inst.is_hero || dist_sq <= max_wheel_dist_sq {
+                    let use_simple = !is_showroom && !inst.is_hero && dist_sq > simple_wheel_dist_sq;
                     let wf_mesh = if use_simple {
                         unit_wheel
                     } else {
@@ -2375,12 +2378,12 @@ impl Renderer {
 
             for &(ci, gpu, dist_sq) in &visible_cars {
                 let inst = &cars[ci];
-                if !is_showroom && !inst.ghost && dist_sq > glass_dist_sq {
+                if !is_showroom && !inst.ghost && !inst.is_hero && dist_sq > glass_dist_sq {
                     continue;
                 }
                 let body_lift = (0.14 - gpu.body_min_y).clamp(-0.08, 0.16);
                 let body_xform = inst.body_matrix.mul(Mat4::translation([0.0, body_lift, 0.0]));
-                let body_mesh = if !is_showroom && dist_sq > lod_dist_sq {
+                let body_mesh = if !is_showroom && !inst.is_hero && dist_sq > lod_dist_sq {
                     gpu.body_lod1.as_ref().unwrap_or(&gpu.body)
                 } else {
                     &gpu.body
@@ -2434,7 +2437,9 @@ impl Renderer {
                 if let Some(course) = &self.course {
                     let vls_pair = nearest_vls_pair(&course.vls_coords, m_eye[0], m_eye[2], 220.0, true);
                     mpass.set_uniform(0, &m_wframe);
-                    draw_course_fast(&mut mpass, pipes, &course.world, &mut m_wframe, &m_frustum, vls_pair, m_eye, true, m_far, 1, &mut stats);
+                    // On handheld 160x48 mirror, render opaque-only (`pass_mask = 3`) to skip foliage `discard`.
+                    let mirror_mask = if low_q { 3 } else { 1 };
+                    draw_course_fast(&mut mpass, pipes, &course.world, &mut m_wframe, &m_frustum, vls_pair, m_eye, true, m_far, mirror_mask, &mut stats);
                 }
                 mpass.set_uniform(0, &m_cframe);
                 for inst in cars {
@@ -2472,11 +2477,20 @@ impl Renderer {
                 stats.triangles += hud_verts / 3;
             }
         } else if let Some(stex) = scale_tex {
-            // True PS2 1/8-res separable Bloom (80x60 = 4,800 px at 640x480 -> ~0.25 ms on Mali-G31).
+            // True PS2 1/8-res separable Bloom: on Handheld/GLES GPUs (Mali-G31 Panfrost), run
+            // the 3 extra FBO passes where bloom shines dramatically (Showroom, Night, Dusk, or
+            // tunnel-exit flash) and skip them on bright daylight/snow/overcast races to save
+            // ~3-5 ms of per-frame FBO tile-flush overhead while preserving crisp blit color grading.
             let flip_f = if flip_v { 1.0 } else { 0.0 };
             let bw = (out_w / 8).clamp(64, 160);
             let bh = (out_h / 8).clamp(48, 120);
-            let bloom_tex = if want_bloom {
+            let run_bloom_passes = want_bloom
+                && (!low_q
+                    || is_showroom
+                    || env.sky_mode == 1
+                    || env.sky_mode == 2
+                    || self.exposure_boost > 0.02);
+            let bloom_tex = if run_bloom_passes {
                 if let Some((rt_a, rt_b)) = self.ensure_bloom_rts(bw, bh) {
                     let tex_a = self.gpu.render_target_texture(rt_a);
                     let tex_b = self.gpu.render_target_texture(rt_b);
@@ -2774,12 +2788,20 @@ fn draw_course_fast(
     eye: Vec3,
     is_gles: bool,
     draw_dist: f32,
-    pass_mask: u8, // 1 = opaque+cutout, 2 = blend
+    pass_mask: u8, // 1 = opaque+cutout, 2 = blend, 3 = opaque only (handheld mirror)
     stats: &mut FrameStats,
 ) {
     let far_sq = draw_dist * draw_dist;
-    let blend_sq = (draw_dist * if is_gles { 0.30 } else { 0.78 }).powi(2);
-    let cutout_sq = (draw_dist * if is_gles { 0.48 } else { 0.88 }).powi(2);
+    let blend_sq = if is_gles {
+        (draw_dist * 0.24).min(130.0).powi(2)
+    } else {
+        (draw_dist * 0.78).powi(2)
+    };
+    let cutout_sq = if is_gles {
+        (draw_dist * 0.38).min(200.0).powi(2)
+    } else {
+        (draw_dist * 0.88).powi(2)
+    };
 
     struct VisibleDraw {
         draw_idx: u32,
@@ -2793,7 +2815,10 @@ fn draw_course_fast(
     let mut visible: Vec<VisibleDraw> = Vec::with_capacity(mesh.draws.len().min(256));
     for (i, d) in mesh.draws.iter().enumerate() {
         let is_blend = d.alpha_mode == 2;
-        if (pass_mask == 1 && is_blend) || (pass_mask == 2 && !is_blend) {
+        if (pass_mask == 1 && is_blend)
+            || (pass_mask == 2 && !is_blend)
+            || (pass_mask == 3 && d.alpha_mode != 0)
+        {
             continue;
         }
         if !frustum.intersects_aabb(d.bounds) {
@@ -2826,7 +2851,7 @@ fn draw_course_fast(
         }
         let use_wrap = d.is_wrapped && mesh.rect_vbo.is_some();
         let pipe_key = ((d.alpha_mode.clamp(0, 2) as u8) << 1) | u8::from(use_wrap);
-        let dist_band = ((d2.sqrt() * (1.0 / 90.0)) as u32).min(u16::MAX as u32) as u16;
+        let dist_band = ((d2.sqrt() * (1.0 / 48.0)) as u32).min(u16::MAX as u32) as u16;
         visible.push(VisibleDraw {
             draw_idx: i as u32,
             pipe_key,
@@ -2841,9 +2866,9 @@ fn draw_course_fast(
         return;
     }
 
-    if pass_mask == 1 {
-        // Group strictly by (pipeline, texture) for zero redundant state binds, with coarse
-        // 90 m front-to-back bands for Mali-G31 Early-Z while preserving adjacent EBO order for
+    if pass_mask != 2 {
+        // Group strictly by (pipeline, texture) for zero redundant state binds, with 48 m
+        // front-to-back bands for Mali-G31 Early-Z while preserving adjacent EBO order for
         // contiguous index-run coalescing.
         visible.sort_unstable_by_key(|v| (v.pipe_key, v.tex_key, v.dist_band, v.index_offset));
     } else {
@@ -3070,6 +3095,17 @@ fn draw_gpu_mesh_fast(
     let mut cur_pipe = PipelineId::INVALID;
     let mut cur_tex = TextureId::INVALID;
     let mut cur_ukey: Option<DrawUniformKey> = None;
+    let mut run_start = 0u32;
+    let mut run_count = 0u32;
+
+    let flush_run = |pass: &mut Pass<'_>, start: u32, count: u32, stats: &mut FrameStats| {
+        if count > 0 {
+            pass.draw_indexed(start, count, 1);
+            stats.draw_calls += 1;
+            stats.triangles += count / 3;
+        }
+    };
+
     for d in &mesh.draws {
         if d.alpha_mode == 2 {
             continue;
@@ -3095,6 +3131,31 @@ fn draw_gpu_mesh_fast(
         } else {
             pipes.white_tex
         };
+        let spec4 = if is_fast {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            [d.specular[0], d.specular[1], d.specular[2], d.max_grad[1]]
+        };
+        let emis4 = if is_fast {
+            [d.emissive[0], d.emissive[1], d.emissive[2], 1.0]
+        } else {
+            [d.emissive[0], d.emissive[1], d.emissive[2], d.max_grad[0]]
+        };
+        let flags3 = [i32::from(d.texture.is_valid()), d.alpha_mode, i32::from(d.unlit)];
+        let ukey = DrawUniformKey {
+            diffuse: d.diffuse.map(f32::to_bits),
+            specular: spec4.map(f32::to_bits),
+            emissive: emis4.map(f32::to_bits),
+            flags: flags3,
+        };
+        let state_changed = pipe != cur_pipe || tex != cur_tex || cur_ukey != Some(ukey);
+        if !state_changed && run_count > 0 && d.index_offset as u32 == run_start + run_count {
+            run_count += d.index_count;
+            continue;
+        }
+
+        flush_run(pass, run_start, run_count, stats);
+
         if pipe != cur_pipe {
             pass.set_pipeline(pipe);
             cur_pipe = pipe;
@@ -3114,15 +3175,6 @@ fn draw_gpu_mesh_fast(
             });
             cur_tex = tex;
         }
-        let spec4 = [d.specular[0], d.specular[1], d.specular[2], d.max_grad[1]];
-        let emis4 = [d.emissive[0], d.emissive[1], d.emissive[2], d.max_grad[0]];
-        let flags3 = [i32::from(d.texture.is_valid()), d.alpha_mode, i32::from(d.unlit)];
-        let ukey = DrawUniformKey {
-            diffuse: d.diffuse.map(f32::to_bits),
-            specular: spec4.map(f32::to_bits),
-            emissive: emis4.map(f32::to_bits),
-            flags: flags3,
-        };
         if cur_ukey != Some(ukey) {
             pass.set_uniform(
                 1,
@@ -3137,10 +3189,10 @@ fn draw_gpu_mesh_fast(
             stats.ubo_uploads += 1;
             cur_ukey = Some(ukey);
         }
-        pass.draw_indexed(d.index_offset as u32, d.index_count, 1);
-        stats.draw_calls += 1;
-        stats.triangles += d.index_count / 3;
+        run_start = d.index_offset as u32;
+        run_count = d.index_count;
     }
+    flush_run(pass, run_start, run_count, stats);
 }
 
 /// Construct a perspective projection that pins clip-space depth to `z_ndc_target`

@@ -2,6 +2,7 @@
 //! and view-model builders wired into `gtmode_ui`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use opengt4_formats::specdb::{
     CarSpecRecord, EventHallKind, LicenseTestRecord, MissionRecord, RaceEventRecord, SpecDatabase,
@@ -14,6 +15,7 @@ use opengt4_sim::career::{
 };
 use opengt4_sim::physics::{CarSpecs, TireCompound, TuningSetup};
 use opengt4_sim::race::{AiDifficulty, RaceMode};
+use opengt4_sim::replay::{list_saved_replays, ReplaySummary};
 
 use crate::gtmode_ui::{GtListItem, GtModeFrame, GtSubPage, GtTabBar};
 use crate::world_map::MapNodeAction;
@@ -283,6 +285,7 @@ pub enum GtAction {
     ExitToShowroom,
     PreviewCar(String, usize),
     Launch(GtLaunchRequest),
+    PlayReplay(PathBuf),
 }
 
 pub struct GtModeController {
@@ -297,6 +300,7 @@ pub struct GtModeController {
     used_week: u32,
     used_cache: Vec<UsedCarOffer>,
     makers: Vec<String>,
+    pub replays_cache: Vec<ReplaySummary>,
 }
 
 impl GtModeController {
@@ -326,6 +330,7 @@ impl GtModeController {
             used_week,
             used_cache,
             makers,
+            replays_cache: Vec::new(),
         };
         if career.garage.is_empty() {
             ctrl.set_toast("Buy your first car at Used Cars (10,000 Cr)!", false);
@@ -351,6 +356,15 @@ impl GtModeController {
         if w != self.used_week || self.used_cache.is_empty() {
             self.used_week = w;
             self.used_cache = used_car_lot(day, db, cars);
+        }
+    }
+
+    pub fn refresh_replays(&mut self, dir: Option<&Path>) {
+        self.replays_cache = dir.map(list_saved_replays).unwrap_or_default();
+        if !self.replays_cache.is_empty() {
+            self.sel = self.sel.min(self.replays_cache.len() - 1);
+        } else {
+            self.sel = 0;
         }
     }
 
@@ -916,6 +930,26 @@ impl GtModeController {
                     }
                 }
             }
+            GtSubPage::ReplayTheater => {
+                nav_list(&mut self.sel, self.replays_cache.len(), inp.up, inp.down, step);
+                if inp.confirm {
+                    if let Some(rp) = self.replays_cache.get(self.sel) {
+                        return GtAction::PlayReplay(rp.path.clone());
+                    } else {
+                        self.set_toast(
+                            if zh { "暂无回放，完成或暂停比赛即可录制回放" } else { "NO REPLAYS YET — FINISH OR PAUSE A RACE TO RECORD" },
+                            false,
+                        );
+                    }
+                } else if inp.aux_x {
+                    if let Some(rp) = self.replays_cache.get(self.sel) {
+                        let _ = std::fs::remove_file(&rp.path);
+                        self.replays_cache.remove(self.sel);
+                        self.sel = self.sel.min(self.replays_cache.len().saturating_sub(1));
+                        self.set_toast(if zh { "已删除回放" } else { "REPLAY DELETED" }, false);
+                    }
+                }
+            }
             GtSubPage::Controls => {
                 nav_list(&mut self.sel, BIND_COUNT, inp.up, inp.down, 1);
                 if inp.confirm {
@@ -1306,6 +1340,80 @@ impl GtModeController {
                     }
                 }
                 (if zh { "驾照与任务" } else { "LICENSES & MISSIONS" }, if zh { "左右: 驾照/任务  A: 开始挑战  B: 返回" } else { "L/R: TAB  ENTER/A: START  ESC: BACK" })
+            }
+            GtSubPage::ReplayTheater => {
+                if self.replays_cache.is_empty() {
+                    let mut it = GtListItem::simple(
+                        if zh { "暂无保存的比赛回放" } else { "No saved race replays yet" },
+                        if zh { "在比赛中按暂停 -> 即时回放，或完赛后自动保存在这里" } else { "Use Pause -> Instant Replay or finish any race to auto-save here" },
+                        "—",
+                    );
+                    it.enabled = false;
+                    items.push(it);
+                } else {
+                    for rp in &self.replays_cache {
+                        let cname = db.map_or_else(
+                            || rp.course_id.clone(),
+                            |d| d.course_name(&rp.course_id, zh).to_string(),
+                        );
+                        let title = if rp.label == "_latest" {
+                            if zh { format!("最新比赛 · {cname}") } else { format!("LATEST RACE · {cname}") }
+                        } else {
+                            format!("{} · {cname}", rp.label)
+                        };
+                        let m = (rp.duration_sec / 60.0).floor() as u32;
+                        let s = rp.duration_sec - m as f32 * 60.0;
+                        let dur_s = format!("{m}:{s:04.1}");
+                        let sub = if zh {
+                            format!("{} 台车 · {} 圈 · {} KB", rp.car_ids.len(), rp.lap_count.max(1), (rp.file_bytes / 1024).max(1))
+                        } else {
+                            format!("{} cars · {} lap(s) · {} KB", rp.car_ids.len(), rp.lap_count.max(1), (rp.file_bytes / 1024).max(1))
+                        };
+                        let mut it = GtListItem::simple(title, sub, dur_s);
+                        it.right_color = cyn;
+                        if rp.label == "_latest" {
+                            it.badge = Some((if zh { "新" } else { "NEW" }.into(), gld));
+                        }
+                        items.push(it);
+                    }
+                }
+                detail_title = if zh { "重播剧院 · TV 转播机位" } else { "REPLAY THEATRE · TV BROADCAST" }.to_string();
+                if let Some(rp) = self.replays_cache.get(self.sel.min(self.replays_cache.len().saturating_sub(1))) {
+                    detail_lines.push((
+                        if zh { "赛道" } else { "COURSE" }.into(),
+                        db.map_or_else(|| rp.course_id.clone(), |d| d.course_name(&rp.course_id, zh).to_string()),
+                        wht,
+                    ));
+                    if let Some(first_car) = rp.car_ids.first() {
+                        detail_lines.push((
+                            if zh { "主视角车" } else { "LEAD CAR" }.into(),
+                            car_name_short(db, first_car, zh),
+                            cyn,
+                        ));
+                    }
+                    detail_lines.push((
+                        if zh { "时长" } else { "DURATION" }.into(),
+                        format!("{:.1} s", rp.duration_sec),
+                        gld,
+                    ));
+                    detail_note = if zh {
+                        "支持 REP4 原盘电视转播机位、慢放/快进、时间轴拖动、按圈跳转与多车声浪切换。"
+                    } else {
+                        "Supports disc REP4 broadcast TV cameras, slow-mo/FF, scrubbing, lap jump & per-car engine audio."
+                    }
+                    .to_string();
+                } else {
+                    detail_note = if zh {
+                        "完成任意比赛或暂停选择「即时回放」后，回放会自动保存在这里供随时观看。"
+                    } else {
+                        "Complete any race or select Instant Replay from the pause menu to record into Replay Theatre."
+                    }
+                    .to_string();
+                }
+                (
+                    if zh { "重播剧院" } else { "REPLAY THEATRE" },
+                    if zh { "A/回车: 观看回放  X/F: 删除  B: 返回地图" } else { "ENTER/A: WATCH REPLAY  F/X: DELETE  ESC: BACK" },
+                )
             }
             GtSubPage::Controls => {
                 for i in 0..BIND_COUNT {

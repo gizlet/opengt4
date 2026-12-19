@@ -44,8 +44,12 @@ use opengt4_sim::career::{
 };
 use opengt4_sim::ghost::GhostRecording;
 use opengt4_sim::physics::{CarSpecs, DriveInput};
-use opengt4_sim::race::{AiDifficulty, RaceCameraMode, RaceEntry, RaceMode, RacePhase, RaceSession};
-use opengt4_sim::replay::{compute_doppler, ReplayCamMode, ReplayPlayer, REPLAY_SPEEDS};
+use opengt4_sim::race::{
+    AiDifficulty, RaceCameraMode, RaceEntry, RaceMode, RacePhase, RaceSession, SimParticle,
+};
+use opengt4_sim::replay::{
+    compute_doppler, ReplayCamMode, ReplayPlayer, ReplayRecording, REPLAY_SPEEDS,
+};
 use opengt4_sim::{CameraMode, SimCatalog, ViewerCamera};
 
 use crate::gtmode::{
@@ -1108,7 +1112,7 @@ fn build_race_session(
     session.set_start_cam(start_cam);
     let tunnel_factors = renderer.compute_tunnel_factors(&session.runway.ribbon);
     session.set_tunnel_factors(tunnel_factors);
-    session.max_particles = if renderer.quality == QualityPreset::Handheld { 96 } else { 160 };
+    session.max_particles = if renderer.quality == QualityPreset::Handheld { 144 } else { 220 };
     Ok((session, handles))
 }
 
@@ -1224,8 +1228,29 @@ struct ReplayState {
     runway: Runway,
     course_name: String,
     car_names: Vec<String>,
+    /// Per-car audio metadata: `(car_id, redline_rpm, cylinders, is_turbo)`.
+    car_audio: Vec<(String, f32, u8, bool)>,
+    loaded_audio_car: usize,
     open_flags: Vec<bool>,
+    tunnel_factors: Vec<f32>,
+    smooth_tunnel: f32,
+    exposure_boost: f32,
+    particles: Vec<SimParticle>,
+    particle_rng: u32,
+    cam_pose: ([f32; 3], [f32; 3], f32),
     status: Option<String>,
+}
+
+fn auto_save_latest_replay(save_writes: Option<&Path>, rec: &ReplayRecording) {
+    if rec.frames.len() < 15 {
+        return;
+    }
+    if let Some(dir) = save_writes.and_then(Path::parent) {
+        let rdir = dir.join("replays");
+        if std::fs::create_dir_all(&rdir).is_ok() {
+            let _ = std::fs::write(rdir.join("_latest.og4r"), rec.to_bytes());
+        }
+    }
 }
 
 struct ActiveCareerRace {
@@ -1940,6 +1965,7 @@ fn run_game(
         let mut transition_to_replay = false;
         let mut transition_to_gtmode = false;
         let mut pending_gt_launch: Option<GtLaunchRequest> = None;
+        let mut pending_replay_file: Option<PathBuf> = None;
         let mut reload_showroom_car = false;
         let mut eng_audio = EngineAudioState::default();
         ui_pulse_t += dt;
@@ -2270,7 +2296,12 @@ fn run_game(
                         if let Some(node) = world_map.nodes.get(map_state.selected) {
                             mixer.trigger(SfxEvent::UiConfirm);
                             screen_fade.trigger();
-                            ctrl.enter_map_action(&node.action, &career, &catalog.cars, specdb)
+                            let act = ctrl.enter_map_action(&node.action, &career, &catalog.cars, specdb);
+                            if ctrl.page == GtSubPage::ReplayTheater {
+                                let rdir = save_writes.and_then(Path::parent).map(|d| d.join("replays"));
+                                ctrl.refresh_replays(rdir.as_deref());
+                            }
+                            act
                         } else {
                             GtAction::None
                         }
@@ -2314,6 +2345,10 @@ fn run_game(
                         mixer.trigger(SfxEvent::UiConfirm);
                         pending_gt_launch = Some(req);
                     }
+                    GtAction::PlayReplay(path) => {
+                        mixer.trigger(SfxEvent::UiConfirm);
+                        pending_replay_file = Some(path);
+                    }
                 }
                 if dirty_save {
                     save_data.career = Some(career.clone());
@@ -2347,7 +2382,7 @@ fn run_game(
                         } else {
                             0
                         };
-                        let is_toggle_row = (2..=9).contains(&pause_sel);
+                        let is_toggle_row = (3..=10).contains(&pause_sel);
                         if (confirm && !is_toggle_row) || (lr_delta != 0 && is_toggle_row) {
                             mixer.trigger(SfxEvent::UiConfirm);
                             let mut save_dirty = false;
@@ -2361,34 +2396,39 @@ fn run_game(
                                 }
                                 1 => sess.restart(auto_tx),
                                 2 => {
+                                    if sess.replay.frames.len() >= 15 {
+                                        transition_to_replay = true;
+                                    }
+                                }
+                                3 => {
                                     auto_tx = !auto_tx;
                                     let pi = sess.player_idx;
                                     sess.racers[pi].state.auto_transmission = auto_tx;
                                     save_data.auto_tx = Some(auto_tx);
                                     save_dirty = true;
                                 }
-                                3 => {
+                                4 => {
                                     tcs_enabled = !tcs_enabled;
                                     let pi = sess.player_idx;
                                     sess.racers[pi].state.tcs_enabled = tcs_enabled;
                                     save_data.tcs_enabled = Some(tcs_enabled);
                                     save_dirty = true;
                                 }
-                                4 => {
+                                5 => {
                                     abs_enabled = !abs_enabled;
                                     let pi = sess.player_idx;
                                     sess.racers[pi].state.abs_enabled = abs_enabled;
                                     save_data.abs_enabled = Some(abs_enabled);
                                     save_dirty = true;
                                 }
-                                5 => {
+                                6 => {
                                     renderer.render_scale =
                                         step_render_scale(renderer.render_scale, lr_delta);
                                     save_data.render_scale = Some(renderer.render_scale);
                                     drs_auto = false;
                                     save_dirty = true;
                                 }
-                                6 => {
+                                7 => {
                                     let next_q = renderer.quality.step(lr_delta);
                                     renderer.set_quality(next_q);
                                     if next_q != QualityPreset::Handheld && save_data.mirror.is_none() {
@@ -2397,12 +2437,12 @@ fn run_game(
                                     save_data.quality = Some(next_q.as_str().to_string());
                                     save_dirty = true;
                                 }
-                                7 => {
+                                8 => {
                                     renderer.mirror_enabled = !renderer.mirror_enabled;
                                     save_data.mirror = Some(renderer.mirror_enabled);
                                     save_dirty = true;
                                 }
-                                8 => {
+                                9 => {
                                     lang = if zh { UiLang::En } else { UiLang::Zh };
                                     zh = lang.resolve_zh();
                                     sess.course_name =
@@ -2421,12 +2461,12 @@ fn run_game(
                                     save_data.lang = Some(lang.as_str().to_string());
                                     save_dirty = true;
                                 }
-                                9 => {
+                                10 => {
                                     mixer.muted = !mixer.muted;
                                     save_data.muted = Some(mixer.muted);
                                     save_dirty = true;
                                 }
-                                10 => {
+                                11 => {
                                     if audio_ok && !catalog.bgm_tracks.is_empty() {
                                         let ctx_pl = catalog.bgm_playlist(true);
                                         let pl = if ctx_pl.len() > 1 {
@@ -2439,7 +2479,7 @@ fn run_game(
                                             load_bgm_track(source, pl, bgm_race_idx, &mut mixer);
                                     }
                                 }
-                                11 => transition_to_showroom = true,
+                                12 => transition_to_showroom = true,
                                 _ => running = false,
                             }
                             if save_dirty {
@@ -2653,6 +2693,9 @@ fn run_game(
                             if ev.player_lap_completed || ev.player_finished {
                                 mixer.trigger(SfxEvent::LapChime);
                             }
+                            if ev.player_finished {
+                                auto_save_latest_replay(save_writes, &sess.replay);
+                            }
                             if ev.new_best_ghost {
                                 if let Some(g) = &sess.best_ghost {
                                     save_ghost_for_course(save_writes, g);
@@ -2765,10 +2808,26 @@ fn run_game(
                 if confirm {
                     rep.player.paused = !rep.player.paused;
                 }
-                if nav_right {
+                if rep.player.paused {
+                    if nav_right {
+                        rep.player.seek_by(3.0);
+                    } else if nav_left {
+                        rep.player.seek_by(-3.0);
+                    }
+                } else if nav_right {
                     rep.player.speed_idx = (rep.player.speed_idx + 1).min(REPLAY_SPEEDS.len() - 1);
                 } else if nav_left {
                     rep.player.speed_idx = rep.player.speed_idx.saturating_sub(1);
+                }
+                if page_down {
+                    rep.player.seek_by(5.0);
+                } else if page_up {
+                    rep.player.seek_by(-5.0);
+                }
+                if shift_up {
+                    rep.player.jump_lap(1);
+                } else if shift_down {
+                    rep.player.jump_lap(-1);
                 }
                 let nc = rep.handles.len().max(1);
                 if nav_up {
@@ -2805,25 +2864,120 @@ fn run_game(
                 rep.player.step(dt);
                 if let Some(fr) = rep.player.recording.sample_at(rep.player.cursor_t) {
                     let tc = rep.player.target_car.min(fr.cars.len().saturating_sub(1));
+                    if audio_ok && tc != rep.loaded_audio_car {
+                        if let Some((cid, _, _, is_t)) = rep.car_audio.get(tc) {
+                            let (eset, _) = load_car_engine_sound_ex(source, specdb, cid, 0, *is_t);
+                            mixer.set_engine_sound(eset);
+                            rep.loaded_audio_car = tc;
+                        }
+                    }
                     let c = fr.cars[tc];
-                    let (eye, _, _) = rep.player.camera(&rep.runway, &c);
+                    let raw_tun = if c.tunnel_factor > 0.01 {
+                        c.tunnel_factor
+                    } else if !rep.tunnel_factors.is_empty() {
+                        rep.runway
+                            .project_onto_ribbon(c.pos[0], c.pos[2])
+                            .and_then(|(ri, _, _, _)| rep.tunnel_factors.get(ri).copied())
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let prev_tun = rep.smooth_tunnel;
+                    rep.smooth_tunnel += (raw_tun - rep.smooth_tunnel) * (dt * 6.0).min(1.0);
+                    if prev_tun > 0.45 && rep.smooth_tunnel < prev_tun - 0.015 && c.speed_mps > 12.0 {
+                        rep.exposure_boost = (rep.exposure_boost + (prev_tun - rep.smooth_tunnel) * 5.0).min(0.85);
+                    } else {
+                        rep.exposure_boost = (rep.exposure_boost - dt * 0.85).max(0.0);
+                    }
+                    // Step and synthesize live tire smoke/spray/dust/snow plumes for replayed cars.
+                    if !rep.player.paused {
+                        let sim_dt = dt * rep.player.speed().clamp(0.25, 2.0);
+                        for p in &mut rep.particles {
+                            p.age += sim_dt;
+                            p.pos[0] += p.vel[0] * sim_dt;
+                            p.pos[1] += p.vel[1] * sim_dt;
+                            p.pos[2] += p.vel[2] * sim_dt;
+                            p.size = (p.size + p.grow * sim_dt).max(0.03);
+                            let t = (p.age / p.life.max(0.01)).clamp(0.0, 1.0);
+                            p.color[3] = p.peak_alpha * (t / 0.12).min(1.0) * (1.0 - t) * (1.0 - t);
+                        }
+                        rep.particles.retain(|p| p.age < p.life);
+                        for rc in &fr.cars {
+                            let wet = rc.surface == 2 && rc.speed_mps > 7.5;
+                            let dust = (rc.surface == 3 || rc.surface == 5) && rc.speed_mps > 4.5;
+                            let snow = rc.surface == 4 && rc.speed_mps > 4.5;
+                            let smoke = rc.surface == 0 && rc.tire_slip > 0.22 && rc.speed_mps > 4.0;
+                            if !(wet || dust || snow || smoke) || rep.particles.len() >= 120 {
+                                continue;
+                            }
+                            let mut x = rep.particle_rng;
+                            x ^= x << 13;
+                            x ^= x >> 17;
+                            x ^= x << 5;
+                            rep.particle_rng = x;
+                            let rnd = (x as f32) / (u32::MAX as f32);
+                            if rnd > 0.65 {
+                                continue;
+                            }
+                            let fwd = [rc.yaw.sin(), 0.0, rc.yaw.cos()];
+                            let right = [-rc.yaw.cos(), 0.0, rc.yaw.sin()];
+                            let side = if (x & 1) == 0 { -0.75 } else { 0.75 };
+                            let (rgb, pa, sz, gr) = if dust {
+                                ([0.70, 0.57, 0.39], 0.36, 0.44, 1.8)
+                            } else if snow {
+                                ([0.94, 0.97, 1.0], 0.34, 0.42, 1.7)
+                            } else if wet {
+                                ([0.84, 0.91, 0.98], 0.36, 0.50, 2.4)
+                            } else {
+                                ([0.93, 0.95, 0.98], 0.34, 0.42, 1.9)
+                            };
+                            rep.particles.push(SimParticle {
+                                pos: [
+                                    rc.pos[0] - fwd[0] * 1.4 + right[0] * side,
+                                    rc.pos[1] + 0.18,
+                                    rc.pos[2] - fwd[2] * 1.4 + right[2] * side,
+                                ],
+                                vel: [fwd[0] * rc.speed_mps * 0.4, 0.95, fwd[2] * rc.speed_mps * 0.4],
+                                size: sz,
+                                grow: gr,
+                                age: 0.0,
+                                life: 0.72,
+                                peak_alpha: pa,
+                                color: [rgb[0], rgb[1], rgb[2], 0.0],
+                                gravity: 0.0,
+                                floor_y: rc.pos[1],
+                                additive: false,
+                            });
+                        }
+                    }
+                    let (eye, tgt, fov) = rep.player.smooth_camera(dt, &rep.runway, &c);
+                    rep.cam_pose = (eye, tgt, fov);
                     let vel = [c.yaw.sin() * c.speed_mps, 0.0, c.yaw.cos() * c.speed_mps];
                     let dop = if rep.player.cam_mode == ReplayCamMode::Tv {
                         compute_doppler(eye, c.pos, vel)
                     } else {
                         1.0
                     };
+                    let (_, redline, cylinders, is_turbo) = rep
+                        .car_audio
+                        .get(tc)
+                        .map_or(("", 7800.0, 6u8, false), |(id, r, cy, tb)| (id.as_str(), *r, *cy, *tb));
                     eng_audio = EngineAudioState {
                         active: !rep.player.paused,
                         rpm: c.rpm,
-                        redline: 8000.0,
-                        throttle: if c.braking { 0.0 } else { 0.65 },
+                        redline,
+                        throttle: c.throttle,
                         speed_mps: c.speed_mps,
+                        tire_slip: c.tire_slip,
+                        surface: c.surface,
                         doppler: dop * rep.player.speed().clamp(0.5, 1.5),
                         gear: c.gear,
                         braking: c.braking,
                         afterfire: c.afterfire > 0.5,
-                        cylinders: 6,
+                        cylinders,
+                        is_turbo,
+                        in_tunnel: rep.smooth_tunnel > 0.35,
+                        tunnel_wet: rep.smooth_tunnel,
                         ..Default::default()
                     };
                 }
@@ -2991,27 +3145,121 @@ fn run_game(
                     sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
                 }
             }
+        } else if let Some(rp_path) = pending_replay_file.take() {
+            if let Ok(raw) = std::fs::read(&rp_path) {
+                if let Some(rec) = ReplayRecording::from_bytes(&raw) {
+                    if let Some(h) = sr_handle.take() {
+                        renderer.remove_car(h);
+                    }
+                    renderer.clear_course();
+                    renderer.clear_cars();
+                    let cid = if catalog.courses.iter().any(|c| c == &rec.course_id) {
+                        rec.course_id.clone()
+                    } else {
+                        catalog.courses.first().cloned().unwrap_or_else(|| rec.course_id.clone())
+                    };
+                    match load_and_upload_course(source, pack_v2, catalog, &mut renderer, &cid) {
+                        Ok((rw, rep4, _, _, _, _, _)) => {
+                            let tunnel_factors = renderer.compute_tunnel_factors(&rw.ribbon);
+                            let mut handles = Vec::new();
+                            let mut car_names = Vec::new();
+                            let mut car_audio = Vec::new();
+                            let mut open_flags = Vec::new();
+                            for raw_car in &rec.car_ids {
+                                let play_car = if catalog.cars.iter().any(|c| c == raw_car) {
+                                    raw_car.clone()
+                                } else {
+                                    catalog.cars.first().cloned().unwrap_or_else(|| raw_car.clone())
+                                };
+                                if let Ok(loaded) = load_car_any(source, pack_v2, catalog, &play_car, 0, cfg.prefer_lod) {
+                                    let sp = resolve_car_specs(specdb, loaded.name(), loaded.bounds(), loaded.wheels());
+                                    let is_t = specdb.and_then(|d| d.car(&play_car)).is_some_and(|r| r.aspiration.eq_ignore_ascii_case("turbo"));
+                                    handles.push(loaded.upload(&mut renderer, pack_v2));
+                                    car_names.push(car_display_name(specdb, &play_car, zh, true).to_string());
+                                    car_audio.push((play_car.clone(), sp.redline_rpm, sp.cylinders, is_t));
+                                    open_flags.push(is_open_top_car(&play_car, Some(&catalog.open_top_cars)));
+                                }
+                            }
+                            if !handles.is_empty() {
+                                if audio_ok {
+                                    if let Some((c0, _, _, t0)) = car_audio.first() {
+                                        let (eset, _) = load_car_engine_sound_ex(source, specdb, c0, 0, *t0);
+                                        mixer.set_engine_sound(eset);
+                                    }
+                                }
+                                let cname = course_display_name(specdb, &cid, zh);
+                                return_to_gtmode = true;
+                                screen = Screen::Replay(Box::new(ReplayState {
+                                    player: ReplayPlayer::new(rec, 0).with_rep4(rep4),
+                                    handles,
+                                    runway: rw,
+                                    course_name: cname,
+                                    car_names,
+                                    car_audio,
+                                    loaded_audio_car: 0,
+                                    open_flags,
+                                    tunnel_factors,
+                                    smooth_tunnel: 0.0,
+                                    exposure_boost: 0.0,
+                                    particles: Vec::new(),
+                                    particle_rng: 0x9e37_79b9,
+                                    cam_pose: ([0.0, 2.0, -5.0], [0.0, 0.8, 0.0], 45.0),
+                                    status: None,
+                                }));
+                            } else {
+                                sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(ref mut c) = gt_ctrl {
+                                c.set_toast(format!("REPLAY LOAD FAILED: {e}"), true);
+                            }
+                            sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
+                        }
+                    }
+                }
+            }
         } else if transition_to_replay {
             let prev = std::mem::replace(&mut screen, Screen::Showroom);
             if let Screen::Race(sess, handles) = prev {
+                auto_save_latest_replay(save_writes, &sess.replay);
                 let open_flags: Vec<bool> = sess
                     .racers
                     .iter()
                     .map(|r| is_open_top_car(&r.car_id, Some(&catalog.open_top_cars)))
                     .collect();
                 let car_names: Vec<String> = sess.racers.iter().map(|r| r.display_name.clone()).collect();
+                let car_audio: Vec<(String, f32, u8, bool)> = sess
+                    .racers
+                    .iter()
+                    .map(|r| {
+                        let is_t = specdb
+                            .and_then(|d| d.car(&r.car_id))
+                            .is_some_and(|rec| rec.aspiration.eq_ignore_ascii_case("turbo"));
+                        (r.car_id.clone(), r.specs.redline_rpm, r.specs.cylinders, is_t)
+                    })
+                    .collect();
                 let pi = sess.player_idx;
                 let cname = sess.course_name;
                 let rw = sess.runway;
                 let rec = sess.replay;
                 let rep4 = sess.rep4;
+                let tunnel_factors = renderer.compute_tunnel_factors(&rw.ribbon);
                 screen = Screen::Replay(Box::new(ReplayState {
                     player: ReplayPlayer::new(rec, pi).with_rep4(rep4),
                     handles,
                     runway: rw,
                     course_name: cname,
                     car_names,
+                    car_audio,
+                    loaded_audio_car: pi,
                     open_flags,
+                    tunnel_factors,
+                    smooth_tunnel: 0.0,
+                    exposure_boost: 0.0,
+                    particles: Vec::new(),
+                    particle_rng: 0x9e37_79b9,
+                    cam_pose: ([0.0, 2.0, -5.0], [0.0, 0.8, 0.0], 45.0),
                     status: None,
                 }));
             }
@@ -3350,13 +3598,12 @@ fn run_game(
             }
             Screen::Replay(rep) => {
                 renderer.mirror_pose = None;
-                renderer.tunnel_factor = 0.0;
-                renderer.exposure_boost = 0.0;
+                renderer.tunnel_factor = rep.smooth_tunnel;
+                renderer.exposure_boost = rep.exposure_boost;
                 let frame = rep.player.recording.sample_at(rep.player.cursor_t);
                 if let Some(fr) = frame {
                     let tc = rep.player.target_car.min(fr.cars.len().saturating_sub(1));
-                    let target = fr.cars[tc];
-                    let (eye, tgt, fov) = rep.player.camera(&rep.runway, &target);
+                    let (eye, tgt, fov) = rep.cam_pose;
                     let view = GfxMat4::look_at(eye, tgt, [0.0, 1.0, 0.0]);
                     let proj = GfxMat4::perspective(fov.to_radians(), aspect, 0.2, renderer.draw_dist);
                     let hide_tgt = matches!(rep.player.cam_mode, ReplayCamMode::Hood | ReplayCamMode::Bumper);
@@ -3382,6 +3629,17 @@ fn run_game(
                             })
                         })
                         .collect();
+                    let parts: Vec<ParticleRender> = rep
+                        .particles
+                        .iter()
+                        .map(|p| ParticleRender {
+                            pos: p.pos,
+                            size: p.size,
+                            color: p.color,
+                            flat_quad: None,
+                            additive: p.additive,
+                        })
+                        .collect();
                     let cname = rep.course_name.clone();
                     let car_nm = rep.car_names.get(tc).cloned().unwrap_or_default();
                     let ncars = fr.cars.len();
@@ -3403,7 +3661,7 @@ fn run_game(
                         proj,
                         eye,
                         &cars,
-                        &[],
+                        &parts,
                         false,
                         |hud| {
                             if !hide {
@@ -3644,7 +3902,7 @@ fn collect_race_render_ex(
             parts.push(ParticleRender {
                 pos: [cx, cy, cz],
                 size: 0.0,
-                color: [0.04, 0.04, 0.05, a],
+                color: [sk.color[0], sk.color[1], sk.color[2], a],
                 flat_quad: Some(sk.p),
                 additive: false,
             });

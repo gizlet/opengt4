@@ -1,12 +1,16 @@
-//! Multi-car 15 Hz race replay recorder, `OG4R` binary serializer, playback
-//! controller, trackside broadcast TV camera synthesizer, and Doppler calculator.
+//! Multi-car 15 Hz race replay recorder, `OG4R` v2 binary serializer (v1 backward-compatible),
+//! playback controller with timeline scrubbing / lap jump, smoothed trackside broadcast TV camera
+//! synthesizer, saved replay theater browser, and acoustic Doppler calculator.
+
+use std::path::{Path, PathBuf};
 
 use opengt4_formats::math::{dot, length, Mat4, Vec3};
 use opengt4_formats::rep4::Rep4Bank;
 use opengt4_formats::runway::Runway;
 
 const REPLAY_MAGIC: &[u8; 4] = b"OG4R";
-const REPLAY_VERSION: u32 = 1;
+const REPLAY_VERSION_V1: u32 = 1;
+const REPLAY_VERSION_V2: u32 = 2;
 pub const REPLAY_SAMPLE_HZ: f32 = 15.0;
 pub const REPLAY_SAMPLE_DT: f32 = 1.0 / REPLAY_SAMPLE_HZ;
 pub const REPLAY_MAX_FRAMES: usize = 18_000; // 20 minutes @ 15 Hz
@@ -25,6 +29,14 @@ pub struct ReplayCarFrame {
     pub braking: bool,
     pub afterfire: f32,
     pub lat_g: f32,
+    /// Applied throttle (`0..=1`), recorded in OG4R v2.
+    pub throttle: f32,
+    /// `SurfaceKind` code (`0=Asphalt, 1=Curb, 2=Wet, 3=Dirt, 4=Snow, 5=OffTrack`).
+    pub surface: u8,
+    /// Tire slip intensity (`0..=1`) for live replay smoke/spray VFX.
+    pub tire_slip: f32,
+    /// Tunnel darkness factor (`0..=1`) at car location.
+    pub tunnel_factor: f32,
 }
 
 impl ReplayCarFrame {
@@ -36,7 +48,10 @@ impl ReplayCarFrame {
     }
 
     pub fn shadow_matrix(&self) -> Mat4 {
-        Mat4::translation(self.pos).mul(Mat4::rotation_y(self.yaw))
+        Mat4::translation(self.pos)
+            .mul(Mat4::rotation_y(self.yaw))
+            .mul(Mat4::rotation_x(self.pitch * 0.5))
+            .mul(Mat4::rotation_z(self.roll * 0.5))
     }
 }
 
@@ -51,6 +66,20 @@ pub struct ReplayRecording {
     pub course_id: String,
     pub car_ids: Vec<String>,
     pub frames: Vec<ReplayFrame>,
+    /// Race clock timestamps (seconds) when each completed lap boundary occurred.
+    pub lap_times: Vec<f32>,
+}
+
+/// Lightweight metadata summary for browsing saved `.og4r` files in Replay Theatre.
+#[derive(Debug, Clone)]
+pub struct ReplaySummary {
+    pub path: PathBuf,
+    pub label: String,
+    pub course_id: String,
+    pub car_ids: Vec<String>,
+    pub duration_sec: f32,
+    pub lap_count: usize,
+    pub file_bytes: u64,
 }
 
 impl ReplayRecording {
@@ -99,6 +128,10 @@ impl ReplayRecording {
                 braking: if frac < 0.5 { ca.braking } else { cb.braking },
                 afterfire: lerp(ca.afterfire, cb.afterfire),
                 lat_g: lerp(ca.lat_g, cb.lat_g),
+                throttle: lerp(ca.throttle, cb.throttle),
+                surface: if frac < 0.5 { ca.surface } else { cb.surface },
+                tire_slip: lerp(ca.tire_slip, cb.tire_slip),
+                tunnel_factor: lerp(ca.tunnel_factor, cb.tunnel_factor),
             });
         }
         Some(ReplayFrame { t, cars })
@@ -107,9 +140,10 @@ impl ReplayRecording {
     pub fn to_bytes(&self) -> Vec<u8> {
         let nc = self.car_ids.len().min(16);
         let nf = self.frames.len().min(REPLAY_MAX_FRAMES);
-        let mut out = Vec::with_capacity(64 + nf * (4 + nc * 50));
+        let nl = self.lap_times.len().min(255);
+        let mut out = Vec::with_capacity(96 + nl * 4 + nf * (4 + nc * 63));
         out.extend_from_slice(REPLAY_MAGIC);
-        out.extend_from_slice(&REPLAY_VERSION.to_le_bytes());
+        out.extend_from_slice(&REPLAY_VERSION_V2.to_le_bytes());
         let cb = self.course_id.as_bytes();
         out.extend_from_slice(&(cb.len() as u16).to_le_bytes());
         out.extend_from_slice(cb);
@@ -119,18 +153,36 @@ impl ReplayRecording {
             out.extend_from_slice(&(kb.len() as u16).to_le_bytes());
             out.extend_from_slice(kb);
         }
+        out.extend_from_slice(&(nl as u16).to_le_bytes());
+        for &lt in self.lap_times.iter().take(nl) {
+            out.extend_from_slice(&lt.to_le_bytes());
+        }
         out.extend_from_slice(&(nf as u32).to_le_bytes());
         for fr in self.frames.iter().take(nf) {
             out.extend_from_slice(&fr.t.to_le_bytes());
             for c in fr.cars.iter().take(nc) {
                 for &v in &[
-                    c.pos[0], c.pos[1], c.pos[2], c.yaw, c.pitch, c.roll, c.steer, c.wheel_spin,
-                    c.rpm, c.speed_mps, c.afterfire, c.lat_g,
+                    c.pos[0],
+                    c.pos[1],
+                    c.pos[2],
+                    c.yaw,
+                    c.pitch,
+                    c.roll,
+                    c.steer,
+                    c.wheel_spin,
+                    c.rpm,
+                    c.speed_mps,
+                    c.afterfire,
+                    c.lat_g,
+                    c.throttle,
+                    c.tire_slip,
+                    c.tunnel_factor,
                 ] {
                     out.extend_from_slice(&v.to_le_bytes());
                 }
                 out.push(c.gear as u8);
                 out.push(u8::from(c.braking));
+                out.push(c.surface);
             }
         }
         out
@@ -140,7 +192,8 @@ impl ReplayRecording {
         if data.len() < 16 || &data[0..4] != REPLAY_MAGIC {
             return None;
         }
-        if u32::from_le_bytes(data[4..8].try_into().ok()?) != REPLAY_VERSION {
+        let ver = u32::from_le_bytes(data[4..8].try_into().ok()?);
+        if ver != REPLAY_VERSION_V1 && ver != REPLAY_VERSION_V2 {
             return None;
         }
         let mut p = 8usize;
@@ -160,38 +213,129 @@ impl ReplayRecording {
             car_ids.push(std::str::from_utf8(data.get(p..p + kl)?).ok()?.to_string());
             p += kl;
         }
+        let mut lap_times = Vec::new();
+        let rf = |d: &[u8], o: usize| f32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+        if ver >= REPLAY_VERSION_V2 {
+            let nl = u16::from_le_bytes(data.get(p..p + 2)?.try_into().ok()?) as usize;
+            p += 2;
+            if p + nl * 4 > data.len() {
+                return None;
+            }
+            lap_times.reserve(nl);
+            for _ in 0..nl {
+                lap_times.push(rf(data, p));
+                p += 4;
+            }
+        }
         let nf = u32::from_le_bytes(data.get(p..p + 4)?.try_into().ok()?) as usize;
         p += 4;
-        if nf > REPLAY_MAX_FRAMES || p + nf * (4 + nc * 50) > data.len() {
+        let car_stride = if ver >= REPLAY_VERSION_V2 { 63 } else { 50 };
+        if nf > REPLAY_MAX_FRAMES || p + nf * (4 + nc * car_stride) > data.len() {
             return None;
         }
         let mut frames = Vec::with_capacity(nf);
-        let rf = |d: &[u8], o: usize| f32::from_le_bytes(d[o..o + 4].try_into().unwrap());
         for _ in 0..nf {
             let t = rf(data, p);
             p += 4;
             let mut cars = Vec::with_capacity(nc);
             for _ in 0..nc {
-                cars.push(ReplayCarFrame {
-                    pos: [rf(data, p), rf(data, p + 4), rf(data, p + 8)],
-                    yaw: rf(data, p + 12),
-                    pitch: rf(data, p + 16),
-                    roll: rf(data, p + 20),
-                    steer: rf(data, p + 24),
-                    wheel_spin: rf(data, p + 28),
-                    rpm: rf(data, p + 32),
-                    speed_mps: rf(data, p + 36),
-                    afterfire: rf(data, p + 40),
-                    lat_g: rf(data, p + 44),
-                    gear: data[p + 48] as i8,
-                    braking: data[p + 49] != 0,
-                });
-                p += 50;
+                if ver >= REPLAY_VERSION_V2 {
+                    cars.push(ReplayCarFrame {
+                        pos: [rf(data, p), rf(data, p + 4), rf(data, p + 8)],
+                        yaw: rf(data, p + 12),
+                        pitch: rf(data, p + 16),
+                        roll: rf(data, p + 20),
+                        steer: rf(data, p + 24),
+                        wheel_spin: rf(data, p + 28),
+                        rpm: rf(data, p + 32),
+                        speed_mps: rf(data, p + 36),
+                        afterfire: rf(data, p + 40),
+                        lat_g: rf(data, p + 44),
+                        throttle: rf(data, p + 48),
+                        tire_slip: rf(data, p + 52),
+                        tunnel_factor: rf(data, p + 56),
+                        gear: data[p + 60] as i8,
+                        braking: data[p + 61] != 0,
+                        surface: data[p + 62],
+                    });
+                } else {
+                    let braking = data[p + 49] != 0;
+                    cars.push(ReplayCarFrame {
+                        pos: [rf(data, p), rf(data, p + 4), rf(data, p + 8)],
+                        yaw: rf(data, p + 12),
+                        pitch: rf(data, p + 16),
+                        roll: rf(data, p + 20),
+                        steer: rf(data, p + 24),
+                        wheel_spin: rf(data, p + 28),
+                        rpm: rf(data, p + 32),
+                        speed_mps: rf(data, p + 36),
+                        afterfire: rf(data, p + 40),
+                        lat_g: rf(data, p + 44),
+                        gear: data[p + 48] as i8,
+                        braking,
+                        throttle: if braking { 0.0 } else { 0.65 },
+                        surface: 0,
+                        tire_slip: 0.0,
+                        tunnel_factor: 0.0,
+                    });
+                }
+                p += car_stride;
             }
             frames.push(ReplayFrame { t, cars });
         }
-        Some(Self { course_id, car_ids, frames })
+        Some(Self {
+            course_id,
+            car_ids,
+            frames,
+            lap_times,
+        })
     }
+}
+
+/// Scan `<dir>` for saved `.og4r` replay files, sorted newest modified first.
+pub fn list_saved_replays(dir: &Path) -> Vec<ReplaySummary> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(std::time::SystemTime, ReplaySummary)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("og4r") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        let Some(rec) = ReplayRecording::from_bytes(&raw) else {
+            continue;
+        };
+        if rec.frames.len() < 2 {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("replay")
+            .to_string();
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        items.push((
+            mtime,
+            ReplaySummary {
+                path,
+                label: stem,
+                course_id: rec.course_id.clone(),
+                car_ids: rec.car_ids.clone(),
+                duration_sec: rec.duration(),
+                lap_count: rec.lap_times.len(),
+                file_bytes: meta.len(),
+            },
+        ));
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.into_iter().map(|(_, s)| s).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +386,8 @@ pub struct ReplayPlayer {
     pub orbit_yaw: f32,
     pub hide_hud: bool,
     pub rep4: Option<Rep4Bank>,
+    /// Smoothed broadcast camera aim/FOV state (snaps cleanly on TV camera cuts).
+    smooth_cam: Option<(Vec3, Vec3, f32)>,
 }
 
 impl ReplayPlayer {
@@ -256,6 +402,7 @@ impl ReplayPlayer {
             orbit_yaw: 0.65,
             hide_hud: false,
             rep4: None,
+            smooth_cam: None,
         }
     }
 
@@ -268,6 +415,34 @@ impl ReplayPlayer {
         REPLAY_SPEEDS[self.speed_idx % REPLAY_SPEEDS.len()]
     }
 
+    /// Scrub playback cursor by `delta_s` seconds (clamped to `[0, duration]`).
+    pub fn seek_by(&mut self, delta_s: f32) {
+        let dur = self.recording.duration().max(0.01);
+        self.cursor_t = (self.cursor_t + delta_s).clamp(0.0, dur);
+        self.smooth_cam = None;
+    }
+
+    /// Jump to the previous (`dir < 0`) or next (`dir > 0`) lap boundary timestamp.
+    pub fn jump_lap(&mut self, dir: i32) {
+        let mut marks = Vec::with_capacity(self.recording.lap_times.len() + 1);
+        marks.push(0.0f32);
+        marks.extend_from_slice(&self.recording.lap_times);
+        if dir > 0 {
+            if let Some(&t) = marks.iter().find(|&&m| m > self.cursor_t + 0.35) {
+                self.cursor_t = t;
+            } else {
+                self.cursor_t = 0.0;
+            }
+        } else if dir < 0 {
+            if let Some(&t) = marks.iter().rev().find(|&&m| m < self.cursor_t - 0.5) {
+                self.cursor_t = t;
+            } else {
+                self.cursor_t = 0.0;
+            }
+        }
+        self.smooth_cam = None;
+    }
+
     pub fn step(&mut self, dt: f32) {
         if self.paused {
             return;
@@ -276,6 +451,7 @@ impl ReplayPlayer {
         self.cursor_t += dt * self.speed();
         if self.cursor_t > dur {
             self.cursor_t -= dur;
+            self.smooth_cam = None;
         }
         if self.cam_mode == ReplayCamMode::Orbit {
             self.orbit_yaw = (self.orbit_yaw + dt * 0.45).rem_euclid(std::f32::consts::TAU);
@@ -322,6 +498,42 @@ impl ReplayPlayer {
                 (e, [car.pos[0], car.pos[1] + 0.85, car.pos[2]], 48.0)
             }
         }
+    }
+
+    /// Evaluate camera with smooth broadcast pan/zoom damping (automatically snaps on TV cuts).
+    pub fn smooth_camera(
+        &mut self,
+        dt: f32,
+        runway: &Runway,
+        car: &ReplayCarFrame,
+    ) -> (Vec3, Vec3, f32) {
+        let raw = self.camera(runway, car);
+        if self.cam_mode != ReplayCamMode::Tv {
+            self.smooth_cam = Some(raw);
+            return raw;
+        }
+        let Some((pe, pt, pf)) = self.smooth_cam else {
+            self.smooth_cam = Some(raw);
+            return raw;
+        };
+        let cut_dist = length([raw.0[0] - pe[0], raw.0[1] - pe[1], raw.0[2] - pe[2]]);
+        if cut_dist > 10.0 {
+            self.smooth_cam = Some(raw);
+            return raw;
+        }
+        let a_eye = (1.0 - (-dt * 12.0).exp()).clamp(0.0, 1.0);
+        let a_tgt = (1.0 - (-dt * 14.0).exp()).clamp(0.0, 1.0);
+        let a_fov = (1.0 - (-dt * 8.0).exp()).clamp(0.0, 1.0);
+        let lerp3 = |u: Vec3, v: Vec3, a: f32| {
+            [u[0] + (v[0] - u[0]) * a, u[1] + (v[1] - u[1]) * a, u[2] + (v[2] - u[2]) * a]
+        };
+        let sm = (
+            lerp3(pe, raw.0, a_eye),
+            lerp3(pt, raw.1, a_tgt),
+            pf + (raw.2 - pf) * a_fov,
+        );
+        self.smooth_cam = Some(sm);
+        sm
     }
 }
 
@@ -377,32 +589,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replay_roundtrip_and_interpolation() {
+    fn replay_v2_roundtrip_seek_and_lap_jump() {
         let rec = ReplayRecording {
             course_id: "track_a".into(),
             car_ids: vec!["c1".into(), "c2".into()],
+            lap_times: vec![12.5, 25.0],
             frames: vec![
                 ReplayFrame {
                     t: 0.0,
                     cars: vec![
-                        ReplayCarFrame { pos: [0.0, 0.0, 0.0], yaw: 0.0, gear: 1, rpm: 3000.0, ..Default::default() },
-                        ReplayCarFrame { pos: [3.0, 0.0, 0.0], yaw: 0.0, gear: 1, braking: true, ..Default::default() },
+                        ReplayCarFrame {
+                            pos: [0.0, 0.0, 0.0],
+                            yaw: 0.0,
+                            gear: 1,
+                            rpm: 3000.0,
+                            throttle: 1.0,
+                            surface: 2,
+                            tire_slip: 0.4,
+                            tunnel_factor: 0.8,
+                            ..Default::default()
+                        },
+                        ReplayCarFrame {
+                            pos: [3.0, 0.0, 0.0],
+                            yaw: 0.0,
+                            gear: 1,
+                            braking: true,
+                            ..Default::default()
+                        },
                     ],
                 },
                 ReplayFrame {
-                    t: 1.0,
+                    t: 30.0,
                     cars: vec![
-                        ReplayCarFrame { pos: [0.0, 0.0, 20.0], yaw: 0.4, gear: 2, rpm: 6000.0, ..Default::default() },
-                        ReplayCarFrame { pos: [3.0, 0.0, 18.0], yaw: 0.2, gear: 2, braking: false, ..Default::default() },
+                        ReplayCarFrame {
+                            pos: [0.0, 0.0, 20.0],
+                            yaw: 0.4,
+                            gear: 2,
+                            rpm: 6000.0,
+                            throttle: 0.5,
+                            surface: 2,
+                            tire_slip: 0.2,
+                            tunnel_factor: 0.2,
+                            ..Default::default()
+                        },
+                        ReplayCarFrame {
+                            pos: [3.0, 0.0, 18.0],
+                            yaw: 0.2,
+                            gear: 2,
+                            braking: false,
+                            ..Default::default()
+                        },
                     ],
                 },
             ],
         };
         let bytes = rec.to_bytes();
-        let dec = ReplayRecording::from_bytes(&bytes).expect("decode replay");
+        let dec = ReplayRecording::from_bytes(&bytes).expect("decode replay v2");
         assert_eq!(dec.car_ids.len(), 2);
-        let mid = dec.sample_at(0.5).unwrap();
+        assert_eq!(dec.lap_times, vec![12.5, 25.0]);
+        let mid = dec.sample_at(15.0).unwrap();
         assert!((mid.cars[0].pos[2] - 10.0).abs() < 1e-4);
         assert!((mid.cars[0].rpm - 4500.0).abs() < 1.0);
+        assert!((mid.cars[0].throttle - 0.75).abs() < 1e-4);
+        assert_eq!(mid.cars[0].surface, 2);
+        assert!((mid.cars[0].tunnel_factor - 0.5).abs() < 1e-4);
+
+        let mut pl = ReplayPlayer::new(dec, 0);
+        pl.jump_lap(1);
+        assert!((pl.cursor_t - 12.5).abs() < 1e-4);
+        pl.jump_lap(1);
+        assert!((pl.cursor_t - 25.0).abs() < 1e-4);
+        pl.jump_lap(-1);
+        assert!((pl.cursor_t - 12.5).abs() < 1e-4);
+        pl.seek_by(3.0);
+        assert!((pl.cursor_t - 15.5).abs() < 1e-4);
     }
 }

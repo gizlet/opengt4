@@ -104,7 +104,7 @@ pub struct ShowroomUiState<'a> {
 }
 
 pub const SHOWROOM_ROWS: usize = 9;
-pub const PAUSE_ITEM_COUNT: usize = 13;
+pub const PAUSE_ITEM_COUNT: usize = 14;
 
 #[inline]
 fn tr<'a>(zh: bool, en: &'a str, cn: &'a str) -> &'a str {
@@ -1046,6 +1046,7 @@ pub fn draw_race_hud_ex(
         let items: [(String, bool); PAUSE_ITEM_COUNT] = [
             (tr(zh, "RESUME", "继续比赛").to_string(), false),
             (tr(zh, "RESTART RACE", "重新开始").to_string(), false),
+            (tr(zh, "INSTANT REPLAY", "即时回放").to_string(), false),
             (
                 format!(
                     "{}: {}",
@@ -1077,7 +1078,7 @@ pub fn draw_race_hud_ex(
         ];
         hud.rect(0.0, 0.0, fw, fh, [0.02, 0.03, 0.06, 0.62]);
         let mw = 392.0 * s;
-        let row_h = 31.5 * s;
+        let row_h = 29.5 * s;
         let mh = 64.0 * s + PAUSE_ITEM_COUNT as f32 * row_h;
         let mx = (fw - mw) * 0.5;
         let my = (fh - mh) * 0.5;
@@ -1573,10 +1574,10 @@ pub fn draw_replay_hud(
     let hint = hud.truncate_text(
         tr(
             zh,
-            "ENTER/A: PLAY  L/R: SPEED  U/D: CAR  C/Y: CAM  F: SAVE  H: HUD  ESC/B: EXIT",
-            "A: 播放/暂停  左右: 倍速  上下: 切车  Y: 视角  B: 退出",
+            "A: PLAY/PAUSE  L/R: SPEED(SCRUB IF PAUSED)  L1/R1: LAP  U/D: CAR  Y: CAM  F: SAVE  H: HUD  B: EXIT",
+            "A: 播放/暂停  左右: 倍速(暂停时拖动)  L1/R1: 跳圈  上下: 切车  Y: 视角  B: 退出",
         ),
-        1.15 * s,
+        1.12 * s,
         pw,
     );
     hud.text_center(&hint, fw * 0.5, by + 42.0 * s, 1.15 * s, [0.76, 0.84, 0.92, 0.88]);

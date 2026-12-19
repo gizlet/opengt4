@@ -316,7 +316,10 @@ pub fn pack_source_v2(
                                 && (path.ends_with("/TopRoot.gpb")
                                     || path.ends_with("/Template.gpb")
                                     || path.ends_with("/GetCarRoot.gpb")
-                                    || path.ends_with("/HomeRoot.gpb"))))) =>
+                                    || path.ends_with("/HomeRoot.gpb")
+                                    || path.ends_with("/UsedCarRoot.gpb")
+                                    || path.ends_with("/TuningRoot.gpb")
+                                    || path.ends_with("/EventHallRoot.gpb"))))) =>
             {
                 copy_paths.push(path)
             }

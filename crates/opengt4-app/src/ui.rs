@@ -1,6 +1,7 @@
 //! Racing HUD (tachometer, speedometer, minimap, lap timer, assist pills,
 //! countdown, pause, standings) and interactive Showroom frontend rendered via `Hud2D`.
 
+use std::collections::HashMap;
 use std::env;
 
 use opengt4_formats::gpb::{Gpb2Archive, GpbImage};
@@ -1584,6 +1585,148 @@ pub struct UiArt {
     pub home_option: Option<UiSprite>,
     pub prize_bar: Option<UiSprite>,
     pub license_badges: [Option<UiSprite>; 5],
+    // M10: Authentic PS2 cursor, header/template chrome, paint chips, country flags.
+    pub cursor_arrow: Option<UiSprite>,
+    pub cursor_wait: Option<UiSprite>,
+    pub cr_coin: Option<UiSprite>,
+    pub header_bg: Option<UiSprite>,
+    pub chip_metallic: Option<UiSprite>,
+    pub chip_solid: Option<UiSprite>,
+    pub map_ex: Option<UiSprite>,
+    pub flags: HashMap<String, UiSprite>,
+}
+
+/// Frame-rate-independent PS2 60 Hz exponential damping (`interpolate_ratio` in `.mproject`).
+#[allow(dead_code)]
+#[inline]
+pub fn damp_60hz(cur: f32, target: f32, ratio_60hz: f32, dt: f32) -> f32 {
+    let r = ratio_60hz.clamp(0.001, 0.999);
+    let alpha = 1.0 - (1.0 - r).powf((dt.clamp(0.0, 0.25)) * 60.0);
+    cur + (target - cur) * alpha
+}
+
+/// Smoothly gliding PS2 menu arrow cursor (`CursorRoot.gpb` `cursor.png`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub struct Ps2Cursor {
+    pub x: f32,
+    pub y: f32,
+    pub target_x: f32,
+    pub target_y: f32,
+    pub phase_t: f32,
+    pub initialized: bool,
+}
+
+impl Default for Ps2Cursor {
+    fn default() -> Self {
+        Self {
+            x: 320.0,
+            y: 240.0,
+            target_x: 320.0,
+            target_y: 240.0,
+            phase_t: 0.0,
+            initialized: false,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl Ps2Cursor {
+    pub fn snap(&mut self, x: f32, y: f32) {
+        self.x = x;
+        self.y = y;
+        self.target_x = x;
+        self.target_y = y;
+        self.initialized = true;
+    }
+
+    pub fn set_target(&mut self, x: f32, y: f32) {
+        if !self.initialized {
+            self.snap(x, y);
+        } else {
+            self.target_x = x;
+            self.target_y = y;
+        }
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        self.phase_t += dt;
+        self.x = damp_60hz(self.x, self.target_x, 0.22, dt);
+        self.y = damp_60hz(self.y, self.target_y, 0.22, dt);
+    }
+
+    /// Draw the authentic `CursorRoot.gpb` yellow arrow cursor (or vector fallback)
+    /// with its tip anchored at `(self.x, self.y)`.
+    pub fn draw(&self, hud: &mut Hud2D, art: &UiArt, ui_scale: f32) {
+        let bob = (self.phase_t * 5.0).sin() * 1.4 * ui_scale;
+        let cx = self.x;
+        let cy = self.y + bob;
+        if let Some(sp) = art.cursor_arrow {
+            let dw = sp.w as f32 * ui_scale;
+            let dh = sp.h as f32 * ui_scale;
+            // `cursor.png` (32x32) points slightly upper-left with tip around (14, 3).
+            hud.sprite(
+                sp.tex,
+                cx - dw * 0.44,
+                cy - dh * 0.12,
+                dw,
+                dh,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+        } else {
+            // Crisp fallback yellow pointer when running on synthetic test packs.
+            let sz = 18.0 * ui_scale;
+            hud.tri(
+                cx + 2.0,
+                cy + 2.0,
+                cx + sz * 0.65 + 2.0,
+                cy + sz * 1.15 + 2.0,
+                cx - sz * 0.35 + 2.0,
+                cy + sz * 1.05 + 2.0,
+                [0.0, 0.0, 0.0, 0.45],
+            );
+            hud.tri(
+                cx,
+                cy,
+                cx + sz * 0.65,
+                cy + sz * 1.15,
+                cx - sz * 0.35,
+                cy + sz * 1.05,
+                [0.98, 0.78, 0.12, 1.0],
+            );
+        }
+    }
+}
+
+/// Smooth PS2-style black crossfade between menu screens (`~0.22 s`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScreenFade {
+    pub alpha: f32,
+}
+
+#[allow(dead_code)]
+impl ScreenFade {
+    pub fn trigger(&mut self) {
+        self.alpha = 1.0;
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        if self.alpha > 0.0 {
+            self.alpha = (self.alpha - dt * 4.6).max(0.0);
+        }
+    }
+
+    pub fn draw(&self, hud: &mut Hud2D, w: i32, h: i32) {
+        if self.alpha > 0.005 {
+            let ease = self.alpha * self.alpha;
+            hud.rect(0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, ease]);
+        }
+    }
 }
 
 fn find_first_gpb(source: &AssetSource, prefix: &str, suffix: &str) -> Option<Gpb2Archive> {
@@ -1624,6 +1767,23 @@ impl UiArt {
         if let Some(arc) = find_first_gpb(source, "projects/gtmode/", "/TopRoot.gpb") {
             let map_img = arc.decode_world_map(map_w, map_h);
             art.world_map = upload_gpb_img(renderer, map_img, "ui_world_map");
+            art.map_ex = upload_gpb_img(renderer, arc.decode_image("map/ex.png"), "ui_map_ex");
+        }
+        if let Some(arc) = find_first_gpb(source, "projects/cursor/", "/CursorRoot.gpb") {
+            art.cursor_arrow = upload_gpb_img(renderer, arc.decode_image("cursor/cursor.png"), "ui_cursor");
+            art.cursor_wait = upload_gpb_img(renderer, arc.decode_image("cursor/wait.png"), "ui_cursor_wait");
+        }
+        if let Some(arc) = find_first_gpb(source, "projects/gtmode/", "/Template.gpb") {
+            art.cr_coin = upload_gpb_img(renderer, arc.decode_image("common/Cr2.png"), "ui_cr_coin");
+            art.header_bg = upload_gpb_img(renderer, arc.decode_image("common/headerbg2.png"), "ui_header_bg");
+            art.chip_metallic = upload_gpb_img(renderer, arc.decode_image("car/chip_metalic.png"), "ui_chip_met");
+            art.chip_solid = upload_gpb_img(renderer, arc.decode_image("car/chip_solid.png"), "ui_chip_sol");
+            for code in ["AU", "BE", "DE", "ES", "FR", "GB", "IT", "JP", "KR", "NL", "SE", "US"] {
+                let suffix = format!("common/{code}.png");
+                if let Some(sp) = upload_gpb_img(renderer, arc.decode_image(&suffix), "ui_flag") {
+                    art.flags.insert(code.to_string(), sp);
+                }
+            }
         }
         if let Some(arc) = find_first_gpb(source, "projects/gtmode/", "/HomeRoot.gpb") {
             art.home_garage = upload_gpb_img(renderer, arc.decode_image("home/garage.png"), "ui_home_garage");
@@ -1664,8 +1824,19 @@ impl UiArt {
         kill(&mut self.home_status);
         kill(&mut self.home_option);
         kill(&mut self.prize_bar);
+        kill(&mut self.cursor_arrow);
+        kill(&mut self.cursor_wait);
+        kill(&mut self.cr_coin);
+        kill(&mut self.header_bg);
+        kill(&mut self.chip_metallic);
+        kill(&mut self.chip_solid);
+        kill(&mut self.map_ex);
         for slot in &mut self.license_badges {
             kill(slot);
+        }
+        drop(kill);
+        for (_, sp) in self.flags.drain() {
+            renderer.destroy_ui_texture(sp.tex);
         }
     }
 }

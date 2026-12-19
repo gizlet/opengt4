@@ -345,6 +345,38 @@ impl Hud2D {
         self.push_raw(x, y1, u0, v1, tint);
     }
 
+    /// Draw an arbitrary RGBA sprite rotated by `angle_rad` around its center `(cx, cy)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sprite_rotated(
+        &mut self,
+        tex: TextureId,
+        cx: f32,
+        cy: f32,
+        w: f32,
+        h: f32,
+        angle_rad: f32,
+        tint: [f32; 4],
+    ) {
+        if !tex.is_valid() || w <= 0.0 || h <= 0.0 || tint[3] <= 0.001 {
+            return;
+        }
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let (s, c) = angle_rad.sin_cos();
+        let rot = |lx: f32, ly: f32| (cx + lx * c - ly * s, cy + lx * s + ly * c);
+        let (x0, y0) = rot(-hw, -hh);
+        let (x1, y1) = rot(hw, -hh);
+        let (x2, y2) = rot(hw, hh);
+        let (x3, y3) = rot(-hw, hh);
+        self.begin_verts(tex, 6);
+        self.push_raw(x0, y0, 0.0, 0.0, tint);
+        self.push_raw(x1, y1, 1.0, 0.0, tint);
+        self.push_raw(x2, y2, 1.0, 1.0, tint);
+        self.push_raw(x0, y0, 0.0, 0.0, tint);
+        self.push_raw(x2, y2, 1.0, 1.0, tint);
+        self.push_raw(x3, y3, 0.0, 1.0, tint);
+    }
+
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: [f32; 4]) {
         if w <= 0.0 || h <= 0.0 || c[3] <= 0.001 {
             return;
@@ -706,6 +738,29 @@ impl Hud2D {
     pub fn text_right(&mut self, s: &str, rx: f32, y: f32, scale: f32, c: [f32; 4]) {
         let w = self.text_width(s, scale);
         self.text_shadow(s, rx - w, y, scale, c);
+    }
+
+    /// Measure text strictly using the smooth alpha TTF atlas (bypassing dark-outlined `KNJI`).
+    pub fn text_width_ttf(&self, s: &str, scale: f32) -> f32 {
+        self.atlas.measure_text(s, self.map_scale(scale))
+    }
+
+    /// Draw clean unshadowed text via the smooth alpha TTF atlas — ideal for dark ink on
+    /// bright GT4 silver/light-grey surfaces (where black-outlined `KNJI` bitmaps look muddy).
+    pub fn text_plain_ttf(&mut self, s: &str, x: f32, y: f32, scale: f32, c: [f32; 4]) {
+        if !s.is_empty() && c[3] > 0.001 {
+            let _ = self.draw_ttf_run(s, x, y, scale, c);
+        }
+    }
+
+    pub fn text_center_plain_ttf(&mut self, s: &str, cx: f32, y: f32, scale: f32, c: [f32; 4]) {
+        let w = self.text_width_ttf(s, scale);
+        self.text_plain_ttf(s, cx - w * 0.5, y, scale, c);
+    }
+
+    pub fn text_right_plain_ttf(&mut self, s: &str, rx: f32, y: f32, scale: f32, c: [f32; 4]) {
+        let w = self.text_width_ttf(s, scale);
+        self.text_plain_ttf(s, rx - w, y, scale, c);
     }
 
     /// Upload dirty font atlas rows and queued HUD vertices before starting a render pass.

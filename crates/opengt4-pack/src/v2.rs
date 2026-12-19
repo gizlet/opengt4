@@ -287,15 +287,34 @@ pub fn pack_source_v2(
             {
                 copy_paths.push(path)
             }
+            "race_display"
+                if opts.include_ui
+                    && path.starts_with("race_display/gt4/")
+                    && path.ends_with("/display.gpb") =>
+            {
+                copy_paths.push(path)
+            }
             "projects"
-                if ((path.starts_with("projects/arcade/") || path.starts_with("projects/gtmode/"))
+                if ((path.starts_with("projects/arcade/")
+                    || path.starts_with("projects/gtmode/")
+                    || path.starts_with("projects/boot/"))
                     && path.ends_with("/rtext.rt2"))
                     || (opts.include_ui
-                        && ((path.starts_with("projects/arcade/") && path.ends_with("/TopRoot.gpb"))
+                        && (matches!(
+                            path.as_str(),
+                            "projects/cursor/cursor.mproject"
+                                | "projects/boot/boot.mproject"
+                                | "projects/arcade/arcade.mproject"
+                                | "projects/gtmode/gtmode.mproject"
+                        ) || (path.starts_with("projects/cursor/")
+                            && path.ends_with("/CursorRoot.gpb"))
+                            || (path.starts_with("projects/arcade/")
+                                && path.ends_with("/TopRoot.gpb"))
                             || (path.starts_with("projects/boot/")
                                 && path.ends_with("/ExplainRoot.gpb"))
                             || (path.starts_with("projects/gtmode/")
                                 && (path.ends_with("/TopRoot.gpb")
+                                    || path.ends_with("/Template.gpb")
                                     || path.ends_with("/GetCarRoot.gpb")
                                     || path.ends_with("/HomeRoot.gpb"))))) =>
             {

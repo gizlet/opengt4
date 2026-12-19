@@ -21,6 +21,7 @@ use opengt4_formats::math::{dot, length, sub, Aabb, Mat4};
 use opengt4_formats::mdls::{self, CarAsset, CourseAsset, SceneMesh, WheelPlacement};
 use opengt4_formats::math::Mat4 as GfxMat4;
 use opengt4_formats::mot1::parse_gtrc_header;
+use opengt4_formats::mpeg2::PssIntroReader;
 use opengt4_formats::pss::scan_iso_pss_streams;
 use opengt4_formats::runway::{Runway, SurfaceKind};
 use opengt4_formats::specdb::{title_case_code, SpecDatabase};
@@ -48,12 +49,13 @@ use crate::gtmode::{
     license_target_times, CarFilter, CareerRaceKind, GtAction, GtInput, GtLaunchRequest,
     GtModeController, KeyBindings, SC_PAGEDOWN, SC_PAGEUP,
 };
-use crate::gtmode_ui::{draw_gtmode_ui, GtSubPage};
+use crate::gtmode_ui::{draw_gtmode_ui_with_art, GtSubPage};
 use crate::save::SaveData;
 use crate::ui::{
-    draw_bspec_hud, draw_perf_overlay, draw_race_hud, draw_race_hud_ex, draw_replay_hud,
-    draw_showroom_ui, step_render_scale, HudExtras, PerfOverlay, ShowroomUiState, UiLang,
-    PAUSE_ITEM_COUNT, SHOWROOM_ROWS,
+    draw_bspec_hud, draw_intro_screen, draw_perf_overlay, draw_prize_reveal_screen, draw_race_hud,
+    draw_race_hud_ex, draw_replay_hud, draw_showroom_ui, draw_title_screen, step_render_scale,
+    HudExtras, PerfOverlay, PrizeRevealUiState, ShowroomUiState, TitleUiState, UiArt, UiLang,
+    UiSprite, PAUSE_ITEM_COUNT, SHOWROOM_ROWS, TITLE_ITEM_COUNT,
 };
 
 fn main() {
@@ -1180,11 +1182,34 @@ struct ActiveCareerRace {
     settled: bool,
     sim_speed: u8,
     payout_banner: Option<String>,
+    prize_reveal: Option<(String, String)>,
+}
+
+struct IntroState {
+    elapsed: f32,
+    frame_timer: f32,
+    reader: Option<Box<PssIntroReader>>,
+    video_tex: Option<UiSprite>,
+}
+
+struct TitleState {
+    selected: usize,
+    options_open: bool,
+    options_sel: usize,
+}
+
+struct PrizeRevealState {
+    car_id: String,
+    event_name: String,
+    elapsed: f32,
 }
 
 enum Screen {
+    Intro(IntroState),
+    Title(TitleState),
     Showroom,
     GtMode,
+    PrizeReveal(PrizeRevealState),
     Race(Box<RaceSession>, Vec<CarGpuHandle>),
     Replay(Box<ReplayState>),
 }
@@ -1408,6 +1433,8 @@ fn run_game(
     let mut car_filter = CarFilter::All;
     let mut course_filter = CourseCategory::All;
     let mut contour_cache: HashMap<String, Vec<[f32; 2]>> = HashMap::new();
+    let mut ui_art = UiArt::load_from_source(source, &mut renderer, 640, 480);
+    let mut ui_pulse_t = 0.0f32;
     let mut active_career_race: Option<ActiveCareerRace> = None;
     let mut return_to_gtmode = false;
 
@@ -1446,7 +1473,41 @@ fn run_game(
             sess.camera.snap_to(&p_state);
             Screen::Race(Box::new(sess), handles)
         }
-        _ => Screen::Showroom,
+        _ => {
+            if cfg.screenshot.is_none() {
+                let mut reader = source.disc_info().and_then(|d| {
+                    if d.layer1_sectors.is_some() && d.total_sectors > u64::from(d.layer0_sectors) {
+                        PssIntroReader::open_best_intro(&d.path, u64::from(d.layer0_sectors), d.total_sectors)
+                            .map(Box::new)
+                    } else {
+                        None
+                    }
+                });
+                let video_tex = reader.as_mut().and_then(|r| {
+                    let mut chosen = None;
+                    for step in 0..24 {
+                        let f = r.next_iframe(if step == 0 { 2 } else { 0 })?;
+                        let avg: u64 = f.rgba.chunks_exact(16).map(|p| (p[0] as u64 + p[1] as u64 + p[2] as u64) / 3).sum::<u64>()
+                            / (f.rgba.len() / 16).max(1) as u64;
+                        chosen = Some(f);
+                        if avg >= 18 {
+                            break;
+                        }
+                    }
+                    let f = chosen?;
+                    let tex = renderer.create_ui_texture(f.width, f.height, &f.rgba, "pss_intro").ok()?;
+                    Some(UiSprite { tex, w: f.width, h: f.height })
+                });
+                Screen::Intro(IntroState {
+                    elapsed: 0.0,
+                    frame_timer: 0.0,
+                    reader,
+                    video_tex,
+                })
+            } else {
+                Screen::Showroom
+            }
+        }
     };
     let mut player_is_turbo = false;
     let mut bgm_in_race = matches!(screen, Screen::Race(..));
@@ -1467,6 +1528,78 @@ fn run_game(
     if let Some(out) = &cfg.screenshot {
         let aspect = cfg.width as f32 / cfg.height as f32;
         match &screen {
+            Screen::Intro(intro) => {
+                if let Some(h) = sr_handle {
+                    let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
+                    let vf = intro.video_tex;
+                    let el = intro.elapsed;
+                    renderer.render_race_to_ppm(
+                        cfg.width,
+                        cfg.height,
+                        view,
+                        proj,
+                        eye,
+                        &cars,
+                        &[],
+                        true,
+                        out,
+                        |hud| draw_intro_screen(hud, cfg.width, cfg.height, vf, &ui_art, el, zh),
+                    )?;
+                }
+            }
+            Screen::Title(ts) => {
+                if let Some(h) = sr_handle {
+                    let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
+                    let tst = TitleUiState {
+                        zh,
+                        selected: ts.selected,
+                        pulse_t: ui_pulse_t,
+                        disc_serial: &disc_serial,
+                        car_count: catalog.cars.len(),
+                        course_count: catalog.courses.len(),
+                        muted: mixer.muted,
+                        auto_tx,
+                        options_open: ts.options_open,
+                        options_sel: ts.options_sel,
+                    };
+                    renderer.render_race_to_ppm(
+                        cfg.width,
+                        cfg.height,
+                        view,
+                        proj,
+                        eye,
+                        &cars,
+                        &[],
+                        true,
+                        out,
+                        |hud| draw_title_screen(hud, cfg.width, cfg.height, &ui_art, &tst),
+                    )?;
+                }
+            }
+            Screen::PrizeReveal(pr) => {
+                if let Some(h) = sr_handle {
+                    let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
+                    let pst = PrizeRevealUiState {
+                        zh,
+                        car_name: car_display_name(specdb, &pr.car_id, zh, false),
+                        event_name: &pr.event_name,
+                        specs: sr_specs,
+                        pulse_t: ui_pulse_t,
+                    };
+                    renderer.render_race_to_ppm(
+                        cfg.width,
+                        cfg.height,
+                        view,
+                        proj,
+                        eye,
+                        &cars,
+                        &[],
+                        true,
+                        out,
+                        |hud| draw_prize_reveal_screen(hud, cfg.width, cfg.height, &ui_art, &pst),
+                    )?;
+                }
+            }
             Screen::Showroom => {
                 let (view, proj, eye, cars) = showroom_frame_params(sr_handle.unwrap(), sr_car.bounds(), sr_angle, aspect);
                 let cid = &catalog.cars[car_idx];
@@ -1741,13 +1874,135 @@ fn run_game(
 
         let mut transition_to_race = false;
         let mut transition_to_showroom = false;
+        let mut transition_to_title = false;
         let mut transition_to_replay = false;
         let mut transition_to_gtmode = false;
         let mut pending_gt_launch: Option<GtLaunchRequest> = None;
         let mut reload_showroom_car = false;
         let mut eng_audio = EngineAudioState::default();
+        ui_pulse_t += dt;
 
         match &mut screen {
+            Screen::Intro(intro) => {
+                intro.elapsed += dt;
+                intro.frame_timer += dt;
+                let any_skip = confirm || back_pause || nav_left || nav_right || nav_up || nav_down || raw_key_pressed.is_some();
+                if intro.reader.is_some() {
+                    if intro.frame_timer >= 0.45 {
+                        intro.frame_timer = 0.0;
+                        if let Some(r) = intro.reader.as_mut() {
+                            if let Some(f) = r.next_iframe(0) {
+                                if let Some(sp) = intro.video_tex {
+                                    if sp.w == f.width && sp.h == f.height {
+                                        renderer.update_ui_texture(sp.tex, f.width, f.height, &f.rgba);
+                                    } else {
+                                        renderer.destroy_ui_texture(sp.tex);
+                                        intro.video_tex = renderer
+                                            .create_ui_texture(f.width, f.height, &f.rgba, "pss_intro")
+                                            .ok()
+                                            .map(|tex| UiSprite { tex, w: f.width, h: f.height });
+                                    }
+                                } else {
+                                    intro.video_tex = renderer
+                                        .create_ui_texture(f.width, f.height, &f.rgba, "pss_intro")
+                                        .ok()
+                                        .map(|tex| UiSprite { tex, w: f.width, h: f.height });
+                                }
+                            } else {
+                                transition_to_title = true;
+                            }
+                        }
+                    }
+                    if any_skip || intro.elapsed >= 18.0 {
+                        transition_to_title = true;
+                    }
+                } else if any_skip || intro.elapsed >= 2.2 {
+                    transition_to_title = true;
+                }
+                if transition_to_title {
+                    if let Some(sp) = intro.video_tex.take() {
+                        renderer.destroy_ui_texture(sp.tex);
+                    }
+                    if any_skip {
+                        mixer.trigger(SfxEvent::UiConfirm);
+                    }
+                }
+            }
+            Screen::Title(ts) => {
+                sr_angle += dt * 0.36;
+                if ts.options_open {
+                    if nav_up {
+                        ts.options_sel = (ts.options_sel + 3) % 4;
+                        mixer.trigger(SfxEvent::UiMove);
+                    }
+                    if nav_down {
+                        ts.options_sel = (ts.options_sel + 1) % 4;
+                        mixer.trigger(SfxEvent::UiMove);
+                    }
+                    if back_pause {
+                        ts.options_open = false;
+                        mixer.trigger(SfxEvent::UiMove);
+                    } else if confirm || nav_left || nav_right {
+                        match ts.options_sel {
+                            0 => {
+                                lang = if zh { UiLang::En } else { UiLang::Zh };
+                                zh = lang.resolve_zh();
+                                save_data.lang = Some(lang.as_str().to_string());
+                                persist_save(save_writes, &save_data);
+                                mixer.trigger(SfxEvent::UiMove);
+                            }
+                            1 => {
+                                auto_tx = !auto_tx;
+                                save_data.auto_tx = Some(auto_tx);
+                                persist_save(save_writes, &save_data);
+                                mixer.trigger(SfxEvent::UiMove);
+                            }
+                            2 => {
+                                mixer.muted = !mixer.muted;
+                                save_data.muted = Some(mixer.muted);
+                                persist_save(save_writes, &save_data);
+                            }
+                            _ => {
+                                if confirm {
+                                    ts.options_open = false;
+                                    mixer.trigger(SfxEvent::UiMove);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if nav_left || nav_up {
+                        ts.selected = (ts.selected + TITLE_ITEM_COUNT - 1) % TITLE_ITEM_COUNT;
+                        mixer.trigger(SfxEvent::UiMove);
+                    }
+                    if nav_right || nav_down {
+                        ts.selected = (ts.selected + 1) % TITLE_ITEM_COUNT;
+                        mixer.trigger(SfxEvent::UiMove);
+                    }
+                    if confirm {
+                        mixer.trigger(SfxEvent::UiConfirm);
+                        match ts.selected {
+                            0 => transition_to_gtmode = true,
+                            1 => transition_to_showroom = true,
+                            2 => {
+                                ts.options_open = true;
+                                ts.options_sel = 0;
+                            }
+                            _ => running = false,
+                        }
+                    } else if back_pause {
+                        running = false;
+                    }
+                }
+            }
+            Screen::PrizeReveal(pr) => {
+                pr.elapsed += dt;
+                sr_angle += dt * 0.55;
+                if (confirm || back_pause) && pr.elapsed >= 0.45 {
+                    mixer.trigger(SfxEvent::UiConfirm);
+                    transition_to_gtmode = true;
+                }
+            }
             Screen::Showroom => {
                 let spin_kb = (if keys[SCANCODE_E] { 1.0f32 } else { 0.0 })
                     - (if keys[SCANCODE_Q] { 1.0f32 } else { 0.0 });
@@ -1890,7 +2145,8 @@ fn run_game(
                     }
                 }
                 if back_pause {
-                    running = false;
+                    mixer.trigger(SfxEvent::UiMove);
+                    transition_to_title = true;
                 }
             }
             Screen::GtMode => {
@@ -2187,6 +2443,7 @@ fn run_game(
                                                 if pay.bspec_gained > 0.0 { s.push_str(&format!("  +{:.0} B-SPEC", pay.bspec_gained)); }
                                                 if let Some(ref pc) = pay.prize_car_id {
                                                     s.push_str(&format!("  PRIZE: {}", car_display_name(specdb, pc, zh, true)));
+                                                    acr.prize_reveal = Some((pc.clone(), event.display_name(zh)));
                                                 }
                                                 s
                                             }
@@ -2399,7 +2656,13 @@ fn run_game(
             }
         }
 
-        if let Some(req) = pending_gt_launch.take() {
+        if transition_to_title {
+            screen = Screen::Title(TitleState {
+                selected: 0,
+                options_open: false,
+                options_sel: 0,
+            });
+        } else if let Some(req) = pending_gt_launch.take() {
             if let Some(ci) = catalog.cars.iter().position(|c| c == &req.car_id) {
                 if let Some(h) = sr_handle.take() {
                     renderer.remove_car(h);
@@ -2447,6 +2710,7 @@ fn run_game(
                             settled: false,
                             sim_speed: 1,
                             payout_banner: None,
+                            prize_reveal: None,
                         });
                         return_to_gtmode = true;
                         screen = Screen::Race(Box::new(sess), handles);
@@ -2554,13 +2818,32 @@ fn run_game(
                 }));
             }
         } else if transition_to_showroom {
+            let pending_prize = active_career_race.as_mut().and_then(|a| a.prize_reveal.take());
             renderer.clear_course();
             renderer.clear_cars();
             active_career_race = None;
             mixer.set_engine_sound(None);
             player_is_turbo = false;
             win.set_title("opengt4");
-            if return_to_gtmode {
+            if let Some((prize_cid, ev_name)) = pending_prize {
+                return_to_gtmode = false;
+                if let Some(ci) = catalog.cars.iter().position(|id| id == &prize_cid) {
+                    car_idx = ci;
+                    paint_idx = 0;
+                    if let Ok(next) = load_car_any(source, pack_v2, catalog, &catalog.cars[car_idx], 0, cfg.prefer_lod) {
+                        sr_specs = resolve_car_specs(specdb, next.name(), next.bounds(), next.wheels());
+                        sr_car = next;
+                    }
+                }
+                sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
+                sr_angle = std::f32::consts::PI - 0.55;
+                mixer.trigger(SfxEvent::LapChime);
+                screen = Screen::PrizeReveal(PrizeRevealState {
+                    car_id: prize_cid,
+                    event_name: ev_name,
+                    elapsed: 0.0,
+                });
+            } else if return_to_gtmode {
                 return_to_gtmode = false;
                 if let Some(c) = career.active() {
                     if let Some(ci) = catalog.cars.iter().position(|id| id == &c.car_id) {
@@ -2639,6 +2922,51 @@ fn run_game(
         let (dw, dh) = win.drawable_size();
         let aspect = dw as f32 / dh as f32;
         match &screen {
+            Screen::Intro(intro) => {
+                if let Some(h) = sr_handle {
+                    let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
+                    let vf = intro.video_tex;
+                    let el = intro.elapsed;
+                    last_frame_stats = renderer.render_race_frame(dw, dh, view, proj, eye, &cars, &[], true, |hud| {
+                        draw_intro_screen(hud, dw, dh, vf, &ui_art, el, zh);
+                    });
+                }
+            }
+            Screen::Title(ts) => {
+                if let Some(h) = sr_handle {
+                    let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
+                    let tst = TitleUiState {
+                        zh,
+                        selected: ts.selected,
+                        pulse_t: ui_pulse_t,
+                        disc_serial: &disc_serial,
+                        car_count: catalog.cars.len(),
+                        course_count: catalog.courses.len(),
+                        muted: mixer.muted,
+                        auto_tx,
+                        options_open: ts.options_open,
+                        options_sel: ts.options_sel,
+                    };
+                    last_frame_stats = renderer.render_race_frame(dw, dh, view, proj, eye, &cars, &[], true, |hud| {
+                        draw_title_screen(hud, dw, dh, &ui_art, &tst);
+                    });
+                }
+            }
+            Screen::PrizeReveal(pr) => {
+                if let Some(h) = sr_handle {
+                    let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
+                    let pst = PrizeRevealUiState {
+                        zh,
+                        car_name: car_display_name(specdb, &pr.car_id, zh, false),
+                        event_name: &pr.event_name,
+                        specs: sr_specs,
+                        pulse_t: ui_pulse_t,
+                    };
+                    last_frame_stats = renderer.render_race_frame(dw, dh, view, proj, eye, &cars, &[], true, |hud| {
+                        draw_prize_reveal_screen(hud, dw, dh, &ui_art, &pst);
+                    });
+                }
+            }
             Screen::Showroom => {
                 if let Some(h) = sr_handle {
                     let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
@@ -2717,8 +3045,9 @@ fn run_game(
                         zh,
                         &mut label_buf,
                     );
+                    let g_empty = career.garage.is_empty();
                     last_frame_stats = renderer.render_race_frame(dw, dh, view, proj, eye, &cars, &[], true, |hud| {
-                        draw_gtmode_ui(hud, dw, dh, &frame);
+                        draw_gtmode_ui_with_art(hud, dw, dh, &frame, Some(&ui_art), g_empty, ui_pulse_t);
                     });
                 }
             }
@@ -2867,6 +3196,7 @@ fn run_game(
         win.swap();
     }
 
+    ui_art.destroy(&mut renderer);
     input_host.stop_rumble();
     if let Some(dev) = audio_dev {
         win.close_audio_device(dev);
@@ -3103,6 +3433,7 @@ fn run_test_drive(
     let font_cfg = resolve_font_config(cfg.font_path.as_deref());
     let mut renderer = Renderer::new_with_font(gpu, &font_cfg)?;
     load_disc_fonts_from_source(source, &mut renderer);
+    let mut ui_art = UiArt::load_from_source(source, &mut renderer, 640, 480);
     let mut test_mixer = AudioMixer::new();
     load_inst_banks_from_source(source, &mut test_mixer);
     renderer.render_scale = cfg
@@ -3114,7 +3445,7 @@ fn run_test_drive(
     }
     renderer.max_tex_dim = cfg.max_tex_dim;
     println!(
-        "Renderer: backend={} gpu=\"{}\" etc2={} font=\"{}\" disc_race_fnt={} disc_knji={} disc_sfx={} scale={:.2}",
+        "Renderer: backend={} gpu=\"{}\" etc2={} font=\"{}\" disc_race_fnt={} disc_knji={} disc_sfx={} ui_gpb2_art={} scale={:.2}",
         renderer.backend_label(),
         renderer.gpu().caps().renderer_name,
         renderer.gpu().caps().supports_etc2,
@@ -3122,8 +3453,10 @@ fn run_test_drive(
         renderer.hud.has_disc_race_font(),
         renderer.hud.has_disc_knji(),
         test_mixer.has_disc_sfx(),
+        ui_art.has_any(),
         renderer.render_scale
     );
+    ui_art.destroy(&mut renderer);
 
     // 1. Showroom + Pat0 paint swatch check.
     let car0 = load_car_any(source, pack_v2, catalog, &catalog.cars[car_idx], 0, false)?;
@@ -4210,6 +4543,98 @@ fn run_gtmode_shot(
     let mut ctrl = GtModeController::new(&catalog.cars, specdb, &career);
     let mut contour_cache = HashMap::new();
     let tag = if zh { "zh" } else { "en" };
+    let mut ui_art = UiArt::load_from_source(source, &mut renderer, 640, 480);
+    println!("UI gpb2 art loaded: has_any={} title_logo={} world_map={}",
+        ui_art.has_any(), ui_art.title_logo.is_some(), ui_art.world_map.is_some());
+
+    // Capture Phase 3 Intro (PSS frame on ISO, disc splash on pack), Title Hub,
+    // First-Time New-Player Guided World Map, and Prize Car Reveal!
+    {
+        let mut pss_sp = source.disc_info().and_then(|d| {
+            if d.layer1_sectors.is_some() && d.total_sectors > u64::from(d.layer0_sectors) {
+                let mut r = PssIntroReader::open_best_intro(&d.path, u64::from(d.layer0_sectors), d.total_sectors)?;
+                let mut chosen = None;
+                for step in 0..32 {
+                    let f = r.next_iframe(if step == 0 { 4 } else { 1 })?;
+                    let avg: u64 = f.rgba.chunks_exact(16).map(|p| (p[0] as u64 + p[1] as u64 + p[2] as u64) / 3).sum::<u64>()
+                        / (f.rgba.len() / 16).max(1) as u64;
+                    chosen = Some(f);
+                    if avg >= 28 {
+                        break;
+                    }
+                }
+                let f = chosen?;
+                let tex = renderer.create_ui_texture(f.width, f.height, &f.rgba, "pss_shot").ok()?;
+                Some(UiSprite { tex, w: f.width, h: f.height })
+            } else {
+                None
+            }
+        });
+        let out_intro = out_dir.join(format!("00_intro_{w}x{h}_{tag}.ppm"));
+        renderer.render_race_to_ppm(w, h, view, proj, eye, &cars, &[], true, &out_intro, |hud| {
+            draw_intro_screen(hud, w, h, pss_sp, &ui_art, 1.2, zh);
+        })?;
+        println!("Saved {}", out_intro.display());
+        if let Some(sp) = pss_sp.take() {
+            renderer.destroy_ui_texture(sp.tex);
+        }
+
+        let disc_serial = source
+            .disc_info()
+            .and_then(|d| d.boot_serial.clone())
+            .unwrap_or_else(|| "LOCAL-PACK".to_string());
+        let tst = TitleUiState {
+            zh,
+            selected: 0,
+            pulse_t: 0.4,
+            disc_serial: &disc_serial,
+            car_count: catalog.cars.len(),
+            course_count: catalog.courses.len(),
+            muted: false,
+            auto_tx: true,
+            options_open: false,
+            options_sel: 0,
+        };
+        let out_title = out_dir.join(format!("00_title_{w}x{h}_{tag}.ppm"));
+        renderer.render_race_to_ppm(w, h, view, proj, eye, &cars, &[], true, &out_title, |hud| {
+            draw_title_screen(hud, w, h, &ui_art, &tst);
+        })?;
+        println!("Saved {}", out_title.display());
+
+        let new_career = CareerState::default();
+        let mut new_ctrl = GtModeController::new(&catalog.cars, specdb, &new_career);
+        new_ctrl.toast = None;
+        let mut new_buf = String::new();
+        let new_frame = new_ctrl.build_frame(
+            &new_career,
+            &keybinds,
+            &catalog.cars,
+            &catalog.courses,
+            specdb,
+            None,
+            None,
+            zh,
+            &mut new_buf,
+        );
+        let out_new = out_dir.join(format!("00_gt_map_newplayer_{w}x{h}_{tag}.ppm"));
+        renderer.render_race_to_ppm(w, h, view, proj, eye, &cars, &[], true, &out_new, |hud| {
+            draw_gtmode_ui_with_art(hud, w, h, &new_frame, Some(&ui_art), true, 0.4);
+        })?;
+        println!("Saved {}", out_new.display());
+
+        let pst = PrizeRevealUiState {
+            zh,
+            car_name: car_display_name(specdb, &cid, zh, false),
+            event_name: if zh { "星期日杯 — 冠军奖品车" } else { "Sunday Cup — Championship Prize" },
+            specs: sr_specs,
+            pulse_t: 0.4,
+        };
+        let out_prize = out_dir.join(format!("00_prize_reveal_{w}x{h}_{tag}.ppm"));
+        renderer.render_race_to_ppm(w, h, view, proj, eye, &cars, &[], true, &out_prize, |hud| {
+            draw_prize_reveal_screen(hud, w, h, &ui_art, &pst);
+        })?;
+        println!("Saved {}", out_prize.display());
+    }
 
     let pages = [
         ("gt_home", GtSubPage::Home),
@@ -4244,10 +4669,11 @@ fn run_gtmode_shot(
         );
         let out = out_dir.join(format!("{name}_{w}x{h}_{tag}.ppm"));
         renderer.render_race_to_ppm(w, h, view, proj, eye, &cars, &[], true, &out, |hud| {
-            draw_gtmode_ui(hud, w, h, &frame);
+            draw_gtmode_ui_with_art(hud, w, h, &frame, Some(&ui_art), false, 0.4);
         })?;
         println!("Saved {}", out.display());
     }
+    ui_art.destroy(&mut renderer);
 
     // Also capture a B-Spec race frame on the first course (or --course).
     renderer.remove_car(sr_h);

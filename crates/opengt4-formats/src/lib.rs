@@ -7,11 +7,13 @@
 pub mod ads;
 pub mod engn;
 pub mod font;
+pub mod gpb;
 pub mod inst;
 pub mod iso;
 pub mod math;
 pub mod mdls;
 pub mod mot1;
+pub mod mpeg2;
 pub mod pss;
 pub mod rofs;
 pub mod runway;

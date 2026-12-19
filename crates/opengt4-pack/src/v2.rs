@@ -286,8 +286,16 @@ pub fn pack_source_v2(
                 copy_paths.push(path)
             }
             "projects"
-                if (path.starts_with("projects/arcade/") || path.starts_with("projects/gtmode/"))
-                    && path.ends_with("/rtext.rt2") =>
+                if ((path.starts_with("projects/arcade/") || path.starts_with("projects/gtmode/"))
+                    && path.ends_with("/rtext.rt2"))
+                    || (opts.include_ui
+                        && ((path.starts_with("projects/arcade/") && path.ends_with("/TopRoot.gpb"))
+                            || (path.starts_with("projects/boot/")
+                                && path.ends_with("/ExplainRoot.gpb"))
+                            || (path.starts_with("projects/gtmode/")
+                                && (path.ends_with("/TopRoot.gpb")
+                                    || path.ends_with("/GetCarRoot.gpb")
+                                    || path.ends_with("/HomeRoot.gpb"))))) =>
             {
                 copy_paths.push(path)
             }

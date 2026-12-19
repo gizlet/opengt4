@@ -13,12 +13,38 @@ use opengt4_formats::math::{add, cross, normalize, scale_v3, sub, Aabb, Mat4, Ve
 use opengt4_formats::specdb::{self, IdIndexEntry, SpecDbSummary};
 use opengt4_formats::{AssetSource, Result};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BgmKind {
+    Jingle,
+    Menu,
+    Race,
+}
+
+/// Classify a disc `.ads` path into jingle, menu/showroom, or race BGM by filename stem.
+pub fn classify_bgm_path(path: &str) -> BgmKind {
+    let base = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if base.starts_with("demo_") || base.starts_with("gt4jg-") {
+        BgmKind::Jingle
+    } else if base.starts_with("photo_")
+        || base.starts_with("gt4qm")
+        || base.starts_with("gt4jglf")
+        || base.starts_with("str")
+        || base.starts_with("spu_")
+    {
+        BgmKind::Menu
+    } else {
+        BgmKind::Race
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimCatalog {
     pub cars: Vec<String>,
     pub car_lod: Vec<String>,
     pub courses: Vec<String>,
     pub bgm_tracks: Vec<String>,
+    pub menu_bgm_tracks: Vec<String>,
+    pub race_bgm_tracks: Vec<String>,
     pub specdb_dir: Option<String>,
     pub specdb_cars: Vec<IdIndexEntry>,
     pub specdb_courses: Vec<IdIndexEntry>,
@@ -34,7 +60,7 @@ impl SimCatalog {
         let mut car_set = BTreeSet::new();
         let mut car_lod_set = BTreeSet::new();
         let mut course_set = BTreeSet::new();
-        let mut bgm_tracks = Vec::new();
+        let mut bgm_candidates: Vec<(String, u64, BgmKind)> = Vec::new();
 
         for path in source.list_paths() {
             if let Some(rest) = path.strip_prefix("car/menu/") {
@@ -52,11 +78,47 @@ impl SimCatalog {
             } else if path.starts_with("bgm/") && path.ends_with(".ads") {
                 if let Some((sz, _, _)) = source.file_size(path) {
                     if sz >= 128 * 1024 {
-                        bgm_tracks.push(path.clone());
+                        bgm_candidates.push((path.clone(), sz, classify_bgm_path(path)));
                     }
                 }
             }
         }
+
+        // Prefer full-length tracks (>= 1 MiB, non-jingle); gracefully fall back for tiny packs.
+        let has_full = bgm_candidates
+            .iter()
+            .any(|(_, sz, k)| *sz >= 1024 * 1024 && *k != BgmKind::Jingle);
+        let has_non_jingle = bgm_candidates.iter().any(|(_, _, k)| *k != BgmKind::Jingle);
+        let mut menu_bgm_tracks = Vec::new();
+        let mut race_bgm_tracks = Vec::new();
+        for (p, sz, kind) in bgm_candidates {
+            if has_full && (sz < 1024 * 1024 || kind == BgmKind::Jingle) {
+                continue;
+            }
+            if !has_full && has_non_jingle && kind == BgmKind::Jingle {
+                continue;
+            }
+            match kind {
+                BgmKind::Menu => menu_bgm_tracks.push(p),
+                BgmKind::Race | BgmKind::Jingle => race_bgm_tracks.push(p),
+            }
+        }
+        fn rank(p: &str) -> (u8, &str) {
+            let b = p.rsplit('/').next().unwrap_or(p);
+            let prio = if b.starts_with("race_") || b.starts_with("photo_") || b.starts_with("gt4qm") {
+                0
+            } else if b.starts_with("gt4jglf") {
+                1
+            } else {
+                2
+            };
+            (prio, b)
+        }
+        menu_bgm_tracks.sort_by(|a, b| rank(a).cmp(&rank(b)));
+        race_bgm_tracks.sort_by(|a, b| rank(a).cmp(&rank(b)));
+        let mut bgm_tracks = Vec::with_capacity(race_bgm_tracks.len() + menu_bgm_tracks.len());
+        bgm_tracks.extend(race_bgm_tracks.iter().cloned());
+        bgm_tracks.extend(menu_bgm_tracks.iter().cloned());
 
         // If a dataset only contains car/lod (e.g. a lightweight pack), surface those too.
         for id in &car_lod_set {
@@ -74,6 +136,8 @@ impl SimCatalog {
             car_lod: car_lod_set.into_iter().collect(),
             courses: course_set.into_iter().collect(),
             bgm_tracks,
+            menu_bgm_tracks,
+            race_bgm_tracks,
             specdb_dir,
             specdb_cars,
             specdb_courses,
@@ -102,6 +166,17 @@ impl SimCatalog {
             }
         }
         None
+    }
+
+    /// Return the context-appropriate BGM playlist (falling back to all tracks if empty).
+    pub fn bgm_playlist(&self, in_race: bool) -> &[String] {
+        if in_race && !self.race_bgm_tracks.is_empty() {
+            &self.race_bgm_tracks
+        } else if !in_race && !self.menu_bgm_tracks.is_empty() {
+            &self.menu_bgm_tracks
+        } else {
+            &self.bgm_tracks
+        }
     }
 
     pub fn course_path(&self, source: &AssetSource, id: &str) -> Option<String> {
@@ -273,5 +348,21 @@ impl ViewerCamera {
         self.yaw = parts[3].to_radians();
         self.pitch = parts[4].to_radians().clamp(-1.48, 1.48);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_bgm_stems() {
+        assert_eq!(classify_bgm_path("bgm/tw/gt4jg-02.ads"), BgmKind::Jingle);
+        assert_eq!(classify_bgm_path("bgm/tw/demo_j01.ads"), BgmKind::Jingle);
+        assert_eq!(classify_bgm_path("bgm/tw/photo_01.ads"), BgmKind::Menu);
+        assert_eq!(classify_bgm_path("bgm/tw/gt4qm-01.ads"), BgmKind::Menu);
+        assert_eq!(classify_bgm_path("bgm/tw/gt4jglf.ads"), BgmKind::Menu);
+        assert_eq!(classify_bgm_path("bgm/tw/race_00.ads"), BgmKind::Race);
+        assert_eq!(classify_bgm_path("bgm/tw/i_race_j01.ads"), BgmKind::Race);
     }
 }

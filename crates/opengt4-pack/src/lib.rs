@@ -48,6 +48,11 @@ pub struct PackOptions {
     pub format: PackFormat,
     pub mode: PackMode,
     pub include_bgm: bool,
+    /// When `> 0` and `include_bgm` is set, cap bundled `.ads` tracks to a balanced
+    /// menu + race subset of full-length songs (ignoring short jingles).
+    pub bgm_limit: usize,
+    /// Explicit BGM track basenames or VFS paths to include (even in subset mode).
+    pub bgm_tracks: Vec<String>,
     pub include_narration: bool,
     pub include_sound: bool,
     pub include_lod: bool,
@@ -70,6 +75,8 @@ impl Default for PackOptions {
             format: PackFormat::Og4V2,
             mode: PackMode::Standalone,
             include_bgm: false,
+            bgm_limit: 0,
+            bgm_tracks: Vec::new(),
             include_narration: false,
             include_sound: true,
             include_lod: true,
@@ -126,11 +133,23 @@ pub fn pack_source(
         || !course_filter.is_empty();
 
     let all_paths = source.list_paths();
+    let all_refs: Vec<&str> = all_paths.iter().map(String::as_str).collect();
+    let bgm_selected: HashSet<&str> = select_bgm_paths(source, &all_refs, opts).into_iter().collect();
     let mut selected = Vec::new();
     let mut skipped = 0usize;
 
     for path in all_paths {
-        if should_include(path, opts, selective, &car_filter, &course_filter) {
+        let top = path.split('/').next().unwrap_or("");
+        let keep = if matches!(top, "bgm" | "music") {
+            if !opts.bgm_tracks.is_empty() || opts.bgm_limit > 0 {
+                bgm_selected.contains(path.as_str())
+            } else {
+                !selective && opts.include_bgm
+            }
+        } else {
+            should_include(path, opts, selective, &car_filter, &course_filter)
+        };
+        if keep {
             selected.push(path);
         } else {
             skipped += 1;
@@ -197,7 +216,12 @@ fn should_include(
         "sound" => !selective && opts.include_sound,
         "dnas" | "eyetoy" | "printer" => false,
         "specdb" | "rtext" | "text" | "config" | "cameras" => true,
-        "projects" if path.starts_with("projects/arcade/") && path.ends_with("/rtext.rt2") => true,
+        "projects"
+            if (path.starts_with("projects/arcade/") || path.starts_with("projects/gtmode/"))
+                && path.ends_with("/rtext.rt2") =>
+        {
+            true
+        }
         "car" => {
             if let Some(rest) = path.strip_prefix("car/menu/") {
                 if !selective {
@@ -246,6 +270,102 @@ fn should_include(
         | "description" => !selective && opts.include_ui,
         _ => !selective,
     }
+}
+
+/// Select BGM / music paths according to `opts.bgm_tracks`, `opts.include_bgm`, and
+/// `opts.bgm_limit`.
+pub(crate) fn select_bgm_paths<'a>(
+    source: &AssetSource,
+    all_paths: &[&'a str],
+    opts: &PackOptions,
+) -> Vec<&'a str> {
+    if !opts.bgm_tracks.is_empty() {
+        let want: HashSet<String> = opts
+            .bgm_tracks
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return all_paths
+            .iter()
+            .copied()
+            .filter(|p| {
+                let low = p.to_ascii_lowercase();
+                let base = low.rsplit('/').next().unwrap_or(&low);
+                want.contains(&low) || want.contains(base)
+            })
+            .collect();
+    }
+    if !opts.include_bgm {
+        return Vec::new();
+    }
+    if opts.bgm_limit == 0 {
+        return all_paths
+            .iter()
+            .copied()
+            .filter(|p| matches!(p.split('/').next(), Some("bgm" | "music")))
+            .collect();
+    }
+    let mut menu: Vec<(u64, &'a str)> = Vec::new();
+    let mut race: Vec<(u64, &'a str)> = Vec::new();
+    let mut fallback: Vec<(u64, &'a str)> = Vec::new();
+    for &p in all_paths {
+        if !(p.starts_with("bgm/") && p.ends_with(".ads")) {
+            continue;
+        }
+        let Some((sz, _, _)) = source.file_size(p) else { continue };
+        let base = p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase();
+        if base.starts_with("demo_") || base.starts_with("gt4jg-") {
+            continue;
+        }
+        if sz >= 1024 * 1024 {
+            if base.starts_with("photo_")
+                || base.starts_with("gt4qm")
+                || base.starts_with("gt4jglf")
+                || base.starts_with("str")
+                || base.starts_with("spu_")
+            {
+                menu.push((sz, p));
+            } else {
+                race.push((sz, p));
+            }
+        } else if sz >= 128 * 1024 {
+            fallback.push((sz, p));
+        }
+    }
+    // Prefer compact full-length tracks (>= 3 MiB first, then 1..3 MiB) to keep packs lean.
+    fn sort_key<'b>(&(sz, p): &(u64, &'b str)) -> (u8, u64, &'b str) {
+        (u8::from(sz < 3 * 1024 * 1024), sz, p)
+    }
+    menu.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    race.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    fallback.sort_by(|a, b| (std::cmp::Reverse(a.0), a.1).cmp(&(std::cmp::Reverse(b.0), b.1)));
+
+    let limit = opts.bgm_limit;
+    let want_menu = if limit >= 2 { (limit / 3).max(1) } else { 0 };
+    let mut out: Vec<&'a str> = Vec::with_capacity(limit);
+    for &(_, p) in menu.iter().take(want_menu) {
+        out.push(p);
+    }
+    for &(_, p) in race.iter() {
+        if out.len() >= limit {
+            break;
+        }
+        out.push(p);
+    }
+    for &(_, p) in menu.iter().skip(want_menu) {
+        if out.len() >= limit {
+            break;
+        }
+        out.push(p);
+    }
+    for &(_, p) in fallback.iter() {
+        if out.len() >= limit {
+            break;
+        }
+        out.push(p);
+    }
+    out
 }
 
 pub(crate) fn json_escape(s: &str) -> String {

@@ -6,8 +6,8 @@
 mod generated;
 
 pub use generated::{
-    BLIT, HUD, MESH, MESH_COURSE, MESH_COURSE_BLEND, MESH_COURSE_BLEND_WRAP, MESH_COURSE_WRAP,
-    MESH_CUTOUT, MESH_CUTOUT_WRAP, MESH_WRAP, SKY,
+    BLIT, HUD, MESH, MESH_CAR_CUTOUT, MESH_CAR_CUTOUT_WRAP, MESH_COURSE, MESH_COURSE_BLEND,
+    MESH_COURSE_BLEND_WRAP, MESH_COURSE_WRAP, MESH_CUTOUT, MESH_CUTOUT_WRAP, MESH_WRAP, SKY,
 };
 
 #[derive(Clone, Copy)]
@@ -39,7 +39,7 @@ pub struct SkyUniforms {
     pub sun: [f32; 4],       // xyz = world sun_dir, w = sun_intensity
     pub cam_right: [f32; 4], // xyz = right * tan(fov_x / 2)
     pub cam_up: [f32; 4],    // xyz = up * tan(fov_y / 2)
-    pub cam_fwd: [f32; 4],   // xyz = unit forward
+    pub cam_fwd: [f32; 4],   // xyz = unit forward, w = 1.0 on GLES/handheld (lightweight sky)
 }
 
 #[derive(Clone, Copy)]

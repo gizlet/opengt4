@@ -7,7 +7,7 @@ struct SkyUniforms {
     sun: vec4<f32>,       // xyz = world sun_dir, w = sun_intensity
     cam_right: vec4<f32>, // xyz = right * tan(fov_x / 2)
     cam_up: vec4<f32>,    // xyz = up * tan(fov_y / 2)
-    cam_fwd: vec4<f32>,   // xyz = unit forward
+    cam_fwd: vec4<f32>,   // xyz = unit forward, w = 1.0 on GLES/handheld (lightweight sky)
 };
 
 @group(0) @binding(0) var<uniform> sky: SkyUniforms;
@@ -101,8 +101,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (cloud_amt > 0.01 && rd.y > 0.02 && mode != 2) {
         let cp = rd.xz * (2.6 / (rd.y + 0.22)) + vec2<f32>(4.2, -1.7);
         let n1 = cloud_noise(cp * 0.85);
-        let n2 = cloud_noise(cp * 1.95 + vec2<f32>(n1 * 0.9, -0.6));
-        let fbm = n1 * 0.65 + n2 * 0.35;
+        var fbm = n1;
+        if (sky.cam_fwd.w < 0.5) {
+            let n2 = cloud_noise(cp * 1.95 + vec2<f32>(n1 * 0.9, -0.6));
+            fbm = n1 * 0.65 + n2 * 0.35;
+        }
         let lo_th = select(0.54, 0.36, mode == 3);
         let hi_th = select(0.84, 0.76, mode == 3);
         let mask = smoothstep(lo_th, hi_th, fbm) * smoothstep(0.02, 0.22, rd.y) * cloud_amt;
@@ -119,7 +122,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (mode == 2) {
         let city = 1.0 - clamp(elev * 6.5, 0.0, 1.0);
         col = col + vec3<f32>(0.14, 0.09, 0.05) * (city * city);
-        if (rd.y > 0.14) {
+        if (rd.y > select(0.14, 0.26, sky.cam_fwd.w > 0.5)) {
             let sp = rd.xz * (55.0 / (rd.y + 0.45));
             let cell = floor(sp);
             let f = fract(sp) - vec2<f32>(0.5);

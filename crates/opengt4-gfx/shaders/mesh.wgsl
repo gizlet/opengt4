@@ -1,5 +1,7 @@
 // Fast 32 B-vertex mesh shader (cars, wheels, showroom, batched quads) using implicit-LOD
 // `textureSample` and per-vertex specular factor in `normal.w`.
+// NO `discard` here so Mali/PowerVR GPUs keep hardware Early-Z / HSR enabled for opaque
+// geometry; alpha-tested car parts (grilles, badges) use `mesh_car_cutout.wgsl`.
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -86,9 +88,6 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     var base = vec3<f32>(0.80, 0.82, 0.86);
     var out_alpha = 1.0;
     if (mode == 0) {
-        if (alpha_mode == 1 && use_tex && tex.a < 0.20) {
-            discard;
-        }
         base = in.color.rgb * draw.diffuse.rgb;
         if (use_tex) {
             base = base * tex.rgb;

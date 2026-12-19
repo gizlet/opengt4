@@ -119,6 +119,8 @@ PACK OPTIONS:
   --no-qem-lod              Disable QEM-decimated distant-car LOD1 in v2
   --course-lod <0.20..1.0>  Course QEM retention ratio in v2 (default: 0.35)
   --include-bgm             Include bgm/ and music/ audio
+  --bgm-limit <N>           Cap packed .ads BGM to N balanced full-length tracks
+  --bgm <NAME>              Include a specific BGM filename or VFS path (repeatable)
   --include-narration       Include narration/ audio (v1)
   --no-sound                Exclude sound/ SFX (v1)
   --no-lod                  Exclude car/lod/ (v1)
@@ -204,6 +206,19 @@ fn run_pack(args: &[String]) -> Result<(), String> {
                     .clamp(0.20, 1.0);
             }
             "--include-bgm" => opts.include_bgm = true,
+            "--bgm-limit" => {
+                i += 1;
+                opts.bgm_limit = args
+                    .get(i)
+                    .ok_or("--bgm-limit requires a number")?
+                    .parse()
+                    .map_err(|_| "invalid --bgm-limit")?;
+                opts.include_bgm = true;
+            }
+            "--bgm" => {
+                i += 1;
+                opts.bgm_tracks.push(args.get(i).ok_or("--bgm requires a filename")?.clone());
+            }
             "--include-narration" => opts.include_narration = true,
             "--no-sound" => opts.include_sound = false,
             "--no-lod" => opts.include_lod = false,
@@ -1003,20 +1018,22 @@ fn build_race_session(
 
 fn load_bgm_track(
     source: &AssetSource,
-    catalog: &SimCatalog,
+    playlist: &[String],
     idx: usize,
     mixer: &mut AudioMixer,
 ) -> Option<String> {
-    if catalog.bgm_tracks.is_empty() {
+    if playlist.is_empty() {
         return None;
     }
-    let path = &catalog.bgm_tracks[idx % catalog.bgm_tracks.len()];
-    // Decode up to 120s of the PS2 `.ads` track to keep RAM/startup snappy.
-    if let Ok(bytes) = source.read_file(path) {
-        if let Ok(stream) = ads::AdsStream::from_bytes(bytes, true) {
-            let label = path.rsplit('/').next().unwrap_or(path).to_string();
-            mixer.set_bgm_stream(Some(stream));
-            return Some(label);
+    let looping = playlist.len() <= 1;
+    for attempt in 0..playlist.len().min(4) {
+        let path = &playlist[(idx + attempt) % playlist.len()];
+        if let Ok(bytes) = source.read_file(path) {
+            if let Ok(stream) = ads::AdsStream::from_bytes(bytes, looping) {
+                let label = path.rsplit('/').next().unwrap_or(path).to_string();
+                mixer.set_bgm_stream_fade(Some(stream), 0.6);
+                return Some(label);
+            }
         }
     }
     None
@@ -1131,11 +1148,9 @@ fn run_game(
     let mut mixer = AudioMixer::new();
     mixer.muted = cfg.no_audio || !audio_ok || save_data.muted.unwrap_or(false);
     mixer.bgm_enabled = !cfg.no_bgm;
-    let mut bgm_idx = 0usize;
-    let mut bgm_label = None;
-    if audio_ok && !cfg.no_bgm && !catalog.bgm_tracks.is_empty() {
-        bgm_label = load_bgm_track(source, catalog, bgm_idx, &mut mixer);
-    }
+    let mut bgm_menu_idx = 0usize;
+    let mut bgm_race_idx = 0usize;
+    let mut bgm_label: Option<String> = None;
 
     let font_cfg = FontConfig {
         explicit_path: cfg.font_path.clone(),
@@ -1203,6 +1218,13 @@ fn run_game(
         }
         _ => Screen::Showroom,
     };
+    let mut bgm_in_race = matches!(screen, Screen::Race(..));
+    if audio_ok && !cfg.no_bgm {
+        let pl = catalog.bgm_playlist(bgm_in_race);
+        if !pl.is_empty() {
+            bgm_label = load_bgm_track(source, pl, 0, &mut mixer);
+        }
+    }
 
     if let Some(out) = &cfg.screenshot {
         let aspect = cfg.width as f32 / cfg.height as f32;
@@ -1411,8 +1433,12 @@ fn run_game(
             persist_save(save_writes, &save_data);
         }
         if next_bgm && audio_ok && !catalog.bgm_tracks.is_empty() {
-            bgm_idx = (bgm_idx + 1) % catalog.bgm_tracks.len();
-            bgm_label = load_bgm_track(source, catalog, bgm_idx, &mut mixer);
+            let in_race = matches!(screen, Screen::Race(..));
+            let ctx_pl = catalog.bgm_playlist(in_race);
+            let pl = if ctx_pl.len() > 1 { ctx_pl } else { &catalog.bgm_tracks };
+            let slot = if in_race { &mut bgm_race_idx } else { &mut bgm_menu_idx };
+            *slot = (*slot + 1) % pl.len();
+            bgm_label = load_bgm_track(source, pl, *slot, &mut mixer);
             mixer.bgm_enabled = true;
         }
 
@@ -1602,9 +1628,15 @@ fn run_game(
                                 }
                                 8 => {
                                     if audio_ok && !catalog.bgm_tracks.is_empty() {
-                                        bgm_idx = (bgm_idx + 1) % catalog.bgm_tracks.len();
+                                        let ctx_pl = catalog.bgm_playlist(true);
+                                        let pl = if ctx_pl.len() > 1 {
+                                            ctx_pl
+                                        } else {
+                                            &catalog.bgm_tracks
+                                        };
+                                        bgm_race_idx = (bgm_race_idx + 1) % pl.len();
                                         bgm_label =
-                                            load_bgm_track(source, catalog, bgm_idx, &mut mixer);
+                                            load_bgm_track(source, pl, bgm_race_idx, &mut mixer);
                                     }
                                 }
                                 9 => transition_to_showroom = true,
@@ -1802,6 +1834,28 @@ fn run_game(
             sr_handle = Some(sr_car.upload(&mut renderer, pack_v2));
             win.set_title("opengt4");
             screen = Screen::Showroom;
+        }
+
+        // Switch BGM playlist on Showroom <-> Race transitions and auto-advance finished tracks.
+        if audio_ok && mixer.bgm_enabled && !catalog.bgm_tracks.is_empty() {
+            let now_race = matches!(screen, Screen::Race(..));
+            let has_distinct =
+                !catalog.menu_bgm_tracks.is_empty() && !catalog.race_bgm_tracks.is_empty();
+            if now_race != bgm_in_race {
+                bgm_in_race = now_race;
+                if has_distinct {
+                    let pl = catalog.bgm_playlist(now_race);
+                    let slot = if now_race { &mut bgm_race_idx } else { &mut bgm_menu_idx };
+                    bgm_label = load_bgm_track(source, pl, *slot, &mut mixer);
+                }
+            } else if mixer.is_bgm_finished() {
+                let pl = catalog.bgm_playlist(now_race);
+                if !pl.is_empty() {
+                    let slot = if now_race { &mut bgm_race_idx } else { &mut bgm_menu_idx };
+                    *slot = (*slot + 1) % pl.len();
+                    bgm_label = load_bgm_track(source, pl, *slot, &mut mixer);
+                }
+            }
         }
 
         // Pump SDL2 software audio queue (keep ~90 ms buffered to avoid handheld underruns).
@@ -2393,8 +2447,8 @@ fn run_test_drive(
         |hud| draw_race_hud(hud, w, h, &sess, 0, false, None, cur_scale, zh),
     )?;
 
-    // Also verify decoding a real `.ads` BGM file if available.
-    if let Some(first_bgm) = catalog.bgm_tracks.first() {
+    // Also verify decoding a real `.ads` race BGM file if available.
+    if let Some(first_bgm) = catalog.bgm_playlist(true).first() {
         let bytes = source.read_file(first_bgm).map_err(|e| e.to_string())?;
         let raw_kib = bytes.len() / 1024;
         let mut stream = ads::AdsStream::from_bytes(bytes, true).map_err(|e| e.to_string())?;
@@ -2904,11 +2958,13 @@ fn print_info(source: &AssetSource, catalog: &SimCatalog, specdb: Option<&SpecDa
         );
     }
     println!(
-        "Catalog: {} car models ({} lod), {} courses, {} BGM tracks",
+        "Catalog: {} car models ({} lod), {} courses, {} BGM tracks ({} race / {} menu)",
         catalog.cars.len(),
         catalog.car_lod.len(),
         catalog.courses.len(),
-        catalog.bgm_tracks.len()
+        catalog.bgm_tracks.len(),
+        catalog.race_bgm_tracks.len(),
+        catalog.menu_bgm_tracks.len()
     );
     if let Some(dir) = &catalog.specdb_dir {
         println!(

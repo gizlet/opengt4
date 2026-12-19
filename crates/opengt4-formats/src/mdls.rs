@@ -1,6 +1,8 @@
 //! `MDLS` (ModelSet2) geometry + PS2 `VIF` packet unpacker, plus `CAR4` and
 //! course (`crs/*`) container loaders.
 
+use std::collections::HashSet;
+
 use crate::math::{cross, normalize, sub, Aabb, Mat4, Vec2, Vec3, Vec4};
 use crate::runway::Runway;
 use crate::tex1::{self, TextureSet};
@@ -1067,6 +1069,36 @@ pub fn parse_car4(name: &str, data: &[u8], include_all_parts: bool) -> Result<Sc
     })
 }
 
+/// Remove giant dead-flat `0x4020` planar reflection/stencil sheets (e.g. a 4 km `y = 0`
+/// mask not referenced by any `ModelNode`) that otherwise z-fight/occlude low road sections.
+fn strip_unreferenced_flat_stencils(ms: &mut ModelSet) {
+    let mut referenced = HashSet::new();
+    for m in &ms.models {
+        for d in &m.draws {
+            referenced.insert(d.shape_index);
+        }
+    }
+    let before = ms.shapes.len();
+    ms.shapes.retain(|s| {
+        if s.format != 0x4020 || referenced.contains(&s.source_index) {
+            return true;
+        }
+        let sz = s.bounds.size();
+        !(sz[1] < 0.01 && sz[0].max(sz[2]) > 800.0)
+    });
+    if ms.shapes.len() != before {
+        let mut b = Aabb::EMPTY;
+        for s in &ms.shapes {
+            if s.bounds.is_valid() {
+                b.merge(s.bounds);
+            }
+        }
+        if b.is_valid() {
+            ms.bounds = b;
+        }
+    }
+}
+
 /// Parse a course container into primary world + props + sky/horizon `MDLS` plus `RNW4` runway.
 pub fn parse_course_asset(name: &str, data: &[u8]) -> Result<CourseAsset> {
     if data.len() < 0x100 {
@@ -1080,7 +1112,8 @@ pub fn parse_course_asset(name: &str, data: &[u8]) -> Result<CourseAsset> {
     // mirror/env-map reflection copies of the same track that would overlap the road.)
     let off1 = r_u32(data, 4) as usize;
     if off1 >= 0x100 && off1 + 0x50 <= data.len() && &data[off1..off1 + 4] == MDLS_MAGIC {
-        if let Ok(ms) = parse_mdls(&data[off1..], true) {
+        if let Ok(mut ms) = parse_mdls(&data[off1..], true) {
+            strip_unreferenced_flat_stencils(&mut ms);
             bounds.merge(ms.bounds);
             world_sets.push(ms);
         }
@@ -2114,5 +2147,35 @@ mod tests {
         assert!((p[0] + 0.1).abs() < 1e-4 && (p[1] - 0.5).abs() < 1e-4 && (p[2] - 2.0).abs() < 1e-4);
         assert!(!draws[2].blend && draws[2].cull_flip);
         assert!(!draws[3].cull_flip);
+    }
+
+    #[test]
+    fn strips_only_unreferenced_giant_flat_0x4020_stencil() {
+        let make_shape = |idx: usize, fmt: u16, min: Vec3, max: Vec3| Shape {
+            source_index: idx,
+            format: fmt,
+            pos_scale: 1.0,
+            vm_blend: false,
+            packets: Vec::new(),
+            bounds: Aabb { min, max },
+        };
+        let mut ms = ModelSet {
+            models: vec![ModelNode {
+                sphere: [0.0; 4],
+                draws: vec![DrawCall { shape_index: 1, texset_index: 0 }],
+            }],
+            shapes: vec![
+                make_shape(0, 0x4020, [-2000.0, 0.0, -1500.0], [2000.0, 0.0, 1500.0]),
+                make_shape(1, 0x4020, [-2000.0, 0.0, -1500.0], [2000.0, 0.0, 1500.0]),
+                make_shape(2, 0x4020, [-5.0, 0.0, -5.0], [5.0, 8.0, 5.0]),
+                make_shape(3, 0x4000, [-2000.0, 0.0, -1500.0], [2000.0, 0.0, 1500.0]),
+            ],
+            materials: Vec::new(),
+            texture_sets: Vec::new(),
+            bounds: Aabb::EMPTY,
+        };
+        strip_unreferenced_flat_stencils(&mut ms);
+        let kept: Vec<usize> = ms.shapes.iter().map(|s| s.source_index).collect();
+        assert_eq!(kept, vec![1, 2, 3]);
     }
 }

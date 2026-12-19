@@ -524,7 +524,7 @@ pub fn draw_race_hud_ex(
     let p = race.player();
     let st = p.state;
 
-    // Subtle rain streaks on wet circuits (drawn behind HUD cards).
+    // Subtle rain streaks on wet circuits / drifting snowflakes on snow rally circuits.
     if race.runway.condition == TrackCondition::Wet && race.phase != RacePhase::Paused {
         let spd = st.speed_mps.clamp(0.0, 75.0);
         let t = race.race_clock;
@@ -535,6 +535,18 @@ pub fn draw_race_hud_ex(
             let len = (18.0 + spd * 0.25 + (k % 3) as f32 * 8.0) * s;
             let dx = -len * (0.14 + (k % 4) as f32 * 0.03);
             hud.line(sx, sy, sx + dx, sy + len, 1.2 * s, [0.78, 0.86, 0.96, 0.20]);
+        }
+    } else if race.runway.condition == TrackCondition::Snow && race.phase != RacePhase::Paused {
+        let spd = st.speed_mps.clamp(0.0, 55.0);
+        let t = race.race_clock;
+        for k in 0..42u32 {
+            let kf = k as f32;
+            let layer = (k % 3) as f32;
+            let sway = (t * (1.2 + layer * 0.5) + kf * 0.7).sin() * (14.0 + layer * 8.0);
+            let sx = ((kf * 173.1 + sway - t * (32.0 + spd * 2.2)).rem_euclid(fw + 30.0)) - 15.0;
+            let sy = ((kf * 97.7 + t * (120.0 + layer * 75.0 + spd * 4.0)).rem_euclid(fh + 30.0)) - 15.0;
+            let rad = (1.6 + layer * 1.05) * s;
+            hud.circle(sx, sy, rad, 8, [0.95, 0.98, 1.0, 0.36 + layer * 0.14]);
         }
     }
 
@@ -947,29 +959,49 @@ pub fn draw_race_hud_ex(
         hud.text_center(&hint_fit, fw * 0.5, fh - 16.0 * s, 1.12 * s, [0.80, 0.86, 0.94, 0.80]);
     }
 
-    // Center: countdown lights / GO! / lap banner / wrong way.
-    if race.phase == RacePhase::Countdown {
+    // Center: 5-light motorsport starting gantry / GO! green flash / lap banner / wrong way.
+    let go_gantry_flash = race.phase == RacePhase::Racing
+        && race.banner_text == "GO!"
+        && race.banner_timer > 0.75;
+    if race.phase == RacePhase::Countdown || go_gantry_flash {
         let ci = race.countdown.ceil() as i32;
         let lx = fw * 0.5;
-        let ly = fh * 0.26;
-        hud.rect(lx - 96.0 * s, ly - 32.0 * s, 192.0 * s, 64.0 * s, [0.05, 0.05, 0.07, 0.84]);
-        hud.rect_outline(lx - 96.0 * s, ly - 32.0 * s, 192.0 * s, 64.0 * s, 1.6 * s, [0.74, 0.76, 0.80, 0.72]);
-        for i in 0..3 {
-            let lcx = lx + (i as f32 - 1.0) * 56.0 * s;
-            let lit = (3 - i) >= ci;
-            if lit {
-                hud.circle(lcx, ly, 26.0 * s, 24, [1.0, 0.14, 0.10, 0.30]);
-                hud.circle(lcx, ly, 18.0 * s, 24, [1.0, 0.20, 0.16, 1.0]);
-                hud.circle(lcx - 4.0 * s, ly - 5.0 * s, 5.5 * s, 12, [1.0, 0.76, 0.68, 0.72]);
+        let ly = fh * 0.23;
+        let gw = 264.0 * s;
+        let gh = 58.0 * s;
+        // Overhead gantry suspension struts + brushed aluminum housing.
+        hud.rect(lx - gw * 0.36, 0.0, 5.0 * s, ly - gh * 0.5, [0.16, 0.18, 0.22, 0.82]);
+        hud.rect(lx + gw * 0.36 - 5.0 * s, 0.0, 5.0 * s, ly - gh * 0.5, [0.16, 0.18, 0.22, 0.82]);
+        hud.rect(lx - gw * 0.5, ly - gh * 0.5, gw, gh, [0.05, 0.06, 0.08, 0.90]);
+        hud.rect(lx - gw * 0.5, ly - gh * 0.5, gw, 5.0 * s, [0.34, 0.38, 0.44, 0.85]);
+        hud.rect_outline(lx - gw * 0.5, ly - gh * 0.5, gw, gh, 1.6 * s, [0.74, 0.78, 0.84, 0.76]);
+        // 5 sequential halogen lamps lighting across 3.6s -> 0.0s, flashing emerald GREEN on GO!
+        let elapsed_cd = (opengt4_sim::race::COUNTDOWN_TOTAL_SECS - race.countdown).max(0.0);
+        let lit_count = if go_gantry_flash {
+            5
+        } else {
+            ((elapsed_cd / (opengt4_sim::race::COUNTDOWN_TOTAL_SECS * 0.86)) * 5.0).ceil() as i32
+        };
+        for i in 0..5i32 {
+            let lcx = lx + (i as f32 - 2.0) * 48.0 * s;
+            hud.circle(lcx, ly, 19.0 * s, 20, [0.12, 0.13, 0.16, 0.95]);
+            if go_gantry_flash {
+                hud.circle(lcx, ly, 26.0 * s, 22, [0.18, 1.0, 0.44, 0.34]);
+                hud.circle(lcx, ly, 16.0 * s, 22, [0.22, 0.98, 0.46, 1.0]);
+                hud.circle(lcx - 3.5 * s, ly - 4.5 * s, 4.8 * s, 12, [0.80, 1.0, 0.86, 0.82]);
+            } else if i < lit_count {
+                hud.circle(lcx, ly, 25.0 * s, 22, [1.0, 0.14, 0.10, 0.32]);
+                hud.circle(lcx, ly, 16.0 * s, 22, [1.0, 0.20, 0.15, 1.0]);
+                hud.circle(lcx - 3.5 * s, ly - 4.5 * s, 4.8 * s, 12, [1.0, 0.78, 0.70, 0.78]);
             } else {
-                hud.circle(lcx, ly, 18.0 * s, 24, [0.16, 0.10, 0.10, 0.92]);
+                hud.circle(lcx, ly, 15.5 * s, 20, [0.16, 0.10, 0.10, 0.92]);
             }
         }
-        if (1..=3).contains(&ci) {
-            hud.race_num_center(5, &ci.to_string(), lx, ly + 42.0 * s, 68.0 * s, [1.0, 0.96, 0.86, 1.0]);
+        if race.phase == RacePhase::Countdown && (1..=3).contains(&ci) {
+            hud.race_num_center(5, &ci.to_string(), lx, ly + 40.0 * s, 66.0 * s, [1.0, 0.96, 0.86, 1.0]);
         }
         // Broadcast Starting Grid card during the pre-race grid flyover.
-        if race.countdown > 0.55 {
+        if race.phase == RacePhase::Countdown && race.countdown > 0.55 {
             let gw = (290.0 * s).min(fw * 0.48);
             let gh = 68.0 * s;
             let gx = 18.0 * s;

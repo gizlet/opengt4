@@ -431,21 +431,57 @@ pub fn draw_authentic_gauge_cluster(
         if shift_flash { [1.0, 0.98, 0.86, 1.0] } else { [1.0, 0.22, 0.16, 1.0] },
     );
 
-    // Twin vertical Brake (left red) & Throttle (right bright cyan-white) bars inside `pedals.png`.
+    // Twin vertical Brake (left red) & Throttle (right bright cyan-white) bars inside `pedals.png`
+    // using disc `pedal_bar` texture when available for authentic shaded gradients.
     let pd_w = 24.0 * ui_s;
     let pd_h = 56.0 * ui_s;
     let pd_x = cx - pd_w * 0.5;
     let pd_y = by + 39.0 * ui_s;
     let bar_h = pd_h - 8.0 * ui_s;
-    let brk_fill = if st.braking { bar_h * 0.94 } else { 0.0 };
-    let thr_fill = bar_h * st.throttle_applied.clamp(0.0, 1.0);
-    hud.rect(pd_x + 3.0 * ui_s, pd_y + 4.0 * ui_s + (bar_h - brk_fill), 7.0 * ui_s, brk_fill, [0.98, 0.20, 0.16, 0.96]);
-    hud.rect(pd_x + 14.0 * ui_s, pd_y + 4.0 * ui_s + (bar_h - thr_fill), 7.0 * ui_s, thr_fill, [0.78, 0.94, 1.0, 0.96]);
+    let brk_frac = st.brake_applied.clamp(0.0, 1.0);
+    let thr_frac = st.throttle_applied.clamp(0.0, 1.0);
+    let brk_fill = bar_h * brk_frac;
+    let thr_fill = bar_h * thr_frac;
+    if let Some(pb) = art.pedal_bar {
+        if brk_frac > 0.01 {
+            let v0 = 1.0 - brk_frac;
+            hud.sprite(
+                pb.tex,
+                pd_x + 3.0 * ui_s,
+                pd_y + 4.0 * ui_s + (bar_h - brk_fill),
+                7.0 * ui_s,
+                brk_fill,
+                0.0,
+                v0,
+                1.0,
+                1.0,
+                [1.0, 0.24, 0.18, 0.98],
+            );
+        }
+        if thr_frac > 0.01 {
+            let v0 = 1.0 - thr_frac;
+            hud.sprite(
+                pb.tex,
+                pd_x + 14.0 * ui_s,
+                pd_y + 4.0 * ui_s + (bar_h - thr_fill),
+                7.0 * ui_s,
+                thr_fill,
+                0.0,
+                v0,
+                1.0,
+                1.0,
+                [0.78, 0.96, 1.0, 0.98],
+            );
+        }
+    } else {
+        hud.rect(pd_x + 3.0 * ui_s, pd_y + 4.0 * ui_s + (bar_h - brk_fill), 7.0 * ui_s, brk_fill, [0.98, 0.20, 0.16, 0.96]);
+        hud.rect(pd_x + 14.0 * ui_s, pd_y + 4.0 * ui_s + (bar_h - thr_fill), 7.0 * ui_s, thr_fill, [0.78, 0.94, 1.0, 0.96]);
+    }
     if let Some(pd) = art.pedals {
         hud.sprite(pd.tex, pd_x, pd_y, pd_w, pd_h, 0.0, 0.0, 1.0, 1.0, [1.0, 1.0, 1.0, 0.92]);
     }
 
-    // Subtle dashboard warning lamps flanking center bridge (`sign_asm`, `sign_brake`).
+    // Subtle dashboard warning lamps flanking center bridge (`sign_asm`, `sign_brake`, `sign_oil`).
     let lamp_sz = 15.0 * ui_s;
     if let Some(asm) = art.sign_asm {
         let col = if st.tcs_active {
@@ -466,6 +502,40 @@ pub fn draw_authentic_gauge_cluster(
             [0.35, 0.35, 0.38, 0.14]
         };
         hud.sprite(brk.tex, gb_x + gb_w + 3.0 * ui_s, gb_y + 2.0 * ui_s, lamp_sz, lamp_sz, 0.0, 0.0, 1.0, 1.0, col);
+    }
+    if let Some(oil) = art.sign_oil {
+        let hot = st.rpm > p.specs.redline_rpm * 0.98 || st.fuel < 0.08;
+        let col = if hot {
+            [1.0, 0.62, 0.14, 0.92]
+        } else {
+            [0.55, 0.60, 0.68, 0.22]
+        };
+        hud.sprite(oil.tex, cx - lamp_sz * 0.5, by - lamp_sz + 2.0 * ui_s, lamp_sz, lamp_sz * 0.85, 0.0, 0.0, 1.0, 1.0, col);
+    }
+
+    // Authentic GT4 Bumper-cam horizontal shift-bar tachometer (`rev_bar.png`) above twin pods.
+    if race.camera.mode == opengt4_sim::race::RaceCameraMode::Bumper {
+        let rb_w = 240.0 * ui_s;
+        let rb_h = 11.0 * ui_s;
+        let rb_x = (fw - rb_w) * 0.5;
+        let rb_y = by - rb_h - 8.0 * ui_s;
+        let rpm_frac = ((st.rpm - p.specs.idle_rpm) / (max_rpm - p.specs.idle_rpm).max(1000.0)).clamp(0.0, 1.0);
+        let red_frac = ((p.specs.redline_rpm - p.specs.idle_rpm) / (max_rpm - p.specs.idle_rpm).max(1000.0)).clamp(0.65, 0.96);
+        hud.rect(rb_x, rb_y, rb_w, rb_h, [0.05, 0.06, 0.09, 0.82]);
+        let fill_col = if rpm_frac >= red_frac {
+            [1.0, 0.22, 0.14, 0.98]
+        } else if rpm_frac >= red_frac - 0.14 {
+            [1.0, 0.78, 0.18, 0.96]
+        } else {
+            [0.24, 0.78, 1.0, 0.96]
+        };
+        if let Some(rb) = art.rev_bar {
+            hud.sprite(rb.tex, rb_x, rb_y, rb_w * rpm_frac, rb_h, 0.0, 0.0, rpm_frac, 1.0, fill_col);
+        } else {
+            hud.rect(rb_x + 1.0, rb_y + 1.0, (rb_w - 2.0) * rpm_frac, rb_h - 2.0, fill_col);
+        }
+        hud.rect(rb_x + rb_w * red_frac, rb_y, 2.0 * ui_s, rb_h, [1.0, 0.24, 0.18, 0.92]);
+        hud.rect_outline(rb_x, rb_y, rb_w, rb_h, 1.0, [0.76, 0.80, 0.88, 0.72]);
     }
 
     // 5. Left Flank: Curved Fuel Arc (`fuel_a0/a1.png`) + 4-Tire Car Silhouette (`tire_wear.png`).
@@ -537,17 +607,19 @@ pub fn draw_authentic_gauge_cluster(
             right_x += nw + 4.0 * ui_s;
         }
     }
-    if let Some(bs) = art.boost {
-        let bw = bs.w as f32 * 0.86 * ui_s;
-        let bh = bs.h as f32 * 0.86 * ui_s;
-        if right_x + bw < fw - 8.0 * ui_s {
-            let fy = by + 44.0 * ui_s;
-            hud.sprite(bs.tex, right_x, fy, bw, bh, 0.0, 0.0, 1.0, 1.0, [1.0, 1.0, 1.0, 0.90]);
-            let bcx = right_x + bw * 0.5;
-            let bcy = fy + bh * 0.52;
-            let b_val = (st.throttle_applied * (st.rpm / max_rpm).clamp(0.2, 1.0) - 0.35).clamp(-0.5, 1.0);
-            let bang = (210.0 + (b_val + 0.5) * 165.0).to_radians();
-            draw_gauge_needle(hud, bcx, bcy, bw * 0.36, bang, ui_s * 0.72, [1.0, 0.36, 0.18, 1.0]);
+    if p.specs.is_forced_induction {
+        if let Some(bs) = art.boost {
+            let bw = bs.w as f32 * 0.86 * ui_s;
+            let bh = bs.h as f32 * 0.86 * ui_s;
+            if right_x + bw < fw - 8.0 * ui_s {
+                let fy = by + 44.0 * ui_s;
+                hud.sprite(bs.tex, right_x, fy, bw, bh, 0.0, 0.0, 1.0, 1.0, [1.0, 1.0, 1.0, 0.90]);
+                let bcx = right_x + bw * 0.5;
+                let bcy = fy + bh * 0.52;
+                let b_norm = ((st.boost_bar + 0.55) / 1.85).clamp(0.0, 1.05);
+                let bang = (195.0 + b_norm * 195.0).to_radians();
+                draw_gauge_needle(hud, bcx, bcy, bw * 0.36, bang, ui_s * 0.72, [1.0, 0.36, 0.18, 1.0]);
+            }
         }
     }
 
@@ -590,9 +662,10 @@ fn draw_gauge_needle(
     let tail_x = cx - ca * (9.0 * ui_s);
     let tail_y = cy - sa * (9.0 * ui_s);
     let half_w = 2.0 * ui_s;
-    // Soft drop shadow beneath needle.
-    hud.line(tail_x + 1.2 * ui_s, tail_y + 1.5 * ui_s, tip_x + 1.2 * ui_s, tip_y + 1.5 * ui_s, 2.6 * ui_s, [0.0, 0.0, 0.0, 0.48]);
-    // Crisp tapered red needle triangle.
+    // Soft drop shadow + warm illuminated needle glow halo.
+    hud.line(tail_x + 1.2 * ui_s, tail_y + 1.5 * ui_s, tip_x + 1.2 * ui_s, tip_y + 1.5 * ui_s, 2.8 * ui_s, [0.0, 0.0, 0.0, 0.48]);
+    hud.line(tail_x, tail_y, tip_x, tip_y, 5.2 * ui_s, [color[0], color[1] * 0.75, color[2] * 0.5, 0.24]);
+    // Crisp tapered illuminated red needle triangle.
     hud.tri(
         tail_x + nx * half_w,
         tail_y + ny * half_w,

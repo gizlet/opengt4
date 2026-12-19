@@ -96,6 +96,10 @@ pub struct WorldMapState {
     pub target_y: f32,
     pub cursor: Ps2Cursor,
     pub tooltip_t: f32,
+    /// Elapsed hover animation timer on the currently selected 2.5D building.
+    pub hover_t: f32,
+    /// Optional free-roaming analog cursor position in `1440×1080` map space.
+    pub free_cursor_map: Option<(f32, f32)>,
     pub initialized: bool,
 }
 
@@ -109,6 +113,8 @@ impl Default for WorldMapState {
             target_y: 340.0,
             cursor: Ps2Cursor::default(),
             tooltip_t: 0.0,
+            hover_t: 0.0,
+            free_cursor_map: None,
             initialized: false,
         }
     }
@@ -122,8 +128,10 @@ impl WorldMapState {
         let i = idx.min(data.nodes.len() - 1);
         if i != self.selected {
             self.tooltip_t = 0.0;
+            self.hover_t = 0.0;
         }
         self.selected = i;
+        self.free_cursor_map = None;
         let (cx, cy) = data.nodes[i].icon_center();
         let max_sx = (MAP_CANVAS_W - view_w).max(0.0);
         let max_sy = (MAP_CANVAS_H - MAP_VIEW_H).max(0.0);
@@ -149,6 +157,53 @@ impl WorldMapState {
         }
     }
 
+    /// Free-roaming analog stick cursor movement across the `1440×1080` GT World Map
+    /// with magnetic focus snap whenever the cursor glides over a facility building.
+    pub fn move_cursor_analog(
+        &mut self,
+        data: &WorldMapData,
+        ax: f32,
+        ay: f32,
+        dt: f32,
+        view_w: f32,
+    ) -> bool {
+        if data.nodes.is_empty() || (ax.abs() < 0.14 && ay.abs() < 0.14) {
+            return false;
+        }
+        let (mut mx, mut my) = self.free_cursor_map.unwrap_or_else(|| {
+            let i = self.selected.min(data.nodes.len() - 1);
+            data.nodes[i].cursor_anchor()
+        });
+        let speed = 380.0f32;
+        mx = (mx + ax * speed * dt).clamp(24.0, MAP_CANVAS_W - 24.0);
+        my = (my + ay * speed * dt).clamp(48.0, MAP_CANVAS_H - 36.0);
+        self.free_cursor_map = Some((mx, my));
+
+        let max_sx = (MAP_CANVAS_W - view_w).max(0.0);
+        let max_sy = (MAP_CANVAS_H - MAP_VIEW_H).max(0.0);
+        self.target_x = (mx - view_w * 0.5).clamp(0.0, max_sx);
+        self.target_y = (my - MAP_VIEW_H * 0.5).clamp(0.0, max_sy);
+
+        // Magnetically select the closest facility within hover radius.
+        let mut best: Option<(usize, f32)> = None;
+        for (i, node) in data.nodes.iter().enumerate() {
+            let (nx, ny) = node.icon_center();
+            let d = ((nx - mx).powi(2) + (ny - my).powi(2)).sqrt();
+            if d < 76.0 && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((i, d));
+            }
+        }
+        if let Some((ni, _)) = best {
+            if ni != self.selected {
+                self.selected = ni;
+                self.tooltip_t = 0.0;
+                self.hover_t = 0.0;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn update(&mut self, data: &WorldMapData, dt: f32, view_w: f32) {
         if data.nodes.is_empty() {
             return;
@@ -160,17 +215,24 @@ impl WorldMapState {
         let max_sx = (MAP_CANVAS_W - view_w).max(0.0);
         let max_sy = (MAP_CANVAS_H - MAP_VIEW_H).max(0.0);
         let i = self.selected.min(data.nodes.len() - 1);
-        let (cx, cy) = data.nodes[i].icon_center();
-        self.target_x = (cx - view_w * 0.5).clamp(0.0, max_sx);
-        self.target_y = (cy - MAP_VIEW_H * 0.5).clamp(0.0, max_sy);
-
-        self.scroll_x = damp_60hz(self.scroll_x, self.target_x, data.interpolate_ratio, dt);
-        self.scroll_y = damp_60hz(self.scroll_y, self.target_y, data.interpolate_ratio, dt);
-
-        let (ax, ay) = data.nodes[i].cursor_anchor();
-        self.cursor.set_target(ax - self.scroll_x, ay - self.scroll_y);
+        if let Some((mx, my)) = self.free_cursor_map {
+            self.target_x = (mx - view_w * 0.5).clamp(0.0, max_sx);
+            self.target_y = (my - MAP_VIEW_H * 0.5).clamp(0.0, max_sy);
+            self.scroll_x = damp_60hz(self.scroll_x, self.target_x, data.interpolate_ratio, dt);
+            self.scroll_y = damp_60hz(self.scroll_y, self.target_y, data.interpolate_ratio, dt);
+            self.cursor.set_target(mx - self.scroll_x, my - self.scroll_y);
+        } else {
+            let (cx, cy) = data.nodes[i].icon_center();
+            self.target_x = (cx - view_w * 0.5).clamp(0.0, max_sx);
+            self.target_y = (cy - MAP_VIEW_H * 0.5).clamp(0.0, max_sy);
+            self.scroll_x = damp_60hz(self.scroll_x, self.target_x, data.interpolate_ratio, dt);
+            self.scroll_y = damp_60hz(self.scroll_y, self.target_y, data.interpolate_ratio, dt);
+            let (ax, ay) = data.nodes[i].cursor_anchor();
+            self.cursor.set_target(ax - self.scroll_x, ay - self.scroll_y);
+        }
         self.cursor.update(dt);
         self.tooltip_t += dt;
+        self.hover_t += dt;
     }
 
     /// Spatial 2D D-pad navigation in `1440×1080` map space: selects the closest
@@ -555,14 +617,28 @@ pub fn draw_authentic_world_map(
                 continue;
             }
 
-            // 3a. 3D baked `ModelFace` building icon (subtle 1.07x lift when focused).
-            let pop = if is_sel { 1.07 } else { 1.0 };
+            // 3a. 3D baked `ModelFace` building icon with smooth animated 2.5D hover lift,
+            //     breathing bob, and warm golden ground pedestal ring when focused.
+            let ease = (state.hover_t * 7.5).clamp(0.0, 1.0);
+            let ease_out = 1.0 - (1.0 - ease) * (1.0 - ease);
+            let bob = if is_sel { (state.hover_t * 3.4).sin() * 1.4 * ease_out } else { 0.0 };
+            let pop = if is_sel { 1.0 + 0.095 * ease_out + 0.012 * (state.hover_t * 3.4).sin() } else { 1.0 };
+            let lift_y = if is_sel { -3.2 * ease_out + bob } else { 0.0 };
             let bx = nx + node.bg_rect.x;
             let by = ny + node.bg_rect.y;
             let bw = node.bg_rect.w * pop;
             let bh = node.bg_rect.h * pop;
             let bdx = (bx - (bw - node.bg_rect.w) * 0.5) * ui_s;
-            let bdy = (by - (bh - node.bg_rect.h) * 0.5) * ui_s;
+            let bdy = (by - (bh - node.bg_rect.h) * 0.5 + lift_y) * ui_s;
+
+            if is_sel {
+                let pcx = (bx + node.bg_rect.w * 0.5) * ui_s;
+                let pcy = (by + node.bg_rect.h * 0.72) * ui_s;
+                let pr = (node.bg_rect.w.max(node.bg_rect.h) * 0.42).clamp(22.0, 48.0) * ui_s;
+                let pulse = 0.24 + 0.10 * (state.hover_t * 3.4).sin();
+                hud.circle(pcx, pcy, pr * 1.18, 22, [1.0, 0.78, 0.20, pulse * ease_out]);
+                hud.arc_ring(pcx, pcy, pr * 0.86, pr * 1.02, 0.0, std::f32::consts::TAU, 24, [1.0, 0.86, 0.34, 0.68 * ease_out]);
+            }
 
             if let Some(sp) = node.icon {
                 hud.sprite(
@@ -818,7 +894,9 @@ fn map_node_action(id: &str) -> MapNodeAction {
         "Rally" => sub(GtSubPage::EventHall, Some(EventHallKind::Rally as usize), None),
         "Endurance" => sub(GtSubPage::EventHall, Some(EventHallKind::Endurance as usize), None),
         "PowerAndSpeed" => sub(GtSubPage::EventHall, Some(EventHallKind::OneMake as usize), None),
-        "UsedCarUSA" | "UsedCarEU" | "UsedCarAsia" => sub(GtSubPage::UsedCars, None, None),
+        "UsedCarAsia" => sub(GtSubPage::UsedCars, Some(0), None),
+        "UsedCarUSA" => sub(GtSubPage::UsedCars, Some(1), None),
+        "UsedCarEU" => sub(GtSubPage::UsedCars, Some(2), None),
         "DealerJapan" => sub(GtSubPage::Dealership, None, Some(1)),
         "DealerUSA" => sub(GtSubPage::Dealership, None, Some(2)),
         "DealerGerman" => sub(GtSubPage::Dealership, None, Some(3)),
@@ -836,9 +914,12 @@ fn map_node_action(id: &str) -> MapNodeAction {
         "PhotoTravel" => sub(GtSubPage::Setup, None, None),
         "ReplayTheater" => sub(GtSubPage::ReplayTheater, None, None),
         "MusicTheater" => sub(GtSubPage::Controls, None, None),
-        "RealCircuit" | "RoadTrack" | "CityCourse" | "DirtAndSnow" | "DrivingPark" => {
-            MapNodeAction::Showroom
-        }
+        "RealCircuit" => sub(GtSubPage::TrackDay, Some(1), None),
+        "RoadTrack" => sub(GtSubPage::TrackDay, Some(0), None),
+        "CityCourse" => sub(GtSubPage::TrackDay, Some(2), None),
+        "DirtAndSnow" => sub(GtSubPage::TrackDay, Some(3), None),
+        "DrivingPark" => sub(GtSubPage::TrackDay, Some(4), None),
+        "Arcade" => MapNodeAction::Showroom,
         _ => sub(GtSubPage::Garage, None, None),
     }
 }

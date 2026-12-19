@@ -19,6 +19,7 @@ pub enum GtSubPage {
     Setup,
     EventHall,
     Licenses,
+    TrackDay,
     ReplayTheater,
     Controls,
 }
@@ -67,6 +68,8 @@ pub struct GtModeFrame<'a> {
     pub tabs: Option<GtTabBar>,
     pub items: Vec<GtListItem>,
     pub selected: usize,
+    /// Smoothly damped floating-point row index for gliding `Ps2Cursor` animation.
+    pub cursor_row_smooth: f32,
     pub detail_title: String,
     pub detail_lines: Vec<(String, String, [f32; 4])>,
     pub detail_note: String,
@@ -335,9 +338,11 @@ pub fn draw_gtmode_ui_with_art(
                     };
                     hud.text_right_plain_ttf(&r_fit, pad + left_w - 26.0 * ui_s, ry + 11.0 * ui_s, 1.02 * ui_s, rc);
                 }
-                // Authentic yellow `cursor.png` arrow anchored cleanly at right rim of active row!
+                // Authentic yellow `cursor.png` arrow smoothly gliding between rows!
+                let smooth_rel = (f.cursor_row_smooth - scroll as f32).clamp(0.0, (visible.saturating_sub(1)) as f32);
+                let cur_ry = body_y + 7.0 * ui_s + smooth_rel * row_h;
                 if let Some(cur) = art.and_then(|a| a.cursor_arrow) {
-                    hud.sprite(cur.tex, pad + left_w - 24.0 * ui_s, ry + 9.0 * ui_s, 20.0 * ui_s, 20.0 * ui_s, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
+                    hud.sprite(cur.tex, pad + left_w - 24.0 * ui_s, cur_ry + 9.0 * ui_s, 20.0 * ui_s, 20.0 * ui_s, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
                 }
             } else {
                 let tc = if it.enabled { [0.90, 0.91, 0.94, 0.96] } else { [0.54, 0.56, 0.60, 0.84] };

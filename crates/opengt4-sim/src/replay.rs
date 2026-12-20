@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use opengt4_formats::math::{dot, length, Mat4, Vec3};
+use opengt4_formats::math::{dot, length, sub, Mat4, Vec3};
 use opengt4_formats::rep4::Rep4Bank;
 use opengt4_formats::runway::Runway;
 
@@ -115,6 +115,15 @@ impl ReplayRecording {
         for i in 0..nc {
             let ca = a.cars[i];
             let cb = b.cars[i];
+            // Recovery may place the car on the other side of a barrier.
+            // Cut at the next sample if the two speeds cannot account for
+            // the displacement. Other cars still interpolate normally.
+            let dt = b.t - a.t;
+            let travel = ca.speed_mps.abs().max(cb.speed_mps.abs()) * dt;
+            if dt <= 0.25 && length(sub(cb.pos, ca.pos)) > travel + 2.0 {
+                cars.push(if t < b.t { ca } else { cb });
+                continue;
+            }
             cars.push(ReplayCarFrame {
                 pos: [lerp(ca.pos[0], cb.pos[0]), lerp(ca.pos[1], cb.pos[1]), lerp(ca.pos[2], cb.pos[2])],
                 yaw: lerp_ang(ca.yaw, cb.yaw),
@@ -587,6 +596,45 @@ pub fn compute_doppler(cam_pos: Vec3, car_pos: Vec3, car_vel: Vec3) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reset_cuts_only_the_recovered_car_even_after_roundtrip() {
+        let frames = [
+            (0., 0., 0.),
+            (REPLAY_SAMPLE_DT, 12., 6.),
+            (REPLAY_SAMPLE_DT * 2., 12.2, 12.),
+        ]
+        .into_iter()
+        .map(|(t, x, z)| ReplayFrame {
+            t,
+            cars: vec![
+                ReplayCarFrame {
+                    pos: [x, 0., 0.],
+                    speed_mps: 3.,
+                    ..Default::default()
+                },
+                ReplayCarFrame {
+                    pos: [0., 0., z],
+                    speed_mps: 90.,
+                    ..Default::default()
+                },
+            ],
+        })
+        .collect();
+        let rec = ReplayRecording {
+            car_ids: vec!["one".into(), "two".into()],
+            frames,
+            ..Default::default()
+        };
+        let rec = ReplayRecording::from_bytes(&rec.to_bytes()).unwrap();
+        let between = rec.sample_at(REPLAY_SAMPLE_DT * 0.5).unwrap();
+        assert_eq!(between.cars[0].pos[0], 0.);
+        assert!((between.cars[1].pos[2] - 3.).abs() < 0.001);
+        assert_eq!(rec.sample_at(REPLAY_SAMPLE_DT).unwrap().cars[0].pos[0], 12.);
+        assert!(
+            (rec.sample_at(REPLAY_SAMPLE_DT * 1.5).unwrap().cars[0].pos[0] - 12.1).abs() < 0.001
+        );
+    }
 
     #[test]
     fn replay_v2_roundtrip_seek_and_lap_jump() {

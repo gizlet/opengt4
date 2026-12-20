@@ -820,6 +820,48 @@ impl CarState {
         }
     }
 
+    fn constrain_to_corridor(&mut self, runway: &Runway) {
+        // Deck-aware safety tether inside corridor for open courses without guardrails (or extreme
+        // out-of-bounds recovery on walled circuits; never fights normal RNW4 walls or runoffs).
+        if let Some((ri, _, lat, center)) = runway.project_onto_ribbon(self.pos[0], self.pos[2]) {
+            if (center[1] - self.pos[1]).abs() < 4.5 {
+                let rp = runway.ribbon[ri];
+                let pad = if runway.wall_segments.is_empty() {
+                    18.0
+                } else {
+                    55.0
+                };
+                let max_lat = rp.half_width + pad;
+                if lat.abs() > max_lat {
+                    // A short practice ring can be far from the outer edge of the
+                    // paved pad. Reconstructing an offset from a segment tangent
+                    // can put the car beyond the wall on a tight bend. Pull along
+                    // the actual projection vector, and require a supported landing.
+                    let dx = center[0] - self.pos[0];
+                    let dz = center[2] - self.pos[2];
+                    let amount = ((lat.abs() - max_lat) / dx.hypot(dz).max(0.01)).min(1.0);
+                    let x = self.pos[0] + dx * amount;
+                    let z = self.pos[2] + dz * amount;
+                    let supported = runway.road_tris.is_empty()
+                        || runway
+                            .sample_ground(x, z, self.pos[1])
+                            .is_some_and(|h| (h.y - self.pos[1]).abs() < 2.0);
+                    if supported
+                        && runway
+                            .resolve_walls_swept(self.pos[0], self.pos[2], x, z, self.pos[1], 0.25)
+                            .is_none()
+                    {
+                        self.pos[0] = x;
+                        self.pos[2] = z;
+                        self.vel[0] *= 0.72;
+                        self.vel[2] *= 0.72;
+                        self.last_impact = self.last_impact.max(0.25);
+                    }
+                }
+            }
+        }
+    }
+
     /// A positional unstick or car contact can occur after the last ground query.
     /// If the correction crosses the road edge, retain the last supported position.
     pub(crate) fn keep_supported_after_push(&mut self, runway: &Runway, previous: Vec3) {
@@ -1442,40 +1484,11 @@ impl CarState {
             }
         }
 
-        // Deck-aware safety tether inside corridor for open courses without guardrails (or extreme
-        // out-of-bounds recovery on walled circuits; never fights normal RNW4 walls or runoffs).
-        if let Some((ri, _, lat, center)) = runway.project_onto_ribbon(self.pos[0], self.pos[2]) {
-            if (center[1] - self.pos[1]).abs() < 4.5 {
-                let rp = runway.ribbon[ri];
-                let pad = if runway.wall_segments.is_empty() { 18.0 } else { 55.0 };
-                let max_lat = rp.half_width + pad;
-                if lat.abs() > max_lat {
-                    // A short practice ring can be far from the outer edge of the
-                    // paved pad. Reconstructing an offset from a segment tangent
-                    // can put the car beyond the wall on a tight bend. Pull along
-                    // the actual projection vector, and require a supported landing.
-                    let dx = center[0] - self.pos[0];
-                    let dz = center[2] - self.pos[2];
-                    let amount = ((lat.abs() - max_lat) / dx.hypot(dz).max(0.01)).min(1.0);
-                    let x = self.pos[0] + dx * amount;
-                    let z = self.pos[2] + dz * amount;
-                    let supported = runway.road_tris.is_empty()
-                        || runway
-                            .sample_ground(x, z, self.pos[1])
-                            .is_some_and(|h| (h.y - self.pos[1]).abs() < 2.0);
-                    if supported
-                        && runway
-                            .resolve_walls_swept(self.pos[0], self.pos[2], x, z, self.pos[1], 0.25)
-                            .is_none()
-                    {
-                        self.pos[0] = x;
-                        self.pos[2] = z;
-                        self.vel[0] *= 0.72;
-                        self.vel[2] *= 0.72;
-                        self.last_impact = self.last_impact.max(0.25);
-                    }
-                }
-            }
+        // Practice pads have a recovery guide, not a racing corridor. Their
+        // physical walls and the ground mesh delimit the usable area. Applying
+        // corridor drag out on the apron repeatedly brakes a freely moving car.
+        if !runway.is_practice_pad() {
+            self.constrain_to_corridor(runway);
         }
 
         // Ground height & surface query (with tiny seam tolerance and void recovery when real

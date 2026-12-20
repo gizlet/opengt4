@@ -158,6 +158,14 @@ pub fn run(
             guides += 1;
             if sess.pace_car_idx.is_none() {
                 errors.push(format!("{} missing guide", test.code));
+            } else if sess.course_id == test.course_code {
+                let gold = cfg.target_times[0];
+                match sess.guide_finish_time() {
+                    Some(t) if t > 0.0 && t < gold => {
+                        println!("GUIDE {} crossing={t:.3} gold={gold:.3}", test.code);
+                    }
+                    _ => errors.push(format!("{} no guide crossing ahead of gold", test.code)),
+                }
             }
         }
         let start = sess.player().state.pos;

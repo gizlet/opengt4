@@ -12,6 +12,7 @@ use opengt4_formats::specdb::LicenseTestRecord;
 use crate::career::{license_archetype_for, license_test_parameters_for, LicenseArchetype};
 
 use crate::ghost::{GhostRecording, GhostSample, GHOST_SAMPLE_DT};
+use crate::guide::GuideLap;
 use crate::physics::{CarSpecs, CarState, DriveInput, TireCompound};
 use crate::replay::{ReplayCarFrame, ReplayFrame, ReplayRecording, REPLAY_MAX_FRAMES, REPLAY_SAMPLE_DT};
 
@@ -888,6 +889,7 @@ pub struct RaceSession {
     pub slalom_cones: Vec<SlalomCone>,
     /// Index of the guide-lap Pace Car in `racers` (when `LicenseRule::PaceCar`).
     pub pace_car_idx: Option<usize>,
+    guide_lap: Option<GuideLap>,
 }
 
 /// Some short and loose-surface courses provide only one or two grid slots.
@@ -1189,6 +1191,7 @@ impl RaceSession {
             braking_box_quads: Vec::new(),
             slalom_cones: Vec::new(),
             pace_car_idx: None,
+            guide_lap: None,
         }
     }
 
@@ -1203,12 +1206,18 @@ impl RaceSession {
         self.license_failed = None;
         self.off_track_dq_timer = 0.0;
         self.license_cfg = Some(cfg);
+        self.guide_lap = None;
         self.setup_license_props();
         // Generate from the selected start, after moving off the default grid.
         self.best_ghost = ghost.then(|| self.synthesize_gold_ghost(target_dist, gold_t, rolling));
         if self.phase == RacePhase::Racing {
             self.launch_license_car();
         }
+    }
+
+    /// Scheduled crossing of the player's finish gate by the physical guide.
+    pub fn guide_finish_time(&self) -> Option<f32> {
+        self.guide_lap.as_ref().map(|g| g.crossing_time)
     }
 
     fn launch_license_car(&mut self) {
@@ -1365,6 +1374,18 @@ impl RaceSession {
                         pc.total_progress = 18.0;
                         pc.ai_skill = 0.93;
                         pc.ai_lane = 0.0;
+                        // A retry uses the same course and timing gates.
+                        if self.guide_lap.is_none() {
+                            self.guide_lap = GuideLap::new(
+                                &self.runway,
+                                start_v,
+                                cfg.target_dist_m,
+                                cfg.target_times[0],
+                            );
+                        }
+                        if let Some(guide) = &self.guide_lap {
+                            guide.advance(&self.runway, pc, 0., 0.);
+                        }
                     }
                 }
             }
@@ -1755,7 +1776,17 @@ impl RaceSession {
             .collect();
         let track_len = self.runway.track_length.max(100.0);
 
+        // Update the guide before either racer is evaluated. The physical
+        // contact solver and no-passing checks below still apply to both.
+        if !locked {
+            if let (Some(guide), Some(i)) = (&self.guide_lap, self.pace_car_idx) {
+                guide.advance(&self.runway, &mut self.racers[i], self.race_clock, dt);
+            }
+        }
         for i in 0..self.racers.len() {
+            if self.guide_lap.is_some() && self.pace_car_idx == Some(i) {
+                continue;
+            }
             let is_player = self.racers[i].is_player;
             let input = if locked {
                 if is_player {
@@ -4029,6 +4060,27 @@ mod tests {
             use_course_cones: false,
         });
         assert_eq!(sp.pace_car_idx, Some(1));
+        let crossing = sp.guide_finish_time().unwrap();
+        assert!(crossing > 35.0 && crossing < 40.0);
+        let start = sp.racers[1].state.pos;
+        let mut prev = sp.racers[1].clone();
+        let guide = sp.guide_lap.as_ref().unwrap();
+        for tick in 1..=2400 {
+            let mut car = prev.clone();
+            guide.advance(&sp.runway, &mut car, tick as f32 / 60., 1. / 60.);
+            assert!(car.total_progress >= prev.total_progress);
+            assert!(length(sub(car.state.pos, prev.state.pos)) < 1.5);
+            assert!(car.state.speed_mps <= 78.01);
+            prev = car;
+        }
+        assert!((prev.total_progress - 918.).abs() < 0.05);
+        assert!(prev.state.speed_mps > 0.);
+        sp.update(1. / 60., DriveInput::default());
+        sp.restart(true);
+        sp.update(1. / 60., DriveInput::default());
+        assert_eq!(sp.racers[1].state.pos, start);
+        assert_eq!(sp.guide_finish_time(), Some(crossing));
+        sp.phase = RacePhase::Racing;
         sp.racers[0].total_progress = sp.racers[1].total_progress + 8.0;
         let ev_pass = sp.update(1.0 / 60.0, DriveInput::default());
         assert!(
@@ -4036,5 +4088,14 @@ mod tests {
             "expected pass-pace-car DQ, got {:?}",
             sp.license_failed
         );
+        sp.restart(true);
+        sp.phase = RacePhase::Racing;
+        sp.racers[0].state.pos = sp.racers[1].state.pos;
+        sp.racers[0].v_coord = sp.racers[1].v_coord;
+        let hit = sp.update(1. / 60., DriveInput::default());
+        assert!(hit.player_finished && hit.player_penalty);
+        assert!(sp
+            .license_failed
+            .is_some_and(|reason| reason.contains("HIT PACE CAR")));
     }
 }

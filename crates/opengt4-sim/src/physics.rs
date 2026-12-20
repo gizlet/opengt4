@@ -800,7 +800,11 @@ impl CarState {
         // `speed_mps` while the wall clamps its position every frame.
         let disp = ((self.pos[0] - pos0[0]).powi(2) + (self.pos[2] - pos0[2]).powi(2)).sqrt();
         let moved_speed = if clamped_dt > 1e-4 { disp / clamped_dt } else { self.speed_mps };
+        let before_escape = self.pos;
         self.update_wedge_escape(clamped_dt, input, runway, locked_on_grid, moved_speed);
+        if self.pos != before_escape {
+            self.keep_supported_after_push(runway, before_escape);
+        }
         if self.void_timer > 0.5 && runway.ribbon.len() >= 2 {
             let hint = self.ribbon_v;
             let v = runway
@@ -814,6 +818,103 @@ impl CarState {
             self.forward_speed = keep;
             self.void_timer = 0.0;
         }
+    }
+
+    fn constrain_to_corridor(&mut self, runway: &Runway) {
+        // Deck-aware safety tether inside corridor for open courses without guardrails (or extreme
+        // out-of-bounds recovery on walled circuits; never fights normal RNW4 walls or runoffs).
+        if let Some((ri, _, lat, center)) = runway.project_onto_ribbon(self.pos[0], self.pos[2]) {
+            if (center[1] - self.pos[1]).abs() < 4.5 {
+                let rp = runway.ribbon[ri];
+                let pad = if runway.wall_segments.is_empty() {
+                    18.0
+                } else {
+                    55.0
+                };
+                let max_lat = rp.half_width + pad;
+                if lat.abs() > max_lat {
+                    // A short practice ring can be far from the outer edge of the
+                    // paved pad. Reconstructing an offset from a segment tangent
+                    // can put the car beyond the wall on a tight bend. Pull along
+                    // the actual projection vector, and require a supported landing.
+                    let dx = center[0] - self.pos[0];
+                    let dz = center[2] - self.pos[2];
+                    let amount = ((lat.abs() - max_lat) / dx.hypot(dz).max(0.01)).min(1.0);
+                    let x = self.pos[0] + dx * amount;
+                    let z = self.pos[2] + dz * amount;
+                    let supported = runway.road_tris.is_empty()
+                        || runway
+                            .sample_ground(x, z, self.pos[1])
+                            .is_some_and(|h| (h.y - self.pos[1]).abs() < 2.0);
+                    if supported
+                        && runway
+                            .resolve_walls_swept(self.pos[0], self.pos[2], x, z, self.pos[1], 0.25)
+                            .is_none()
+                    {
+                        self.pos[0] = x;
+                        self.pos[2] = z;
+                        self.vel[0] *= 0.72;
+                        self.vel[2] *= 0.72;
+                        self.last_impact = self.last_impact.max(0.25);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A positional unstick or car contact can occur after the last ground query.
+    /// If the correction crosses the road edge, retain the last supported position.
+    pub(crate) fn keep_supported_after_push(&mut self, runway: &Runway, previous: Vec3) {
+        if !self.on_ground || runway.road_tris.is_empty() {
+            return;
+        }
+        if runway
+            .sample_ground(self.pos[0], self.pos[2], self.pos[1])
+            .is_none()
+            && runway
+                .sample_ground(previous[0], previous[2], previous[1])
+                .is_some()
+        {
+            self.pos = previous;
+        }
+    }
+
+    /// If the center leaves a triangle at a mesh seam, prefer a small step
+    /// towards the driving line. Using the nearby height alone leaves the
+    /// center outside the road, so the next tick can keep driving into the gap.
+    fn ground_contact(&mut self, runway: &Runway) -> Option<opengt4_formats::runway::GroundHit> {
+        let [x, y, z] = self.pos;
+        if let Some(hit) = runway.sample_ground(x, z, y) {
+            return Some(hit);
+        }
+        if runway.road_tris.is_empty() {
+            return None;
+        }
+        let to_center = runway
+            .project_onto_ribbon_hint(x, y, z, self.ribbon_v)
+            .map(|p| normalize([p.3[0] - x, 0.0, p.3[2] - z]))
+            .unwrap_or([0.0; 3]);
+        let offsets = [
+            [to_center[0], to_center[2]],
+            [1., 0.],
+            [-1., 0.],
+            [0., 1.],
+            [0., -1.],
+        ];
+        for direction in offsets {
+            let px = x + 0.28 * direction[0];
+            let pz = z + 0.28 * direction[1];
+            if let Some(hit) = runway.sample_ground(px, pz, y) {
+                if (hit.y - y).abs() < 0.6
+                    && runway.resolve_walls_swept(x, z, px, pz, y, 0.1).is_none()
+                {
+                    self.pos[0] = px;
+                    self.pos[2] = pz;
+                    return Some(hit);
+                }
+            }
+        }
+        None
     }
 
     /// Barrier-escape assist: a car holding throttle in a forward gear but pinned below
@@ -1383,37 +1484,16 @@ impl CarState {
             }
         }
 
-        // Deck-aware safety tether inside corridor for open courses without guardrails (or extreme
-        // out-of-bounds recovery on walled circuits; never fights normal RNW4 walls or runoffs).
-        if let Some((ri, _, lat, center)) = runway.project_onto_ribbon(self.pos[0], self.pos[2]) {
-            if (center[1] - self.pos[1]).abs() < 4.5 {
-                let rp = runway.ribbon[ri];
-                let pad = if runway.wall_segments.is_empty() { 18.0 } else { 55.0 };
-                let max_lat = rp.half_width + pad;
-                if lat.abs() > max_lat {
-                    let rx = -rp.tangent[2];
-                    let rz = rp.tangent[0];
-                    let clamped = lat.signum() * max_lat;
-                    self.pos[0] = center[0] + rx * clamped;
-                    self.pos[2] = center[2] + rz * clamped;
-                    self.vel[0] *= 0.72;
-                    self.vel[2] *= 0.72;
-                    self.last_impact = self.last_impact.max(0.25);
-                }
-            }
+        // Practice pads have a recovery guide, not a racing corridor. Their
+        // physical walls and the ground mesh delimit the usable area. Applying
+        // corridor drag out on the apron repeatedly brakes a freely moving car.
+        if !runway.is_practice_pad() {
+            self.constrain_to_corridor(runway);
         }
 
         // Ground height & surface query (with tiny seam tolerance and void recovery when real
         // road geometry exists).
-        let ground_hit = runway.sample_ground(self.pos[0], self.pos[2], self.pos[1]).or_else(|| {
-            if runway.road_tris.is_empty() {
-                return None;
-            }
-            const SEAM_OFFS: [[f32; 2]; 4] = [[0.28, 0.0], [-0.28, 0.0], [0.0, 0.28], [0.0, -0.28]];
-            SEAM_OFFS
-                .iter()
-                .find_map(|o| runway.sample_ground(self.pos[0] + o[0], self.pos[2] + o[1], self.pos[1]))
-        });
+        let ground_hit = self.ground_contact(runway);
         if ground_hit.is_some() || runway.road_tris.is_empty() {
             self.void_timer = 0.0;
         } else {
@@ -1808,6 +1888,36 @@ mod tests {
             min: [-800.0, 0.0, -800.0],
             max: [800.0, 10.0, 800.0],
         })
+    }
+
+    #[test]
+    fn small_seam_recovery_keeps_the_center_on_the_same_deck() {
+        // Single triangular patch with an edge along x = 0.
+        let mut data = [0u8; 256];
+        data[..4].copy_from_slice(b"RNW4");
+        data[8..12].copy_from_slice(&256u32.to_le_bytes());
+        data[0x46] = 3;
+        data[0x48] = 1;
+        data[0x74] = 160;
+        data[0x78] = 208;
+        data[176..180].copy_from_slice(&8f32.to_le_bytes());
+        data[200..204].copy_from_slice(&8f32.to_le_bytes());
+        data[210] = 1;
+        data[212] = 2;
+        let rw = Runway::parse(&data).unwrap();
+        let mut car = CarState::spawn([-0.12, 0., 1.], 0., true);
+        assert!(car.ground_contact(&rw).is_some());
+        assert!(car.pos[0] > 0.0 && car.pos[0] < 0.28);
+        let old = car.pos;
+        car.pos[0] = -1.;
+        car.keep_supported_after_push(&rw, old);
+        assert_eq!(car.pos, old);
+        car.pos = [-0.12, 4., 1.];
+        assert!(car.ground_contact(&rw).is_none());
+        assert_eq!(car.pos, [-0.12, 4., 1.]);
+        car.on_ground = false;
+        car.keep_supported_after_push(&rw, old);
+        assert_eq!(car.pos[1], 4.0);
     }
 
     #[test]

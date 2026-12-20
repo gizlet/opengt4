@@ -231,6 +231,7 @@ pub struct Runway {
     pub checkpoints: Vec<f32>,
     pub license_sections: Vec<Option<LicenseSection>>,
     pub markers: Vec<CourseMarker>,
+    practice_pad: bool,
     /// Ordered ribbon points from start/finish around the track.
     pub ribbon: Vec<RibbonPoint>,
     pub road_verts: Vec<Vec3>,
@@ -502,6 +503,7 @@ impl Runway {
             checkpoints,
             license_sections: license_sections(&data[..bound], track_length),
             markers: course_markers(&data[..bound]),
+            practice_pad: false,
             ribbon,
             road_verts,
             road_tris,
@@ -1375,6 +1377,11 @@ impl Runway {
         })
     }
 
+    /// A practice pad is bounded by walls, independently of its AI guide.
+    pub fn is_practice_pad(&self) -> bool {
+        self.practice_pad
+    }
+
     /// Some open practice pads provide just one point or a straight reference
     /// through an enclosed area. Build a guide for recovery and AI cruising using
     /// the actual paved surface. Keep the native start for cone challenges.
@@ -1400,6 +1407,7 @@ impl Runway {
         }
         // A license with a usable native guide must keep its original reset route.
         if preserve_grid && self.ribbon.len() >= 2 {
+            self.practice_pad = true;
             return;
         }
         let radius = self.track_length / std::f32::consts::TAU;
@@ -1460,6 +1468,7 @@ impl Runway {
             }
             self.grid = slots;
         }
+        self.practice_pad = true;
         self.ribbon = ring;
         self.track_length = length;
         self.is_circuit = true;
@@ -1502,6 +1511,7 @@ impl Runway {
             checkpoints: vec![acc * 0.33, acc * 0.66],
             license_sections: Vec::new(),
             markers: Vec::new(),
+            practice_pad: false,
             ribbon,
             road_verts: Vec::new(),
             road_tris: Vec::new(),
@@ -1663,6 +1673,7 @@ mod tests {
         }
         // No triangle lookup entries yet. A missing surface must not create a shortcut.
         pad.prepare_practice_pad(false);
+        assert!(!pad.is_practice_pad());
         assert_eq!(pad.ribbon.len(), 1);
         for x in -4..=3 {
             for z in -4..=3 {
@@ -1672,6 +1683,7 @@ mod tests {
         let slot = pad.grid[0];
         let mut exam = pad.clone();
         exam.prepare_practice_pad(true);
+        assert!(exam.is_practice_pad());
         assert_eq!(exam.grid.len(), 1);
         assert_eq!(exam.grid[0].pos, slot.pos);
         assert_eq!(exam.grid[0].yaw, slot.yaw);
@@ -1862,6 +1874,7 @@ mod tests {
             checkpoints: vec![acc * 0.33, acc * 0.66],
             license_sections: Vec::new(),
             markers: Vec::new(),
+            practice_pad: false,
             ribbon,
             road_verts: Vec::new(),
             road_tris: Vec::new(),

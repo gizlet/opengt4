@@ -2270,6 +2270,7 @@ impl RaceSession {
                         self.racers[i].state.vel[2] -= vn * wn[1];
                     }
                 }
+                self.racers[i].state.keep_supported_after_push(&self.runway, prev_p);
             }
         }
 

@@ -889,6 +889,50 @@ pub struct RaceSession {
     pub pace_car_idx: Option<usize>,
 }
 
+/// Some short and loose-surface courses provide only one or two grid slots.
+/// Preserve the native row and search backwards first for separated, paved slots.
+/// A point-to-point course can run out of room behind the grid, so also look ahead.
+fn extend_starting_grid(runway: &mut Runway, count: usize) {
+    if count <= runway.grid.len() || runway.ribbon.len() < 2 {
+        return;
+    }
+    let Some(first) = runway.grid.first() else {
+        return;
+    };
+    let Some((_, start, _, _)) = runway.project_onto_ribbon(first.pos[0], first.pos[2]) else {
+        return;
+    };
+    for sign in [-1.0, 1.0] {
+        for i in 1..=40 {
+            let d = sign * i as f32 * 4.0;
+            let Some(p) = runway.sample_ribbon_at(start + d) else {
+                continue;
+            };
+            let [x, y, z] = p.center;
+            if runway
+                .grid
+                .iter()
+                .any(|slot| (slot.pos[0] - x).powi(2) + (slot.pos[2] - z).powi(2) < 6.5f32.powi(2))
+                || runway.resolve_walls(x, z, y, 2.6).is_some()
+            {
+                continue;
+            }
+            let height = match runway.sample_ground(x, z, y + 1.0) {
+                Some(hit) if hit.surface.is_drivable() && (hit.y - y).abs() < 2.0 => hit.y,
+                None if runway.road_tris.is_empty() => y,
+                _ => continue,
+            };
+            runway.grid.push(GridSlot {
+                pos: [x, height, z],
+                yaw: p.tangent[0].atan2(p.tangent[2]),
+            });
+            if runway.grid.len() == count {
+                return;
+            }
+        }
+    }
+}
+
 impl RaceSession {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -911,6 +955,9 @@ impl RaceSession {
             runway.set_condition(cond);
         }
         let total_n = entries.len().max(1);
+        if mode == RaceMode::ArcadeRace {
+            extend_starting_grid(&mut runway, total_n);
+        }
         let mut racers = Vec::with_capacity(entries.len());
         let mut player_idx = 0usize;
         let grid_len = runway.grid.len().max(1);
@@ -3022,6 +3069,48 @@ mod tests {
         cam.look_back = false;
         cam.update(0.016, &car);
         assert!(dot(sub(cam.target, cam.eye), fwd) > 1.0);
+    }
+
+    #[test]
+    fn missing_grid_slots_are_separate_on_start_and_restart() {
+        let mut runway = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+            min: [-400.0, 0.0, -400.0],
+            max: [400.0, 10.0, 400.0],
+        });
+        runway.grid.truncate(1);
+        let first = runway.grid[0].pos;
+        let entries = (0..6)
+            .map(|i| RaceEntry {
+                car_id: i.to_string(),
+                display_name: String::new(),
+                paint_index: 0,
+                gpu_slot: i,
+                specs: CarSpecs::default(),
+                is_player: i == 3,
+            })
+            .collect();
+        let mut race = RaceSession::new(
+            "short".into(),
+            String::new(),
+            runway,
+            RaceMode::ArcadeRace,
+            AiDifficulty::Normal,
+            3,
+            entries,
+            true,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(race.racers[0].state.pos, first);
+        let positions: Vec<_> = race.racers.iter().map(|r| r.state.pos).collect();
+        for (i, p) in positions.iter().enumerate() {
+            assert!(positions[..i].iter().all(|q| length(sub(*q, *p)) >= 6.5));
+        }
+        race.restart(true);
+        for (r, p) in race.racers.iter().zip(positions) {
+            assert_eq!(r.state.pos, p);
+        }
     }
 
     #[test]

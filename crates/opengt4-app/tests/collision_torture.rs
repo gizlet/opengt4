@@ -66,6 +66,18 @@ fn packed_courses_collision_and_unstick_torture() {
             true,
             true,
         );
+        // A subset course may have fewer native slots than the six-car field.
+        // Any overlapping start would give the contact solver a false impulse.
+        for (i, racer) in sess.racers.iter().enumerate() {
+            for other in &sess.racers[..i] {
+                let a = racer.state.pos;
+                let b = other.state.pos;
+                let separation = (a[0] - b[0]).hypot(a[2] - b[2]);
+                if separation < 1.68 && (a[1] - b[1]).abs() < 2.0 {
+                    failures.push(format!("course {cid}: overlapping grid slot {i}, distance {separation:.2} m"));
+                }
+            }
+        }
         sess.phase = RacePhase::Racing;
 
         let mut player_off_ground = 0usize;

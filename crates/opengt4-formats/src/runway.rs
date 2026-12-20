@@ -587,6 +587,96 @@ impl Runway {
         }
     }
 
+    /// A divided straight can have two paved lanes. Start from the actual grid
+    /// and follow the continuous lane until it rejoins the course. Preserve
+    /// the original distance parameter for timing gates and progress tracking.
+    fn follow_grid_lane(
+        &self,
+        centers: &mut [Vec3],
+        widths: &mut [f32],
+        rough_tan: &[Vec3],
+        is_paved: impl Fn(f32, f32, f32) -> Option<f32>,
+        center_on_paved: impl Fn(Vec3, f32, f32, f32) -> (Vec3, f32),
+    ) {
+        let n = centers.len();
+        let slot = self.grid[0];
+        let f = [slot.yaw.sin(), 0.0, slot.yaw.cos()];
+        let right = [-f[2], 0.0, f[0]];
+        let mean = self
+            .grid
+            .iter()
+            .take(6)
+            .map(|g| dot(sub(g.pos, slot.pos), right))
+            .sum::<f32>()
+            / self.grid.len().min(6) as f32;
+        let anchor = [
+            slot.pos[0] + mean * right[0],
+            slot.pos[1],
+            slot.pos[2] + mean * right[2],
+        ];
+        let dist2 = |p: Vec3| (anchor[0] - p[0]).powi(2) + (anchor[2] - p[2]).powi(2);
+        let nearest = (0..n)
+            .filter(|&i| dot(rough_tan[i], f) > 0.8 && (centers[i][1] - anchor[1]).abs() < 4.0)
+            .min_by(|&i, &j| dist2(centers[i]).total_cmp(&dist2(centers[j])));
+        let Some(k) = nearest else {
+            return;
+        };
+        let delta = sub(centers[k], anchor);
+        let lateral = dot(delta, right).abs();
+        if lateral <= widths[k] + 2.0 || lateral >= 40.0 || dot(delta, f).abs() >= 24.0 {
+            return;
+        }
+        for direction in [1isize, -1] {
+            let mut pos = anchor;
+            let mut heading = f;
+            let mut distance = 0.0;
+            for step in 0..n.min(80) {
+                let i = (k as isize + direction * step as isize).rem_euclid(n as isize) as usize;
+                let t = rough_tan[i];
+                if dot(t, heading) < 0.65 {
+                    break;
+                }
+                let ahead = dot(sub(centers[i], pos), heading);
+                distance += ahead.abs();
+                if distance > 550.0 || ahead.abs() > 95.0 {
+                    break;
+                }
+                let x = pos[0] + ahead * heading[0];
+                let z = pos[2] + ahead * heading[2];
+                let Some(y) = is_paved(x, z, pos[1]) else {
+                    break;
+                };
+                if self.resolve_walls(x, z, y, 1.0).is_some() {
+                    break;
+                }
+                let (next, width) = center_on_paved([x, y, z], -t[2], t[0], 16.0);
+                let offset = length(sub(next, centers[i]));
+                if step > 0 && offset < 2.0 {
+                    break;
+                }
+                if offset > 42.0
+                    || self
+                        .resolve_walls_swept(pos[0], pos[2], next[0], next[2], y, 0.9)
+                        .is_some()
+                {
+                    break;
+                }
+                let course = normalize([next[0] - pos[0], 0.0, next[2] - pos[2]]);
+                if ahead.abs() > 3.0 {
+                    let sign = ahead.signum();
+                    heading = normalize([
+                        heading[0] + sign * course[0],
+                        0.0,
+                        heading[2] + sign * course[2],
+                    ]);
+                }
+                pos = next;
+                centers[i] = next;
+                widths[i] = width;
+            }
+        }
+    }
+
     fn finalize_ribbon(&mut self) {
         let n = self.ribbon.len();
         if n < 2 {
@@ -673,7 +763,11 @@ impl Runway {
                 *rt = normalize([p_next[0] - p_prev[0], 0.0, p_next[2] - p_prev[2]]);
             }
             let loose_tris = self.road_tris.iter().filter(|t| t.surface == 5).count();
-            let paved_tris = self.road_tris.iter().filter(|t| t.surface <= 1).count();
+            let paved_tris = self
+                .road_tris
+                .iter()
+                .filter(|t| matches!(t.surface, 0 | 1 | 7))
+                .count();
             let track_is_loose = loose_tris > paved_tris;
             let is_paved = |x: f32, z: f32, y_ref: f32| -> Option<f32> {
                 let h = self.sample_ground(x, z, y_ref + 4.0)?;
@@ -767,6 +861,15 @@ impl Runway {
                         widths[i] = max_d.min(6.5);
                     }
                 }
+            }
+            if self.is_circuit && self.grid.len() >= 2 && self.track_length > 500.0 {
+                self.follow_grid_lane(
+                    &mut centers,
+                    &mut widths,
+                    &rough_tan,
+                    is_paved,
+                    center_on_paved,
+                );
             }
             // Despike isolated nodes that jumped off onto an adjacent access road across gravel.
             for _ in 0..2 {
@@ -940,7 +1043,9 @@ impl Runway {
             let c = self.road_verts[tri.v[2] as usize];
             if let Some(y) = barycentric_y(x, z, a, b, c) {
                 let surf = match tri.surface {
-                    0 => match self.condition {
+                    // Surface 7 is the paved street material under the official
+                    // grid on several city courses, including their reverse layouts.
+                    0 | 7 => match self.condition {
                         TrackCondition::Wet => SurfaceKind::Wet,
                         TrackCondition::Snow => SurfaceKind::Snow,
                         TrackCondition::Dirt => SurfaceKind::Dirt,
@@ -1700,6 +1805,73 @@ mod tests {
                 .iter()
                 .all(|o| length(sub(g.pos, o.pos)) > 5.0));
         }
+    }
+
+    #[test]
+    fn grid_lane_follows_the_near_side_of_a_parallel_divider() {
+        let mut rw = Runway::fallback_from_bounds(Aabb {
+            min: [-100.0, 0.0, -100.0],
+            max: [100.0, 0.0, 100.0],
+        });
+        rw.grid = vec![
+            GridSlot {
+                pos: [2., 0., 0.],
+                yaw: 0.,
+            },
+            GridSlot {
+                pos: [-2., 0., -8.],
+                yaw: 0.,
+            },
+        ];
+        rw.push_wall_segment([6., -60.], [6., 80.], 0., 0.);
+        let mut centers = [
+            [15., 0., -40.],
+            [15., 0., 0.],
+            [15., 0., 40.],
+            [15., 0., 110.],
+        ];
+        let mut widths = [4.; 4];
+        rw.follow_grid_lane(
+            &mut centers,
+            &mut widths,
+            &[[0., 0., 1.]; 4],
+            |x, z, _| (x < 6. && z < 80.).then_some(0.),
+            |p, _, _, _| (p, 5.),
+        );
+        for p in &centers[..3] {
+            assert!(p[0].abs() < 0.01);
+        }
+        assert_eq!(centers[3][0], 15.);
+    }
+
+    #[test]
+    fn street_grid_material_is_driveable_and_respects_wet_weather() {
+        let mut rw = Runway::fallback_from_bounds(Aabb {
+            min: [-50.0, 0.0, -50.0],
+            max: [50.0, 0.0, 50.0],
+        });
+        rw.road_verts = vec![[0.; 3], [4., 0., 0.], [0., 0., 4.]];
+        rw.road_tris.push(RoadTri {
+            v: [0, 1, 2],
+            surface: 7,
+            flags: 0,
+            normal: [0., 1., 0.],
+        });
+        rw.tri_grid.insert((0, 0), vec![0]);
+        assert_eq!(
+            rw.sample_ground(1., 1., 0.).unwrap().surface,
+            SurfaceKind::Asphalt
+        );
+        rw.set_condition(TrackCondition::Wet);
+        assert_eq!(
+            rw.sample_ground(1., 1., 0.).unwrap().surface,
+            SurfaceKind::Wet
+        );
+        rw.road_tris[0].surface = 3;
+        assert_eq!(
+            rw.sample_ground(1., 1., 0.).unwrap().surface,
+            SurfaceKind::OffTrack
+        );
     }
 
     #[test]

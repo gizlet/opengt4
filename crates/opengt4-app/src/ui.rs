@@ -1119,14 +1119,35 @@ pub fn draw_race_hud_ex(
             hud.rect(lx, ly, lw, lh, [0.03, 0.05, 0.10, 0.82]);
             hud.rect(lx, ly, 4.0 * s, lh, [1.0, 0.84, 0.22, 0.96]);
             hud.rect_outline(lx, ly, lw, lh, 1.1, [0.36, 0.54, 0.82, 0.72]);
-            let rem = (cfg.target_dist_m - p.total_progress).max(0.0);
-            let frac = (p.total_progress / cfg.target_dist_m.max(1.0)).clamp(0.0, 1.0);
-            let hdr = format!(
-                "{}   {}: {:.0}m",
-                cfg.test_code.to_ascii_uppercase(),
-                tr(zh, "FINISH", "终点"),
-                rem
-            );
+            let (hdr, frac) = match cfg.rule {
+                opengt4_sim::race::LicenseRule::KnockDown { required } => {
+                    let hits = race.slalom_cones.iter().filter(|c| c.knocked).count();
+                    (
+                        format!("{}  {hits}/{required}", tr(zh, "CONES", "已撞倒")),
+                        (hits as f32 / f32::from(required.max(1))).min(1.0),
+                    )
+                }
+                opengt4_sim::race::LicenseRule::ConeStop { center, .. } => {
+                    let d = (p.state.pos[0] - center[0]).hypot(p.state.pos[2] - center[2]);
+                    (
+                        format!("{}  {d:.0}m", tr(zh, "STOP BOX", "停车区")),
+                        (1.0 - d / 150.0).clamp(0.0, 1.0),
+                    )
+                }
+                _ => {
+                    let rem = (cfg.target_dist_m - p.total_progress).max(0.0);
+                    let frac = (p.total_progress / cfg.target_dist_m.max(1.0)).clamp(0.0, 1.0);
+                    (
+                        format!(
+                            "{}   {}  {:.0}m",
+                            cfg.test_code.to_ascii_uppercase(),
+                            tr(zh, "FINISH", "终点"),
+                            rem
+                        ),
+                        frac,
+                    )
+                }
+            };
             hud.text_shadow(&hdr, lx + 10.0 * s, ly + 7.0 * s, 1.25 * s, [1.0, 0.92, 0.42, 1.0]);
             // Finish-gate progress bar.
             let bx = lx + 10.0 * s;
@@ -1136,11 +1157,23 @@ pub fn draw_race_hud_ex(
             hud.rect(bx, by, bw * frac, 6.0 * s, [0.28, 0.86, 1.0, 0.96]);
             // Target medal times.
             let [tg, ts, tb] = cfg.target_times;
+            let bronze = if tb > 0.0 {
+                format_lap_time(tb)
+            } else {
+                "—".into()
+            };
+            let targets = format!(
+                "G {}  S {}  B {}",
+                format_lap_time(tg),
+                format_lap_time(ts),
+                bronze
+            );
+            let text_scale = (1.12 * s).min(bw / hud.text_width(&targets, 1.0).max(1.0));
             hud.text_shadow(
-                &format!("G {:.2}s   S {:.2}s   B {:.2}s", tg, ts, tb),
+                &targets,
                 lx + 10.0 * s,
                 ly + 40.0 * s,
-                1.12 * s,
+                text_scale,
                 [0.92, 0.95, 1.0, 0.96],
             );
             let warn = if race.off_track_dq_timer > 0.15 {
@@ -1168,6 +1201,14 @@ pub fn draw_race_hud_ex(
                             )
                         }
                     }
+                    opengt4_sim::race::LicenseRule::KnockDown { .. } => (
+                        tr(zh, "KNOCK DOWN ALL CONES", "撞倒全部目标锥桶").to_string(),
+                        [1.0, 0.72, 0.24, 0.96],
+                    ),
+                    opengt4_sim::race::LicenseRule::ConeStop { .. } => (
+                        tr(zh, "AVOID CONES AND STOP IN BOX", "避开锥桶，在红框内刹停").to_string(),
+                        [1.0, 0.72, 0.24, 0.96],
+                    ),
                     opengt4_sim::race::LicenseRule::ConeSlalom => (
                         tr(zh, "SLALOM — DO NOT HIT CONES", "雪糕筒绕桩 · 严禁碰倒").to_string(),
                         [1.0, 0.72, 0.24, 0.96],
@@ -1308,17 +1349,13 @@ pub fn draw_race_hud_ex(
             tr(zh, "FAIL — DISQUALIFIED", "不合格 — 取消成绩").to_string()
         } else if race.mode == RaceMode::LicenseTest {
             if let Some(ref cfg) = race.license_cfg {
-                let lt = p.finish_time;
-                let [tg, ts, tb] = cfg.target_times;
-                if lt <= tg {
-                    tr(zh, "GOLD AWARD!", "荣获金牌!").to_string()
-                } else if lt <= ts {
-                    tr(zh, "SILVER AWARD!", "荣获银牌!").to_string()
-                } else if lt <= tb {
-                    tr(zh, "BRONZE AWARD!", "荣获铜牌!").to_string()
-                } else {
-                    tr(zh, "FAIL — TIME OVER", "不合格 — 超时").to_string()
+                match cfg.medal(p.finish_time) {
+                    1 => tr(zh, "GOLD AWARD!", "荣获金牌!"),
+                    2 => tr(zh, "SILVER AWARD!", "荣获银牌!"),
+                    3 => tr(zh, "BRONZE AWARD!", "荣获铜牌!"),
+                    _ => tr(zh, "FAIL — TIME OVER", "不合格 — 超时"),
                 }
+                .to_string()
             } else {
                 tr(zh, "FINISH!", "完赛!").to_string()
             }

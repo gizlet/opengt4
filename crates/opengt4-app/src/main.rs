@@ -3,6 +3,7 @@
 
 mod gtmode;
 mod gtmode_ui;
+mod license_check;
 mod race_hud;
 mod save;
 mod ui;
@@ -28,7 +29,7 @@ use opengt4_formats::mpeg2::PssIntroReader;
 use opengt4_formats::pss::scan_iso_pss_streams;
 use opengt4_formats::rep4::Rep4Bank;
 use opengt4_formats::runway::{Runway, SurfaceKind};
-use opengt4_formats::specdb::{title_case_code, SpecDatabase};
+use opengt4_formats::specdb::{title_case_code, LicenseTestRecord, SpecDatabase};
 use opengt4_formats::AssetSource;
 use opengt4_gfx::font::FontConfig;
 use opengt4_gfx::gfx::{BackendPreference, GfxDevice};
@@ -41,13 +42,12 @@ use opengt4_gfx::{
 use opengt4_pack::v2::{BakedCarAsset, PackV2Reader};
 use opengt4_pack::{self, PackFormat, PackMode, PackOptions, PackPreset};
 use opengt4_sim::career::{
-    format_credits, license_test_archetype, license_test_parameters_for, resolve_part_offer,
-    used_car_lot, CareerState, CourseCategory, LicenseArchetype, PartSlot,
+    format_credits, resolve_part_offer, used_car_lot, CareerState, CourseCategory, PartSlot,
 };
 use opengt4_sim::ghost::GhostRecording;
 use opengt4_sim::physics::{CarSpecs, DriveInput};
 use opengt4_sim::race::{
-    AiDifficulty, LicenseConfig, LicenseRule, RaceCameraMode, RaceEntry, RaceMode, RacePhase,
+    AiDifficulty, LicenseConfig, RaceCameraMode, RaceEntry, RaceMode, RacePhase,
     RaceSession, SimParticle,
 };
 use opengt4_sim::replay::{
@@ -56,7 +56,7 @@ use opengt4_sim::replay::{
 use opengt4_sim::{CameraMode, SimCatalog, ViewerCamera};
 
 use crate::gtmode::{
-    license_target_times, CarFilter, CareerRaceKind, GtAction, GtInput, GtLaunchRequest,
+    CarFilter, CareerRaceKind, GtAction, GtInput, GtLaunchRequest,
     GtModeController, KeyBindings, SC_PAGEDOWN, SC_PAGEUP,
 };
 use crate::gtmode_ui::{draw_gtmode_ui_with_art, GtSubPage};
@@ -143,6 +143,7 @@ GAME & VIEWER OPTIONS:
   --headless-stats          Parse target scene, print stats, and exit
   --screenshot <FILE.ppm>   Render one frame offscreen to binary PPM and exit
   --smoke-catalog <N>       Parse N cars & N courses headlessly to check coverage
+  --test-licenses           Check license menus, starts and retries without a window or save
   --test-drive <DIR>        Run automated E2E showroom + race verification & captures
 
 PACK OPTIONS:
@@ -392,6 +393,7 @@ struct AppArgs {
     gtmode_shot: Option<PathBuf>,
     p4_shot: Option<PathBuf>,
     test_career: bool,
+    test_licenses: bool,
 }
 
 fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
@@ -439,6 +441,7 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
         gtmode_shot: None,
         p4_shot: None,
         test_career: false,
+        test_licenses: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -666,6 +669,7 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
                 ));
             }
             "--test-career" => cfg.test_career = true,
+            "--test-licenses" => cfg.test_licenses = true,
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -741,6 +745,9 @@ fn run_app(args: &[String]) -> Result<(), String> {
     }
     if let Some(frames) = cfg.bench_menu_frames {
         return run_bench_menu(&source, &catalog, specdb.as_ref(), &cfg, frames);
+    }
+    if cfg.test_licenses {
+        return license_check::run(&source, pack_v2.as_ref(), &catalog, specdb.as_ref());
     }
     if cfg.test_career {
         return run_test_career(&catalog, specdb.as_ref());
@@ -1030,7 +1037,6 @@ fn cycle_assists(tcs: &mut bool, abs: &mut bool, delta: isize) {
     *abs = states[next].1;
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Read the disc best-line overlay of a license test (`crs/bestline/<region><code>`).
 fn load_license_bestline(source: &AssetSource, code: &str) -> Option<BestLine> {
     let path = source
@@ -1059,9 +1065,30 @@ fn license_line_span(runway: &Runway, line: &BestLine) -> Option<(([f32; 3], f32
     if !(30.0..=len * 1.02).contains(&span) || (span - line_len).abs() > line_len.max(100.0) * 0.35 {
         return None;
     }
-    Some(((s, line.start_yaw()), span.min(len * 0.995)))
+    Some(((s, line.start_yaw()), span))
 }
 
+fn configure_license(source: &AssetSource, sess: &mut RaceSession, test: &LicenseTestRecord) {
+    let has_section = test
+        .settings
+        .and_then(|s| s.section)
+        .and_then(|i| sess.runway.license_sections.get(usize::from(i)))
+        .is_some_and(Option::is_some);
+    let line = if !has_section && test.course_code == sess.course_id {
+        load_license_bestline(source, &test.code)
+            .and_then(|line| license_line_span(&sess.runway, &line))
+    } else {
+        None
+    };
+    sess.set_license_config(LicenseConfig::from_test(
+        test,
+        &sess.course_id,
+        &sess.runway,
+        line,
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_race_session(
     source: &AssetSource,
     pack_v2: Option<&PackV2Reader>,
@@ -1104,7 +1131,8 @@ fn build_race_session(
     let total_cars = if mode == RaceMode::ArcadeRace {
         6.min(catalog.cars.len().max(1))
     } else if mode == RaceMode::LicenseTest && laps == 2 {
-        2.min(catalog.cars.len().max(1))
+        // A one-model pack can use another paint of the same car for the guide.
+        2
     } else {
         1
     };
@@ -2746,12 +2774,7 @@ fn run_game(
                                                     format!("{}  FAIL ({reason})", test.code.to_uppercase())
                                                 } else {
                                                     let lt = ev.last_completed_lap.unwrap_or(sess.player().finish_time);
-                                                    let [tg, ts, tb] = sess
-                                                        .license_cfg
-                                                        .as_ref()
-                                                        .map(|c| c.target_times)
-                                                        .unwrap_or_else(|| license_target_times(sess.runway.track_length, test.tier));
-                                                    let medal = if lt <= tg { 1 } else if lt <= ts { 2 } else if lt <= tb { 3 } else { 0 };
+                                                    let medal = sess.license_cfg.as_ref().map_or(0, |cfg| cfg.medal(lt));
                                                     let pay = career.record_license_finish_full(
                                                         test, medal, &catalog.cars, specdb,
                                                     );
@@ -3181,32 +3204,7 @@ fn run_game(
                         sess.racers[pi].specs = tuned;
                         sess.bspec_order = req.bspec.then_some((3, false));
                         if let CareerRaceKind::License { ref test } = req.kind {
-                            let arch = license_test_archetype(test.tier, test.number);
-                            let (mut dist_m, rolling, targets) =
-                                license_test_parameters_for(test, sess.runway.track_length);
-                            let start_pose = load_license_bestline(source, &test.code)
-                                .and_then(|line| license_line_span(&sess.runway, &line))
-                                .map(|(pose, span_m)| {
-                                    dist_m = span_m;
-                                    pose
-                                });
-                            let rule = match arch {
-                                LicenseArchetype::BrakingZone => LicenseRule::BrakingZone {
-                                    stop_start_m: (dist_m - 18.0).max(60.0),
-                                    stop_end_m: dist_m + 18.0,
-                                },
-                                LicenseArchetype::ConeSlalom => LicenseRule::ConeSlalom,
-                                LicenseArchetype::PaceCar => LicenseRule::PaceCar,
-                                LicenseArchetype::SectorTimeAttack => LicenseRule::SectorTimeAttack,
-                            };
-                            sess.set_license_config(LicenseConfig {
-                                test_code: test.code.clone(),
-                                target_times: targets,
-                                target_dist_m: dist_m,
-                                rolling_start: rolling,
-                                rule,
-                                start_pose,
-                            });
+                            configure_license(source, &mut sess, test);
                         }
                         sess.camera.mode = camera_mode;
                         sess.reapply_start_camera();

@@ -9,13 +9,13 @@ use opengt4_formats::specdb::{
 };
 use opengt4_gfx::sdl::*;
 use opengt4_sim::career::{
-    classify_course_category, dealership_price_cr, format_credits, license_test_archetype,
+    classify_course_category, dealership_price_cr, format_credits, license_archetype_for,
     license_test_parameters_for, license_loaner_car, resolve_part_offer, tire_price_cr,
     used_car_lot, CareerState, CourseCategory, LicenseArchetype, PartSlot, UsedCarOffer,
     CHASSIS_PRICE_CR, OIL_PRICE_CR, REPAINT_PRICE_CR, WASH_PRICE_CR, WING_PRICE_CR,
 };
 use opengt4_sim::physics::{CarSpecs, TireCompound, TuningSetup};
-use opengt4_sim::race::{AiDifficulty, RaceMode};
+use opengt4_sim::race::{format_lap_time, AiDifficulty, RaceMode};
 use opengt4_sim::replay::{list_saved_replays, ReplaySummary};
 
 use crate::gtmode_ui::{GtListItem, GtModeFrame, GtSubPage, GtTabBar};
@@ -266,7 +266,7 @@ pub struct GtLaunchRequest {
     pub kind: CareerRaceKind,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GtInput {
     pub up: bool,
     pub down: bool,
@@ -946,7 +946,7 @@ impl GtModeController {
                                 .or_else(|| cars.first().cloned())
                                 .unwrap_or_default();
                             if cid.is_empty() { return GtAction::None; }
-                            let arch = license_test_archetype(test.tier, test.number);
+                            let arch = license_archetype_for(&test);
                             return GtAction::Launch(GtLaunchRequest {
                                 car_id: cid,
                                 paint_idx: 0,
@@ -1412,7 +1412,7 @@ impl GtModeController {
                         for l in &list {
                             let (play_crs, exact) = resolve_playable_course(&l.course_code, courses);
                             let crs_nm = db.course_name(&play_crs, zh);
-                            let arch = license_test_archetype(l.tier, l.number);
+                            let arch = license_archetype_for(l);
                             let tag = arch.label(zh).to_string();
                             let mut it = GtListItem::simple(
                                 l.display_name(zh),
@@ -1433,8 +1433,8 @@ impl GtModeController {
                             format!("LICENSE {tlabel} ({brz}/{tot}  GOLD:{gld_c})")
                         };
                         if let Some(&l) = list.get(self.sel.min(list.len().saturating_sub(1))) {
-                            let arch = license_test_archetype(l.tier, l.number);
-                            let (dist_m, rolling, [tg, ts, tb]) =
+                            let arch = license_archetype_for(l);
+                            let (_, rolling, [tg, ts, tb]) =
                                 license_test_parameters_for(l, 25_000.0);
                             let loaner = license_loaner_car(l, cars, Some(db))
                                 .map(|id| car_name_short(Some(db), &id, zh))
@@ -1444,32 +1444,38 @@ impl GtModeController {
                                 arch.label(zh).into(),
                                 gld,
                             ));
+                            let bronze = if tb > 0.0 {
+                                format_lap_time(tb)
+                            } else {
+                                (if zh { "完成即可" } else { "Finish" }).into()
+                            };
+                            for (label, time) in [
+                                (if zh { "金牌" } else { "GOLD" }, format_lap_time(tg)),
+                                (if zh { "银牌" } else { "SILVER" }, format_lap_time(ts)),
+                                (if zh { "铜牌" } else { "BRONZE" }, bronze),
+                            ] {
+                                detail_lines.push((label.into(), time, wht));
+                            }
                             detail_lines.push((
-                                if zh { "金 / 银 / 铜" } else { "G / S / B" }.into(),
-                                format!("{} / {} / {}", fmt_mss(tg), fmt_mss(ts), fmt_mss(tb)),
-                                wht,
-                            ));
-                            detail_lines.push((
-                                if zh { "指定考车" } else { "LOANER" }.into(),
+                                if zh { "考车" } else { "LOANER" }.into(),
                                 loaner,
                                 cyn,
                             ));
+                            let start = match l.settings.map(|s| s.start_speed_kmh) {
+                                Some(speed) if speed > 0 => format!("{speed} km/h"),
+                                _ if rolling => (if zh { "动态" } else { "Rolling" }).into(),
+                                _ => (if zh { "静止" } else { "Standing" }).into(),
+                            };
                             detail_lines.push((
-                                if zh { "赛段 / 发车" } else { "DIST / START" }.into(),
-                                format!(
-                                    "{:.0} m  ({})",
-                                    dist_m,
-                                    if rolling {
-                                        if zh { "动态" } else { "ROLLING" }
-                                    } else if zh {
-                                        "静止"
-                                    } else {
-                                        "STANDING"
-                                    }
-                                ),
+                                if zh { "发车" } else { "START" }.into(),
+                                start,
                                 wht,
                             ));
                             detail_note = match (arch, zh) {
+                                (LicenseArchetype::KnockDown(_), true) => "撞倒场内全部目标锥桶，按完成时间评定成绩。",
+                                (LicenseArchetype::KnockDown(_), false) => "Knock down every target cone as quickly as possible.",
+                                (LicenseArchetype::ConeStop, true) => "绕开锥桶，驶入红框并完全停车。",
+                                (LicenseArchetype::ConeStop, false) => "Avoid all cones and stop inside the red box.",
                                 (LicenseArchetype::BrakingZone, true) => "加速冲刺后精准制动，必须在红色刹停框内完全停稳！冲出红框直接判负。",
                                 (LicenseArchetype::BrakingZone, false) => "Accelerate hard and come to a full stop inside the red braking box. Overshooting = instant DQ!",
                                 (LicenseArchetype::ConeSlalom, true) => "高速蛇形绕过赛道全部橙白雪糕筒冲线！碰倒任意雪糕筒立即判负。",
@@ -1700,18 +1706,6 @@ pub fn resolve_playable_course(raw_code: &str, available: &[String]) -> (String,
     (available[(h as usize) % available.len()].clone(), false)
 }
 
-pub fn license_target_times(runway_len_m: f32, tier: u8) -> [f32; 3] {
-    let gold_mps = match tier {
-        0 => 32.0,
-        1 => 35.5,
-        2 => 38.5,
-        3 => 41.5,
-        _ => 44.5,
-    };
-    let g = (runway_len_m.max(400.0) / gold_mps).max(15.0);
-    [g, g * 1.12, g * 1.28]
-}
-
 fn nav_list(sel: &mut usize, len: usize, up: bool, down: bool, step: usize) {
     if len == 0 {
         *sel = 0;
@@ -1745,11 +1739,4 @@ fn drivetrain_str(code: u8) -> &'static str {
 
 fn car_name_short(db: Option<&SpecDatabase>, car_id: &str, zh: bool) -> String {
     db.map_or_else(|| car_id.to_string(), |d| d.car_name(car_id, zh, true).to_string())
-}
-
-/// `m:ss.s` medal-time label (e.g. `0:30.0`, `5:47.0`).
-fn fmt_mss(t: f32) -> String {
-    let t = t.max(0.0);
-    let m = (t / 60.0).floor() as u32;
-    format!("{m}:{:04.1}", t - m as f32 * 60.0)
 }

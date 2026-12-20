@@ -131,12 +131,106 @@ pub struct GroundHit {
     pub surface: SurfaceKind,
 }
 
+/// Placed course objects. The cone trials use kinds 0, 1 and 2.
+#[derive(Debug, Clone, Copy)]
+pub struct CourseMarker {
+    pub kind: u32,
+    pub pos: Vec3,
+}
+
+fn course_markers(data: &[u8]) -> Vec<CourseMarker> {
+    if data.len() < 0xa0 {
+        return Vec::new();
+    }
+    let count = r_u16(data, 0x44) as usize;
+    let offset = r_u32(data, 0x70) as usize;
+    if offset < 0xa0 || data.len().saturating_sub(offset) < count * 32 {
+        return Vec::new();
+    }
+    data[offset..offset + count * 32]
+        .chunks_exact(32)
+        .filter_map(|b| {
+            let pos = [r_f32(b, 8), r_f32(b, 12), r_f32(b, 16)];
+            pos.iter().all(|c| c.is_finite()).then_some(CourseMarker {
+                kind: r_u32(b, 0),
+                pos,
+            })
+        })
+        .collect()
+}
+
+/// Timed gates in ribbon meters, plus the course's standing-start slot if present.
+#[derive(Debug, Clone, Copy)]
+pub struct LicenseSection {
+    pub start_m: f32,
+    pub finish_m: f32,
+    pub grid: Option<GridSlot>,
+}
+
+impl LicenseSection {
+    pub fn distance(&self, length: f32) -> f32 {
+        let span = self.finish_m - self.start_m;
+        if span < 0.0 {
+            span + length
+        } else {
+            span
+        }
+    }
+}
+
+// Preserve empty slots so that RACE section selectors cannot silently change indices.
+fn license_sections(data: &[u8], length: f32) -> Vec<Option<LicenseSection>> {
+    if data.len() < 0xa0 || !length.is_finite() || length <= 0.0 {
+        return Vec::new();
+    }
+    let count = r_u16(data, 0x54) as usize;
+    let offset = r_u32(data, 0x9c) as usize;
+    if count > 255 || offset < 0xa0 || data.len().saturating_sub(offset) < count * 32 {
+        return Vec::new();
+    }
+    let table_end = offset + count * 32;
+    data[offset..table_end]
+        .chunks_exact(32)
+        .map(|record| {
+            let start_m = r_f32(record, 0);
+            let finish_m = r_f32(record, 4);
+            if !(0.0..=length).contains(&start_m) || !(0.0..=length).contains(&finish_m) {
+                return None;
+            }
+            let offset = r_u32(record, 20) as usize;
+            let grid = if r_u16(record, 10) > 0
+                && offset >= table_end
+                && data.len().saturating_sub(offset) >= 16
+            {
+                let pos = [
+                    r_f32(data, offset),
+                    r_f32(data, offset + 4),
+                    r_f32(data, offset + 8),
+                ];
+                let yaw = r_f32(data, offset + 12);
+                (pos.iter().all(|c| c.is_finite()) && yaw.is_finite())
+                    .then_some(GridSlot { pos, yaw })
+            } else {
+                None
+            };
+            let section = LicenseSection {
+                start_m,
+                finish_m,
+                grid,
+            };
+            (section.distance(length) > 0.0).then_some(section)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct Runway {
     pub track_length: f32,
     pub bounds: Aabb,
     pub grid: Vec<GridSlot>,
     pub checkpoints: Vec<f32>,
+    pub license_sections: Vec<Option<LicenseSection>>,
+    pub markers: Vec<CourseMarker>,
     /// Ordered ribbon points from start/finish around the track.
     pub ribbon: Vec<RibbonPoint>,
     pub road_verts: Vec<Vec3>,
@@ -406,6 +500,8 @@ impl Runway {
             bounds,
             grid,
             checkpoints,
+            license_sections: license_sections(&data[..bound], track_length),
+            markers: course_markers(&data[..bound]),
             ribbon,
             road_verts,
             road_tris,
@@ -1319,6 +1415,8 @@ impl Runway {
             bounds,
             grid: Vec::new(),
             checkpoints: vec![acc * 0.33, acc * 0.66],
+            license_sections: Vec::new(),
+            markers: Vec::new(),
             ribbon,
             road_verts: Vec::new(),
             road_tris: Vec::new(),
@@ -1418,6 +1516,29 @@ fn segment_intersect_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_sections_keep_indices_wrap_and_validate_grid_offsets() {
+        let mut data = [0u8; 0x110];
+        data[0x54] = 3;
+        data[0x9c] = 0xa0;
+        data[0xc0..0xc4].copy_from_slice(&975f32.to_le_bytes());
+        data[0xc4..0xc8].copy_from_slice(&125f32.to_le_bytes());
+        data[0xca] = 1;
+        data[0xd4..0xd8].copy_from_slice(&0x100u32.to_le_bytes());
+        data[0x100..0x104].copy_from_slice(&3.5f32.to_le_bytes());
+        data[0xe0..0xe4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let slots = license_sections(&data, 1000.0);
+        assert_eq!(slots.len(), 3);
+        assert!(slots[0].is_none() && slots[2].is_none());
+        assert_eq!(slots[1].unwrap().distance(1000.0), 150.0);
+        assert_eq!(slots[1].unwrap().grid.unwrap().pos[0], 3.5);
+        data[0xd4..0xd8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(license_sections(&data, 1000.0)[1].unwrap().grid.is_none());
+        assert!(license_sections(&data[..0xff], 1000.0).is_empty());
+        data[0x9c..0xa0].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(license_sections(&data, 1000.0).is_empty());
+    }
 
     #[test]
     fn fallback_runway_projection_works() {
@@ -1545,6 +1666,8 @@ mod tests {
             },
             grid: Vec::new(),
             checkpoints: vec![acc * 0.33, acc * 0.66],
+            license_sections: Vec::new(),
+            markers: Vec::new(),
             ribbon,
             road_verts: Vec::new(),
             road_tris: Vec::new(),

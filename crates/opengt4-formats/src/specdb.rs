@@ -435,6 +435,27 @@ pub struct LicenseTestRecord {
     pub name_en: String,
     pub name_zh: String,
     pub course_code: String,
+    /// Disc `[gold, silver, bronze]` target times in seconds (from `RACE.dbt`), when present.
+    pub medal_times_sec: Option<[f32; 3]>,
+}
+
+/// Decode the `[gold, silver, bronze]` license target times stored as three
+/// `(minutes, seconds)` byte pairs at offset 120 of a license `RACE.dbt` row. A missing bronze
+/// (two-medal special tests) is derived from the gold/silver spacing.
+pub fn decode_license_medal_times(row: &[u8]) -> Option<[f32; 3]> {
+    let b = row.get(120..126)?;
+    let t = |m: u8, s: u8| -> Option<f32> { (s < 60).then(|| f32::from(m) * 60.0 + f32::from(s)) };
+    let gold = t(b[0], b[1])?;
+    let silver = t(b[2], b[3])?;
+    if gold <= 0.0 || silver < gold {
+        return None;
+    }
+    let bronze = match t(b[4], b[5])? {
+        x if x == 0.0 => silver + (silver - gold).max(gold * 0.04) * 2.0,
+        x if x >= silver => x,
+        _ => return None,
+    };
+    Some([gold, silver, bronze])
 }
 
 impl LicenseTestRecord {
@@ -893,6 +914,7 @@ impl SpecDatabase {
                         },
                         name_zh: if gtmode_is_cjk { loc } else { String::new() },
                         course_code,
+                        medal_times_sec: decode_license_medal_times(row),
                     });
                     continue;
                 }
@@ -1842,5 +1864,23 @@ mod tests {
             pick_specdb_region(&jp_files, "_StrDB.sdb", &["american", "british", "japanese"]),
             Some("japanese")
         );
+    }
+
+    #[test]
+    fn decodes_license_medal_minute_second_pairs() {
+        let mut row = vec![0u8; 151];
+        row[120..126].copy_from_slice(&[0, 30, 0, 31, 0, 33]);
+        assert_eq!(decode_license_medal_times(&row), Some([30.0, 31.0, 33.0]));
+        row[120..126].copy_from_slice(&[5, 47, 6, 9, 6, 43]);
+        assert_eq!(decode_license_medal_times(&row), Some([347.0, 369.0, 403.0]));
+        // Two-medal special test: bronze derived from the gold/silver spacing.
+        row[120..126].copy_from_slice(&[0, 11, 0, 13, 0, 0]);
+        assert_eq!(decode_license_medal_times(&row), Some([11.0, 13.0, 17.0]));
+        // Invalid seconds or out-of-order medals are rejected.
+        row[120..126].copy_from_slice(&[0, 70, 0, 71, 0, 72]);
+        assert_eq!(decode_license_medal_times(&row), None);
+        row[120..126].copy_from_slice(&[0, 40, 0, 30, 0, 50]);
+        assert_eq!(decode_license_medal_times(&row), None);
+        assert_eq!(decode_license_medal_times(&row[..100]), None);
     }
 }

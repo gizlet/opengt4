@@ -40,7 +40,7 @@ use opengt4_gfx::{
 use opengt4_pack::v2::{BakedCarAsset, PackV2Reader};
 use opengt4_pack::{self, PackFormat, PackMode, PackOptions, PackPreset};
 use opengt4_sim::career::{
-    format_credits, license_test_archetype, license_test_parameters, resolve_part_offer,
+    format_credits, license_test_archetype, license_test_parameters_for, resolve_part_offer,
     used_car_lot, CareerState, CourseCategory, LicenseArchetype, PartSlot,
 };
 use opengt4_sim::ghost::GhostRecording;
@@ -3150,11 +3150,8 @@ fn run_game(
                         sess.bspec_order = req.bspec.then_some((3, false));
                         if let CareerRaceKind::License { ref test } = req.kind {
                             let arch = license_test_archetype(test.tier, test.number);
-                            let (dist_m, rolling, targets) = license_test_parameters(
-                                sess.runway.track_length,
-                                test.tier,
-                                test.number,
-                            );
+                            let (dist_m, rolling, targets) =
+                                license_test_parameters_for(test, sess.runway.track_length);
                             let rule = match arch {
                                 LicenseArchetype::BrakingZone => LicenseRule::BrakingZone {
                                     stop_start_m: (dist_m - 18.0).max(60.0),

@@ -1113,6 +1113,41 @@ pub fn license_test_parameters(track_length: f32, tier: u8, number: u8) -> (f32,
     (target_dist_m, rolling_start, [gold, silver, bronze])
 }
 
+/// Like [`license_test_parameters`], but uses the disc's own `[gold, silver, bronze]` target
+/// times when the record carries them. The test distance is then derived from the disc gold time
+/// with the same per-archetype pace model (so the synthesized Gold ghost and the finish gate stay
+/// consistent). If that distance exceeds one lap of the mounted course (substitute course), the
+/// distance is capped to one lap and the times scaled by the same factor.
+pub fn license_test_parameters_for(test: &LicenseTestRecord, track_length: f32) -> (f32, bool, [f32; 3]) {
+    let base = license_test_parameters(track_length, test.tier, test.number);
+    let Some(disc) = test.medal_times_sec else {
+        return base;
+    };
+    let rolling = base.1;
+    let (pace_mps, start_pen) = match license_test_archetype(test.tier, test.number) {
+        LicenseArchetype::BrakingZone => (22.0f32, 4.8f32),
+        LicenseArchetype::ConeSlalom => (24.5, 3.4),
+        _ => (
+            match test.tier {
+                0 => 31.0,
+                1 => 35.0,
+                2 => 39.0,
+                3 => 43.0,
+                _ => 47.0,
+            },
+            if rolling { 1.2 } else { 3.2 },
+        ),
+    };
+    let want = ((disc[0] - start_pen).max(4.0) * pace_mps).max(120.0);
+    let lap = track_length.max(300.0) * 0.98;
+    if want <= lap {
+        (want, rolling, disc)
+    } else {
+        let k = lap / want;
+        (lap, rolling, disc.map(|t| start_pen + (t - start_pen) * k))
+    }
+}
+
 /// Deterministically assign a tier-appropriate loaner car from the mounted catalog so any
 /// license test is immediately playable (even on Day 1 before purchasing a garage car).
 pub fn pick_license_loaner_car(
@@ -1247,6 +1282,7 @@ mod tests {
                 name_en: "B-1".into(),
                 name_zh: "B-1".into(),
                 course_code: "c1".into(),
+                medal_times_sec: None,
             },
             LicenseTestRecord {
                 code: "b0002".into(),
@@ -1255,6 +1291,7 @@ mod tests {
                 name_en: "B-2".into(),
                 name_zh: "B-2".into(),
                 course_code: "c1".into(),
+                medal_times_sec: None,
             },
         ];
         let cars: Vec<String> = (0..6).map(|i| format!("car_{i}")).collect();
@@ -1279,5 +1316,29 @@ mod tests {
         assert_eq!(c.garage.len(), 3); // All-Bronze + All-Silver + All-Gold!
         assert_eq!(c.license_tier_progress(0, Some(&db)), (2, 2, 2, 2));
         assert!(pick_license_loaner_car(4, 1, &cars, Some(&db)).is_some());
+    }
+
+    #[test]
+    fn disc_medal_times_drive_license_distance_and_cap_to_one_lap() {
+        let mut t = LicenseTestRecord {
+            code: "a0010".into(),
+            tier: 1,
+            number: 10,
+            name_en: String::new(),
+            name_zh: String::new(),
+            course_code: "c".into(),
+            medal_times_sec: Some([168.0, 171.0, 183.0]),
+        };
+        // Long enough course: disc times are kept exactly; distance follows the pace model.
+        let (d, _, tt) = license_test_parameters_for(&t, 10_000.0);
+        assert_eq!(tt, [168.0, 171.0, 183.0]);
+        assert!((d - (168.0 - 3.2) * 35.0).abs() < 1.0, "d={d}");
+        // Short substitute course: one-lap cap with proportionally scaled targets.
+        let (d2, _, tt2) = license_test_parameters_for(&t, 2_000.0);
+        assert!((d2 - 1960.0).abs() < 0.5);
+        assert!(tt2[0] < 168.0 && tt2[0] < tt2[1] && tt2[1] < tt2[2]);
+        // No disc data: falls back to the tier model.
+        t.medal_times_sec = None;
+        assert_eq!(license_test_parameters_for(&t, 2_000.0), license_test_parameters(2_000.0, 1, 10));
     }
 }

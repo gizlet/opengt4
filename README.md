@@ -65,6 +65,12 @@ This v2 preset includes every available car and all license courses referenced b
 
 On compact open practice pads with incomplete routing data the engine can construct a circular reference path for AI and recovery. It checks the lane against the existing surface and barriers first. License challenges retain their original starting positions, cone placements and objectives.
 
+### Check wall recovery and full-lap progress
+
+Set `OPENGT4_TORTURE_PACK` to a local v2 pack and run `cargo test --release -p opengt4-app --test collision_torture -- --nocapture`. Use `OPENGT4_TORTURE_ONLY` with a comma-separated list of course identifiers to repeat specific runs. Without a pack the test exits immediately.
+
+The test applies 60 seconds of deliberate impacts in a six-car field and runs a separate single-car cruise. Circuits must meet the 90-second progress check and complete a lap within a bounded time. Point-to-point cruises stop at 80% of the route to leave room for braking. Each sampled car center needs a road surface throughout the run.
+
 ### Handheld frame timing
 
 Panfrost GLES can submit completed scene and bloom passes while the CPU prepares later work. Automatic 3D resolution ranges from 0.50 to 0.80 on these devices, uses 30-frame timing windows, and waits for three fast windows before increasing the render scale. The HUD remains at the output resolution. A saved manual scale or an explicit `--render-scale` disables automatic adjustment during play.

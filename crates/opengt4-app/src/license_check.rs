@@ -169,6 +169,15 @@ pub fn run(
             }
         }
         let start = sess.player().state.pos;
+        if sess.course_id == test.course_code
+            && !sess.runway.road_tris.is_empty()
+            && sess
+                .runway
+                .sample_ground(start[0], start[2], start[1])
+                .is_none_or(|h| !h.surface.is_drivable() || (h.y - start[1]).abs() > 2.0)
+        {
+            errors.push(format!("{} unsupported starting position", test.code));
+        }
         if (sess.player().state.speed_kmh() - f32::from(speed)).abs() > 0.1
             || !(cfg.target_dist_m > 0.0 && cfg.target_dist_m.is_finite())
             || test.medal_times_sec.is_some_and(|t| t != cfg.target_times)

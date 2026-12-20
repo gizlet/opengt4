@@ -184,7 +184,27 @@ impl LicenseConfig {
                         yaw: rp.tangent[0].atan2(rp.tangent[2]),
                     };
                     let mut origin = gate;
-                    if let Some(slot) = section.grid.filter(|_| speed == 0) {
+                    // A coarse street ribbon can cut across a gap behind a
+                    // barrier. Use the recorded section slot for a rolling
+                    // start only when the timing gate has no usable pavement.
+                    let unsupported = !runway.road_tris.is_empty()
+                        && runway
+                            .sample_ground(rp.center[0], rp.center[2], rp.center[1])
+                            .is_none_or(|h| {
+                                !h.surface.is_drivable() || (h.y - rp.center[1]).abs() > 2.0
+                            });
+                    if let Some(slot) = section.grid.filter(|s| {
+                        speed == 0
+                            || (unsupported
+                                && runway
+                                    .sample_ground(s.pos[0], s.pos[2], s.pos[1])
+                                    .is_some_and(|h| {
+                                        h.surface.is_drivable() && (h.y - s.pos[1]).abs() < 2.
+                                    })
+                                && runway
+                                    .resolve_walls(s.pos[0], s.pos[2], s.pos[1], 1.1)
+                                    .is_none())
+                    }) {
                         let [x, y, z] = slot.pos;
                         let alignment =
                             slot.yaw.sin() * rp.tangent[0] + slot.yaw.cos() * rp.tangent[2];
@@ -207,7 +227,7 @@ impl LicenseConfig {
                         }
                     }
                     if let Some(hit) =
-                        runway.sample_ground(pose.pos[0], pose.pos[2], pose.pos[1] + 2.0)
+                        runway.sample_ground(pose.pos[0], pose.pos[2], pose.pos[1])
                     {
                         pose.pos[1] = hit.y;
                     }
@@ -1209,7 +1229,9 @@ impl RaceSession {
         self.guide_lap = None;
         self.setup_license_props();
         // Generate from the selected start, after moving off the default grid.
-        self.best_ghost = ghost.then(|| self.synthesize_gold_ghost(target_dist, gold_t, rolling));
+        self.best_ghost = ghost
+            .then(|| self.synthesize_gold_ghost(target_dist, gold_t, rolling))
+            .filter(|recording| !recording.samples.is_empty());
         if self.phase == RacePhase::Racing {
             self.launch_license_car();
         }
@@ -1452,6 +1474,21 @@ impl RaceSession {
             }
             if k < steps && w_sum > 1e-4 {
                 dist += target_dist_m * (weights[k] / w_sum);
+            }
+        }
+        // The player can be on a recorded lane beside the coarse guide.
+        // Omit the synthetic reference if a connected start cannot be found.
+        if let Some(car) = self.racers.get(self.player_idx) {
+            if rolling_start
+                && !crate::guide::align_reference(
+                    &self.runway,
+                    car.state.pos,
+                    start_v,
+                    target_dist_m,
+                    &mut samples,
+                )
+            {
+                samples.clear();
             }
         }
         GhostRecording {
@@ -3663,6 +3700,51 @@ mod tests {
         assert_eq!(cfg.medal(f32::NAN), 0);
         let alternate =
             LicenseConfig::from_test(&test, "other", &runway, Some((([0.0; 3], 0.0), 12.0)));
+        // A displaced grid must not override a well-supported timing gate.
+        let rp = runway.sample_ribbon_at(start).unwrap();
+        runway.license_sections[0].as_mut().unwrap().grid = Some(GridSlot {
+            pos: [rp.center[0] + 1., rp.center[1], rp.center[2]],
+            yaw: rp.tangent[0].atan2(rp.tangent[2]),
+        });
+        let regular = LicenseConfig::from_test(&test, "circuit", &runway, None);
+        assert_eq!(regular.start_pose, cfg.start_pose);
+        let mut data = [0u8; 256];
+        data[..4].copy_from_slice(b"RNW4");
+        data[8..12].copy_from_slice(&256u32.to_le_bytes());
+        data[0x46] = 3;
+        data[0x48] = 1;
+        data[0x74] = 160;
+        data[0x78] = 208;
+        data[176..180].copy_from_slice(&8f32.to_le_bytes());
+        data[200..204].copy_from_slice(&8f32.to_le_bytes());
+        data[210] = 1;
+        data[212] = 2;
+        let mut patch = Runway::parse(&data).unwrap();
+        patch.track_length = 200.;
+        patch.is_circuit = false;
+        patch.ribbon = [-4., 6.]
+            .into_iter()
+            .map(|z| opengt4_formats::runway::RibbonPoint {
+                center: [-1., 0., z],
+                v_coord: z + 5.,
+                tangent: [0., 0., 1.],
+                half_width: 6.,
+                ..rp
+            })
+            .collect();
+        let slot = GridSlot {
+            pos: [2., 0., 2.],
+            yaw: 0.,
+        };
+        patch.license_sections.push(Some(LicenseSection {
+            start_m: 7.,
+            finish_m: 137.,
+            grid: Some(slot),
+        }));
+        let repaired = LicenseConfig::from_test(&test, "circuit", &patch, None);
+        assert_eq!(repaired.start_pose, Some((slot.pos, slot.yaw)));
+        assert_eq!(repaired.start_speed_kmh, 108);
+        assert_eq!(repaired.target_dist_m, 130.);
         assert!(alternate.start_pose.is_none());
         assert_eq!(alternate.target_times, cfg.target_times);
         test.settings.as_mut().unwrap().finish = LicenseFinish::GuideLap;

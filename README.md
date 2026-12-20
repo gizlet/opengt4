@@ -53,7 +53,7 @@ Run `opengt4 --data <PACK> --test-licenses` or `opengt4 --iso <DISC> --test-lice
 
 The lead car follows a generated route on the collision mesh. Its speed varies with curvature, acceleration and braking, and the schedule keeps an 18 m head start at the gold time. Retries reuse the route. Passing the guide or making contact still disqualifies the player. When the engine cannot construct a connected path it falls back to ordinary opponent driving, which the check flags on matching courses.
 
-The reader combines the three minute/second pairs with their millisecond fields. Two-target challenges treat a clean finish as bronze. Rolling starts put the car at the timed gate at the recorded speed. Missing course sections fall back to a matching driving line or an estimated distance. Unmarked cone fields use a stop bay beyond the last obstacle. The check does not certify complete laps or visual fidelity.
+The reader combines the three minute/second pairs with their millisecond fields. Two-target challenges treat a clean finish as bronze. Rolling starts use the recorded speed at the timed gate. If an interpolated gate falls outside the road mesh, a supported, aligned section slot can replace it. The finish gate stays fixed. The license check verifies that each matching start has a drivable surface. Missing course sections fall back to a matching driving line or an estimated distance. Unmarked cone fields use a stop bay beyond the last obstacle. The check does not certify complete laps or visual fidelity.
 
 ### Build a full personal pack
 

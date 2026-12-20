@@ -217,6 +217,71 @@ fn repair(rw: &Runway, points: &mut [Point]) -> bool {
     true
 }
 
+/// A displaced rolling start can put the nominal reference across a wall.
+/// Reuse the connected-ground search on a uniform distance grid, then retain
+/// the original time samples and the selected car's actual starting position.
+pub(crate) fn align_reference(
+    rw: &Runway,
+    start: Vec3,
+    start_v: f32,
+    distance: f32,
+    samples: &mut [crate::ghost::GhostSample],
+) -> bool {
+    let Some(first) = samples.first() else {
+        return false;
+    };
+    if length(sub(first.pos, start)) < 4.0 || samples.len() < 3 || rw.road_tris.is_empty() {
+        return true;
+    }
+    if !(10.0..=100000.0).contains(&distance) {
+        return false;
+    }
+    let count = (distance / 2.0).ceil() as usize;
+    let mut points = Vec::with_capacity(count + 1);
+    for i in 0..=count {
+        let progress = distance * i as f32 / count as f32;
+        let Some(p) = rw.sample_ribbon_at(start_v + progress) else {
+            return false;
+        };
+        points.push(Point {
+            pos: p.center,
+            progress,
+            speed: 0.,
+            time: 0.,
+        });
+    }
+    points[0].pos = start;
+    if !repair(rw, &mut points) {
+        return false;
+    }
+    let mut accumulated = 0.;
+    for i in 1..=count {
+        let a = &points[i - 1];
+        let b = &points[i];
+        let curvature = rw
+            .sample_ribbon_at(start_v + b.progress)
+            .map_or(0., |p| p.curvature);
+        accumulated += length(sub(b.pos, a.pos)) * (1. + curvature * 48.).sqrt();
+        points[i].time = accumulated;
+    }
+    let duration = samples[samples.len() - 1].t.max(0.001);
+    for p in samples {
+        let at = p.t * accumulated / duration;
+        let j = points.partition_point(|p| p.time < at).clamp(1, count);
+        let (a, b) = (&points[j - 1], &points[j]);
+        let dir = sub(b.pos, a.pos);
+        p.pos = add(
+            a.pos,
+            scale_v3(
+                dir,
+                ((at - a.time) / (b.time - a.time).max(0.001)).clamp(0., 1.),
+            ),
+        );
+        p.yaw = dir[0].atan2(dir[2]);
+    }
+    true
+}
+
 impl GuideLap {
     pub(crate) fn new(rw: &Runway, start: f32, distance: f32, gold: f32) -> Option<Self> {
         if !(5.0..=3600.).contains(&gold) || !(50.0..=100000.).contains(&distance) {

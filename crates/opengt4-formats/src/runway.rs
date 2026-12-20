@@ -699,6 +699,63 @@ impl Runway {
         }
     }
 
+    /// Two distant timing stations can snap to the same curb, followed by
+    /// a short excursion back onto a service lane. Only reconnect a fold
+    /// when it returns to the incoming direction on continuous open pavement.
+    fn repair_folds(&self, centers: &mut [Vec3], widths: &mut [f32]) {
+        let n = centers.len();
+        for i in 1..n.saturating_sub(2) {
+            let a = centers[i];
+            if length(sub(centers[i + 1], a)) >= 1.0 {
+                continue;
+            }
+            let incoming = normalize(sub(a, centers[i - 1]));
+            let outgoing = normalize(sub(centers[i + 2], centers[i + 1]));
+            if dot(incoming, outgoing) >= -0.5 {
+                continue;
+            }
+            for end in i + 3..(i + 9).min(n) {
+                let b = centers[end];
+                let delta = sub(b, a);
+                let len = length(delta);
+                if !(10.0..=60.0).contains(&len)
+                    || dot(incoming, delta) < 0.8 * len
+                    || (b[1] - a[1]).abs() > 3.0
+                {
+                    continue;
+                }
+                let span = self.ribbon[end].v_coord - self.ribbon[i].v_coord;
+                if span <= 0.0 {
+                    continue;
+                }
+                let sample = |t: f32| {
+                    let x = a[0] + t * delta[0];
+                    let y = a[1] + t * delta[1];
+                    let z = a[2] + t * delta[2];
+                    let hit = self.sample_ground(x, z, y)?;
+                    (hit.surface.is_drivable()
+                        && (hit.y - y).abs() < 1.0
+                        && self.resolve_walls(x, z, hit.y, 1.5).is_none())
+                    .then_some([x, hit.y, z])
+                };
+                let steps = len.ceil() as usize;
+                if !(0..=steps).all(|j| sample(j as f32 / steps as f32).is_some()) {
+                    continue;
+                }
+                let replacements: Option<Vec<_>> = self.ribbon[i + 1..end]
+                    .iter()
+                    .map(|r| sample((r.v_coord - self.ribbon[i].v_coord) / span))
+                    .collect();
+                if let Some(points) = replacements {
+                    centers[i + 1..end].copy_from_slice(&points);
+                    let width = widths[i].min(widths[end]);
+                    widths[i + 1..end].fill(width);
+                    break;
+                }
+            }
+        }
+    }
+
     fn finalize_ribbon(&mut self) {
         let n = self.ribbon.len();
         if n < 2 {
@@ -1004,6 +1061,7 @@ impl Runway {
                     }
                 }
             }
+            self.repair_folds(&mut centers, &mut widths);
             for i in 0..n {
                 self.ribbon[i].center = centers[i];
                 self.ribbon[i].road_half_width = widths[i];
@@ -2026,6 +2084,37 @@ mod tests {
                 .iter()
                 .all(|o| length(sub(g.pos, o.pos)) > 5.0));
         }
+    }
+
+    #[test]
+    fn folded_stations_rejoin_in_order_only_when_the_entire_lane_is_clear() {
+        let mut rw = Runway::fallback_from_bounds(Aabb {
+            min: [0., 0., -8.],
+            max: [40., 1., 8.],
+        });
+        rw.road_verts = vec![[0., 0., -8.], [40., 0., -8.], [0., 0., 8.], [40., 0., 8.]];
+        for v in [[0, 1, 2], [2, 1, 3]] {
+            rw.road_tris.push(RoadTri {
+                v,
+                surface: 0,
+                flags: 0,
+                normal: [0., 1., 0.],
+            });
+        }
+        for x in 0..=2 {
+            rw.tri_grid.insert((x, 0), vec![0, 1]);
+        }
+        let original = [0., 8., 8.1, 2., 6., 32.].map(|x| [x, 0., 0.]);
+        let mut lane = original;
+        let mut widths = [5.; 6];
+        rw.repair_folds(&mut lane, &mut widths);
+        assert!(lane.windows(2).all(|w| w[0][0] < w[1][0]));
+        assert_eq!(lane[1], original[1]);
+        assert_eq!(lane[5], original[5]);
+        rw.push_wall_segment([20., -8.], [20., 8.], 0., 0.);
+        let mut blocked = original;
+        rw.repair_folds(&mut blocked, &mut widths);
+        assert_eq!(blocked, original);
     }
 
     #[test]

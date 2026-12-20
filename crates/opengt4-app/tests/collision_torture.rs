@@ -198,8 +198,8 @@ fn packed_courses_collision_and_unstick_torture() {
             }
         }
 
-        // 2. Clean 90-second AI cruising pass: verify smooth multi-sector/lap progress (including
-        //    underpasses/overpasses with zero phantom mid-road stops!).
+        // 2. Cruise for at least 90 seconds on circuits and continue to one
+        // full lap. A repeated recovery can move at speed yet never leave a turn.
         let mut clean = RaceSession::new(
             cid.clone(),
             cid.clone(),
@@ -225,8 +225,14 @@ fn packed_courses_collision_and_unstick_torture() {
         let mut cruise_max_stuck = 0usize;
         let mut cruise_off_ground = 0usize;
         let p2p_finish = (!clean.runway.is_circuit).then(|| clean.runway.track_length * 0.80);
-        for f in 0..5400usize {
+        let goal = p2p_finish.unwrap_or(clean.runway.track_length);
+        let frame_limit = ((goal / 7.0 + 45.0) / dt).ceil().clamp(5400.0, 216000.0) as usize;
+        let mut progress_at_90s = None;
+        for f in 0..frame_limit {
             clean.update(dt, DriveInput::default());
+            if f == 5399 {
+                progress_at_90s = Some(clean.racers[0].total_progress);
+            }
             // Point-to-point stages end at the finish barrier: stop the cruise check there.
             if p2p_finish.is_some_and(|fin| clean.racers[0].total_progress >= fin) {
                 break;
@@ -248,6 +254,9 @@ fn packed_courses_collision_and_unstick_torture() {
                         below.map(|h| h.y)
                     );
                 }
+            }
+            if f >= 5399 && clean.racers[0].total_progress >= goal {
+                break;
             }
             if std::env::var("OPENGT4_TORTURE_TRACE").is_ok() && f % 60 == 0 {
                 let r = &clean.racers[0];
@@ -283,9 +292,15 @@ fn packed_courses_collision_and_unstick_torture() {
             Some(fin) => fin.min(1250.0),
             None => (clean.runway.track_length * 0.45).min(1250.0),
         };
-        if cruise_max_stuck >= 90 || cruise_dist <= min_cruise_dist {
+        if cruise_dist < goal {
             failures.push(format!(
-                "course {cid}: cruise stalled max_stuck={:.2}s dist={cruise_dist:.0}m (min={min_cruise_dist:.0}m)",
+                "course {cid}: incomplete cruise {cruise_dist:.1}m of {goal:.1}m"
+            ));
+        }
+        let early_dist = progress_at_90s.unwrap_or(cruise_dist);
+        if cruise_max_stuck >= 90 || early_dist <= min_cruise_dist {
+            failures.push(format!(
+                "course {cid}: cruise stalled max_stuck={:.2}s initial={early_dist:.0}m (min={min_cruise_dist:.0}m)",
                 cruise_max_stuck as f32 * dt
             ));
         }

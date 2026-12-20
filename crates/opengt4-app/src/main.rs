@@ -3202,8 +3202,9 @@ fn run_game(
                 ) {
                     Ok((mut sess, handles)) => {
                         let pi = sess.player_idx;
-                        let tuned = sess.racers[pi].specs.with_tuning(&req.tuning);
-                        sess.racers[pi].specs = tuned;
+                        if !matches!(req.kind, CareerRaceKind::License { .. }) {
+                            sess.racers[pi].specs = sess.racers[pi].specs.with_tuning(&req.tuning);
+                        }
                         sess.bspec_order = req.bspec.then_some((3, false));
                         if let CareerRaceKind::License { ref test } = req.kind {
                             configure_license(source, &mut sess, test);

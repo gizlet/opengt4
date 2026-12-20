@@ -964,7 +964,17 @@ impl RaceSession {
         let track_len = runway.track_length.max(100.0);
         let (sk_min, sk_max) = difficulty.skill_range();
 
-        for (i, entry) in entries.into_iter().enumerate() {
+        for (i, mut entry) in entries.into_iter().enumerate() {
+            // Arcade, free-run and loaner sessions begin with the default road
+            // compound. Fit the existing rally compound before calculating grip.
+            // A configured garage setup or a subsequent tire change still wins.
+            if entry.specs.tire_compound == TireCompound::SportsMedium {
+                entry.specs.tire_compound = match runway.condition {
+                    TrackCondition::Snow => TireCompound::Snow,
+                    TrackCondition::Dirt => TireCompound::Dirt,
+                    _ => entry.specs.tire_compound,
+                };
+            }
             let slot = runway.grid[i % grid_len];
             let mut state = CarState::spawn(slot.pos, slot.yaw, auto_tx || !entry.is_player);
             if let Some(hit) = runway.sample_ground(slot.pos[0], slot.pos[2], slot.pos[1]) {
@@ -3069,6 +3079,53 @@ mod tests {
         cam.look_back = false;
         cam.update(0.016, &car);
         assert!(dot(sub(cam.target, cam.eye), fwd) > 1.0);
+    }
+
+    #[test]
+    fn rally_defaults_use_surface_tires_and_leave_custom_compounds_alone() {
+        for (condition, expected) in [
+            (TrackCondition::Snow, TireCompound::Snow),
+            (TrackCondition::Dirt, TireCompound::Dirt),
+            (TrackCondition::Dry, TireCompound::SportsMedium),
+        ] {
+            let mut rw = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+                min: [-100., 0., -100.],
+                max: [100., 1., 100.],
+            });
+            rw.set_condition(condition);
+            let entries = [TireCompound::SportsMedium, TireCompound::RacingSoft]
+                .into_iter()
+                .enumerate()
+                .map(|(i, tire_compound)| RaceEntry {
+                    car_id: i.to_string(),
+                    display_name: String::new(),
+                    paint_index: 0,
+                    gpu_slot: i,
+                    specs: CarSpecs {
+                        tire_compound,
+                        ..CarSpecs::default()
+                    },
+                    is_player: i == 0,
+                })
+                .collect();
+            let mut race = RaceSession::new(
+                "test".into(),
+                String::new(),
+                rw,
+                RaceMode::ArcadeRace,
+                AiDifficulty::Normal,
+                1,
+                entries,
+                true,
+                true,
+                true,
+                false,
+            );
+            assert_eq!(race.player().specs.tire_compound, expected);
+            assert_eq!(race.racers[1].specs.tire_compound, TireCompound::RacingSoft);
+            race.restart(true);
+            assert_eq!(race.player().specs.tire_compound, expected);
+        }
     }
 
     #[test]

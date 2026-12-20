@@ -682,14 +682,11 @@ impl Runway {
         if n < 2 {
             return;
         }
-        // Snap ribbon Y onto the real road collision surface when available.
-        let hint_y = self
-            .grid
-            .first()
-            .map_or(self.bounds.center()[1] + 20.0, |g| g.pos[1] + 20.0);
+        // Probe at the recorded elevation. Looking down from above the entire
+        // track can send an underpass onto a bridge tens of meters overhead.
         for i in 0..n {
             let c = self.ribbon[i].center;
-            if let Some(hit) = self.sample_ground(c[0], c[2], hint_y.max(c[1] + 40.0)) {
+            if let Some(hit) = self.sample_ground(c[0], c[2], c[1]) {
                 self.ribbon[i].center[1] = hit.y;
                 self.ribbon[i].left[1] = hit.y;
                 self.ribbon[i].right[1] = hit.y;
@@ -824,12 +821,12 @@ impl Runway {
                     widths[i] = rhw;
                 } else {
                     // Stranded in gravel trap (e.g. coarse outer hairpin apex): search an expanding
-                    // ring up to 64 m for the nearest wall-free asphalt point, then center across it.
+                    // ring up to 96 m for the nearest wall-free asphalt point, then center across it.
                     let mut found: Option<Vec3> = None;
                     let mut best_d2 = f32::INFINITY;
                     let prev_c = if i > 0 { centers[i - 1] } else { c };
                     let mut ring = 4.0f32;
-                    while ring <= 64.0 && found.is_none() {
+                    while ring <= 96.0 && found.is_none() {
                         let dirs = 24usize;
                         for k in 0..dirs {
                             let a = (k as f32) * std::f32::consts::TAU / dirs as f32;
@@ -859,6 +856,34 @@ impl Runway {
                         widths[i] = rhw;
                     } else {
                         widths[i] = max_d.min(6.5);
+                    }
+                }
+            }
+            // A wide hairpin can have a coarse seed entirely outside the playable
+            // surface. A narrow strip beyond the wall may be geometrically closer
+            // than the actual lane. Check the opposing side before accepting it.
+            for i in 0..n {
+                let src = self.ribbon[i].center;
+                let c = centers[i];
+                if widths[i] > 3.1 || length(sub(src, c)) < 20.0 {
+                    continue;
+                }
+                let t = rough_tan[i];
+                let (rx, rz) = (-t[2], t[0]);
+                for sign in [-1.0, 1.0] {
+                    for d in [5.0, 9.0, 13.0, 17.0] {
+                        let (x, z) = (c[0] + rx * sign * d, c[2] + rz * sign * d);
+                        let Some(y) = is_paved(x, z, c[1]) else {
+                            continue;
+                        };
+                        if self.resolve_walls(x, z, y, 1.3).is_some() {
+                            continue;
+                        }
+                        let (candidate, width) = center_on_paved([x, y, z], rx, rz, 14.0);
+                        if width > widths[i] + 1.5 && width >= 4.5 {
+                            centers[i] = candidate;
+                            widths[i] = width;
+                        }
                     }
                 }
             }
@@ -1805,6 +1830,37 @@ mod tests {
                 .iter()
                 .all(|o| length(sub(g.pos, o.pos)) > 5.0));
         }
+    }
+
+    #[test]
+    fn underpass_samples_stay_on_the_recorded_lower_deck() {
+        let mut rw = Runway::fallback_from_bounds(Aabb {
+            min: [-80., 0., -80.],
+            max: [80., 5., 80.],
+        });
+        rw.is_circuit = false;
+        rw.grid.clear();
+        rw.ribbon.truncate(2);
+        for (i, point) in rw.ribbon.iter_mut().enumerate() {
+            let z = 1.0 + 2.0 * i as f32;
+            point.center = [1., 0.4, z];
+            point.left = [0., 0.4, z];
+            point.right = [2., 0.4, z];
+        }
+        for deck in [0., 24.] {
+            let base = rw.road_verts.len() as u16;
+            rw.road_verts
+                .extend([[0., deck, 0.], [8., deck, 0.], [0., deck, 8.]]);
+            rw.road_tris.push(RoadTri {
+                v: [base, base + 1, base + 2],
+                surface: 0,
+                flags: 0,
+                normal: [0., 1., 0.],
+            });
+        }
+        rw.tri_grid.insert((0, 0), vec![0, 1]);
+        rw.finalize_ribbon();
+        assert!(rw.ribbon.iter().all(|p| p.center[1].abs() < 0.001));
     }
 
     #[test]

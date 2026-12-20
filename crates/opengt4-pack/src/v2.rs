@@ -351,12 +351,25 @@ pub fn pack_source_v2(
                 crate::PackPreset::Standard => 24,
                 crate::PackPreset::Full | crate::PackPreset::Custom => usize::MAX,
             };
+            // Dedicated license pads and braking lanes are excluded by the race
+            // selector. A full pack also needs the assets referenced by the exams.
+            let mut exams = BTreeMap::new();
+            if opts.preset == crate::PackPreset::Full {
+                if let Some(db) = &specdb_opt {
+                    for test in &db.licenses {
+                        if let Some((id, path)) = course_ids.remove_entry(&test.course_code) {
+                            exams.insert(id, path);
+                        }
+                    }
+                }
+            }
             course_ids = select_diverse_courses(
                 course_ids,
                 source,
                 max_courses,
                 opts.preset == crate::PackPreset::Full,
             );
+            course_ids.extend(exams);
         }
     }
 

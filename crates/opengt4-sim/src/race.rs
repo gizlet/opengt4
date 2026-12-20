@@ -6,7 +6,10 @@ use std::collections::VecDeque;
 use opengt4_formats::math::{add, dot, length, normalize, scale_v3, sub, Mat4, Vec3, Vec4};
 use opengt4_formats::mot1::GtrcTrack;
 use opengt4_formats::rep4::Rep4Bank;
-use opengt4_formats::runway::{Runway, SurfaceKind, TrackCondition};
+use opengt4_formats::runway::{GridSlot, Runway, SurfaceKind, TrackCondition};
+use opengt4_formats::specdb::LicenseTestRecord;
+
+use crate::career::{license_archetype_for, license_test_parameters_for, LicenseArchetype};
 
 use crate::ghost::{GhostRecording, GhostSample, GHOST_SAMPLE_DT};
 use crate::physics::{CarSpecs, CarState, DriveInput, TireCompound};
@@ -71,6 +74,14 @@ pub enum LicenseRule {
     SectorTimeAttack,
     /// Starting & Braking drill: come to a complete stop inside `[stop_start_m, stop_end_m]`.
     BrakingZone { stop_start_m: f32, stop_end_m: f32 },
+    /// An open cone field uses object counts or a physical bay, independent of lap distance.
+    KnockDown {
+        required: u8,
+    },
+    ConeStop {
+        center: Vec3,
+        half: [f32; 2],
+    },
     /// Technical Cone Slalom: weave cleanly around all traffic cones without hitting any.
     ConeSlalom,
     /// Guide-Lap Pace Car: follow the strobe-lit Pace Car closely without passing or hitting it.
@@ -90,11 +101,173 @@ pub struct LicenseConfig {
     pub test_code: String,
     pub target_times: [f32; 3],
     pub target_dist_m: f32,
-    pub rolling_start: bool,
+    pub start_speed_kmh: u8,
     pub rule: LicenseRule,
-    /// Disc start pose `(position, yaw)` from the test's best-line overlay; `None` keeps the
-    /// course grid slot.
+    /// World-space test start. A missing pose retains the default course grid.
     pub start_pose: Option<([f32; 3], f32)>,
+    /// Ribbon coordinate used to disambiguate crossings at the start.
+    pub start_v: Option<f32>,
+    pub use_course_cones: bool,
+}
+
+/// Locate the bay from the finish markers. On an unmarked straight drill,
+/// place the bay just beyond the cone field along the starting heading.
+fn cone_stop_bay(runway: &Runway) -> Option<LicenseRule> {
+    let slot = runway.grid.first()?;
+    let mut min = [f32::INFINITY; 2];
+    let mut max = [f32::NEG_INFINITY; 2];
+    let mut far = 0.0f32;
+    let forward = [slot.yaw.sin(), 0.0, slot.yaw.cos()];
+    for marker in &runway.markers {
+        if marker.kind == 2 {
+            for (i, v) in [marker.pos[0], marker.pos[2]].into_iter().enumerate() {
+                min[i] = min[i].min(v);
+                max[i] = max[i].max(v);
+            }
+        }
+        far = far.max(dot(sub(marker.pos, slot.pos), forward));
+    }
+    let (mut center, half) = if min[0] < max[0] && min[1] < max[1] {
+        (
+            [
+                (min[0] + max[0]) * 0.5,
+                slot.pos[1],
+                (min[1] + max[1]) * 0.5,
+            ],
+            [(max[0] - min[0]) * 0.5, (max[1] - min[1]) * 0.5],
+        )
+    } else if far > 0.0 {
+        (add(slot.pos, scale_v3(forward, far + 15.0)), [7.0, 5.0])
+    } else {
+        return None;
+    };
+    center[1] = runway
+        .sample_ground(center[0], center[2], center[1] + 2.0)?
+        .y;
+    Some(LicenseRule::ConeStop { center, half })
+}
+
+impl LicenseConfig {
+    /// The timed gate is the launch point for a rolling start. On a standing start
+    /// the car uses the recorded grid slot, which can be behind the first gate.
+    pub fn from_test(
+        test: &LicenseTestRecord,
+        course_id: &str,
+        runway: &Runway,
+        line: Option<(([f32; 3], f32), f32)>,
+    ) -> Self {
+        let length = runway.track_length;
+        let (mut distance, rolling, times) = license_test_parameters_for(test, length);
+        let speed = test
+            .settings
+            .map_or(if rolling { 79 } else { 0 }, |s| s.start_speed_kmh);
+        let mut start_pose = None;
+        let mut start_v = None;
+        let archetype = license_archetype_for(test);
+        let use_course_cones =
+            test.course_code == course_id && runway.markers.iter().any(|m| m.kind == 0);
+        if test.course_code == course_id {
+            let section = test.settings.and_then(|s| s.section).and_then(|id| {
+                runway
+                    .license_sections
+                    .get(usize::from(id))
+                    .copied()
+                    .flatten()
+            });
+            if let Some(section) = section {
+                distance = section.distance(length);
+                let gate = section.start_m.rem_euclid(length);
+                if let Some(rp) = runway.sample_ribbon_at(gate) {
+                    let mut pose = GridSlot {
+                        pos: rp.center,
+                        yaw: rp.tangent[0].atan2(rp.tangent[2]),
+                    };
+                    let mut origin = gate;
+                    if let Some(slot) = section.grid.filter(|_| speed == 0) {
+                        let [x, y, z] = slot.pos;
+                        let alignment =
+                            slot.yaw.sin() * rp.tangent[0] + slot.yaw.cos() * rp.tangent[2];
+                        if let Some((_, v, lat, _)) = runway.project_onto_ribbon_hint(x, y, z, gate)
+                        {
+                            let lead = (gate - v + length * 0.5).rem_euclid(length) - length * 0.5;
+                            if archetype == LicenseArchetype::ConeSlalom && use_course_cones {
+                                // On a straight slalom a folded return ribbon may be closer than
+                                // the outbound lane. The grid defines the direction of the gates.
+                                pose = slot;
+                            } else if alignment > 0.5
+                                && lead.abs() < 60.0
+                                && lat.abs() <= rp.half_width
+                                && distance + lead > 0.0
+                            {
+                                pose = slot;
+                                origin = v;
+                                distance += lead;
+                            }
+                        }
+                    }
+                    if let Some(hit) =
+                        runway.sample_ground(pose.pos[0], pose.pos[2], pose.pos[1] + 2.0)
+                    {
+                        pose.pos[1] = hit.y;
+                    }
+                    start_v = Some(origin);
+                    start_pose = Some((pose.pos, pose.yaw));
+                }
+            } else if let Some((pose, span)) = line {
+                start_pose = Some(pose);
+                distance = span;
+            } else if speed > 0 && distance == length {
+                if let Some(rp) = runway.sample_ribbon_at(0.0) {
+                    start_pose = Some((rp.center, rp.tangent[0].atan2(rp.tangent[2])));
+                    start_v = Some(0.0);
+                }
+            }
+        }
+        let rule = match archetype {
+            LicenseArchetype::BrakingZone => LicenseRule::BrakingZone {
+                stop_start_m: distance,
+                stop_end_m: distance + 18.0,
+            },
+            LicenseArchetype::KnockDown(required)
+                if test.course_code == course_id
+                    && runway.markers.iter().filter(|m| m.kind == 0).count()
+                        >= usize::from(required) =>
+            {
+                LicenseRule::KnockDown { required }
+            }
+            LicenseArchetype::ConeStop if test.course_code == course_id => {
+                cone_stop_bay(runway).unwrap_or(LicenseRule::ConeSlalom)
+            }
+            LicenseArchetype::ConeSlalom
+            | LicenseArchetype::ConeStop
+            | LicenseArchetype::KnockDown(_) => LicenseRule::ConeSlalom,
+            LicenseArchetype::PaceCar => LicenseRule::PaceCar,
+            LicenseArchetype::SectorTimeAttack => LicenseRule::SectorTimeAttack,
+        };
+        Self {
+            test_code: test.code.clone(),
+            target_times: times,
+            target_dist_m: distance,
+            start_speed_kmh: speed,
+            rule,
+            start_pose,
+            start_v,
+            use_course_cones,
+        }
+    }
+
+    /// Compare at the same millisecond precision used in the result display.
+    pub fn medal(&self, seconds: f32) -> u8 {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return 0;
+        }
+        let elapsed = (seconds * 1000.0).round();
+        self.target_times
+            .iter()
+            .enumerate()
+            .find(|(i, t)| (*i == 2 && **t == 0.0) || elapsed <= (**t * 1000.0).round())
+            .map_or(0, |(i, _)| (i + 1) as u8)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -897,17 +1070,46 @@ impl RaceSession {
     /// Configure a `RaceMode::LicenseTest` session (SectorTimeAttack, BrakingZone stop box,
     /// ConeSlalom traffic cones, or PaceCar guide lap) and synthesize a Gold-pace ghost when applicable.
     pub fn set_license_config(&mut self, cfg: LicenseConfig) {
-        let gold_t = cfg.target_times[0].max(5.0);
-        let target_dist = cfg.target_dist_m.max(180.0);
-        if matches!(cfg.rule, LicenseRule::SectorTimeAttack | LicenseRule::ConeSlalom)
-            && self.best_ghost.as_ref().is_none_or(|g| g.lap_time > gold_t)
-        {
-            self.best_ghost = Some(self.synthesize_gold_ghost(target_dist, gold_t, cfg.rolling_start));
-        }
+        let gold_t = cfg.target_times[0].max(0.1);
+        let target_dist = cfg.target_dist_m.max(1.0);
+        let rolling = cfg.start_speed_kmh != 0;
+        let ghost = matches!(cfg.rule, LicenseRule::SectorTimeAttack)
+            || (cfg.rule == LicenseRule::ConeSlalom && !cfg.use_course_cones);
         self.license_failed = None;
         self.off_track_dq_timer = 0.0;
         self.license_cfg = Some(cfg);
         self.setup_license_props();
+        // Generate from the selected start, after moving off the default grid.
+        self.best_ghost = ghost.then(|| self.synthesize_gold_ghost(target_dist, gold_t, rolling));
+        if self.phase == RacePhase::Racing {
+            self.launch_license_car();
+        }
+    }
+
+    fn launch_license_car(&mut self) {
+        let Some(speed) = self
+            .license_cfg
+            .as_ref()
+            .map(|c| c.start_speed_kmh)
+            .filter(|&s| s > 0)
+        else {
+            return;
+        };
+        let p = &mut self.racers[self.player_idx];
+        let v = f32::from(speed) / 3.6;
+        p.state.vel = scale_v3(p.state.forward(), v);
+        p.state.speed_mps = v;
+        p.state.forward_speed = v;
+        let rpm = v * 60.0 * p.specs.final_drive / (std::f32::consts::TAU * p.specs.wheel_radius);
+        let max_gear = p.specs.max_gear();
+        let gear = (1..=max_gear)
+            .find(|&g| rpm * p.specs.gear_ratios[(g - 1) as usize] < p.specs.redline_rpm * 0.92)
+            .unwrap_or(max_gear);
+        p.state.gear = gear;
+        p.state.rpm = (rpm * p.specs.gear_ratios[(gear - 1) as usize]).clamp(
+            p.specs.idle_rpm,
+            p.specs.rev_limit_rpm.max(p.specs.redline_rpm),
+        );
     }
 
     /// Populate braking-box asphalt strips, slalom traffic cones, and Pace Car grid positioning
@@ -920,13 +1122,16 @@ impl RaceSession {
             return;
         };
         if let Some((pos, yaw)) = cfg.start_pose {
-            let v = self.runway.project_onto_ribbon(pos[0], pos[2]).map(|p| p.1);
+            let v = cfg
+                .start_v
+                .or_else(|| self.runway.project_onto_ribbon(pos[0], pos[2]).map(|p| p.1));
             if let (Some(v), Some(p)) = (v, self.racers.get_mut(self.player_idx)) {
                 let (abs, tcs) = (p.state.abs_enabled, p.state.tcs_enabled);
                 p.state = CarState::spawn(pos, yaw, p.state.auto_transmission);
                 p.state.abs_enabled = abs;
                 p.state.tcs_enabled = tcs;
                 p.v_coord = v;
+                p.state.ribbon_v = v;
                 self.camera.snap_to(&p.state);
             }
         }
@@ -963,7 +1168,41 @@ impl RaceSession {
                 }
                 push_strip(stop_end_m, stop_end_m + 2.5, [1.0, 0.22, 0.14, 0.95]);
             }
-            LicenseRule::ConeSlalom => {
+            LicenseRule::KnockDown { .. }
+            | LicenseRule::ConeStop { .. }
+            | LicenseRule::ConeSlalom
+                if cfg.use_course_cones =>
+            {
+                for marker in &self.runway.markers {
+                    if marker.kind <= 2
+                        && (!matches!(cfg.rule, LicenseRule::KnockDown { .. }) || marker.kind == 0)
+                    {
+                        self.slalom_cones.push(SlalomCone {
+                            pos: marker.pos,
+                            knocked: false,
+                        });
+                    }
+                }
+                if let LicenseRule::ConeStop {
+                    center: [x, y, z],
+                    half: [w, h],
+                } = cfg.rule
+                {
+                    let y = y + 0.05;
+                    self.braking_box_quads.push((
+                        [
+                            [x - w, y, z - h],
+                            [x + w, y, z - h],
+                            [x + w, y, z + h],
+                            [x - w, y, z + h],
+                        ],
+                        [0.95, 0.12, 0.08, 0.60],
+                    ));
+                }
+            }
+            LicenseRule::KnockDown { .. }
+            | LicenseRule::ConeStop { .. }
+            | LicenseRule::ConeSlalom => {
                 let spacing = 42.0f32;
                 let mut d = 58.0f32;
                 let mut side = 1.0f32;
@@ -1052,7 +1291,7 @@ impl RaceSession {
         let mut samples = Vec::with_capacity(steps + 1);
         let mut dist = 0.0f32;
         for k in 0..=steps {
-            let t = k as f32 * GHOST_SAMPLE_DT;
+            let t = gold_time_sec * (k as f32 / steps as f32);
             if let Some(rp) = self.runway.sample_ribbon_at(start_v + dist) {
                 let rp_right = [-rp.tangent[2], 0.0, rp.tangent[0]];
                 let lat = rp.racing_offset.clamp(-(rp.road_half_width - 1.5).max(0.5), (rp.road_half_width - 1.5).max(0.5));
@@ -1363,19 +1602,8 @@ impl RaceSession {
                     events.countdown_tick = Some(0);
                     self.banner_text = "GO!".to_string();
                     self.banner_timer = 1.1;
-                    // Apply rolling-start initial speed on rolling License Tests.
-                    if self.mode == RaceMode::LicenseTest
-                        && self.license_cfg.as_ref().is_some_and(|c| c.rolling_start)
-                    {
-                        if let Some(p) = self.racers.get_mut(self.player_idx) {
-                            let fwd = p.state.forward();
-                            let v0 = 22.0f32;
-                            p.state.vel = [fwd[0] * v0, 0.0, fwd[2] * v0];
-                            p.state.speed_mps = v0;
-                            p.state.forward_speed = v0;
-                            p.state.gear = 2;
-                            p.state.rpm = (p.specs.redline_rpm * 0.62).max(3200.0);
-                        }
+                    if self.mode == RaceMode::LicenseTest {
+                        self.launch_license_car();
                     }
                     false
                 } else {
@@ -1696,8 +1924,15 @@ impl RaceSession {
                     && self.phase == RacePhase::Racing
                     && !self.racers[i].finished
                 {
-                    if let Some(cfg) = self.license_cfg.clone() {
+                    if let Some(cfg) = self.license_cfg.as_ref() {
                         let st_p = self.racers[i].state;
+                        if cfg.use_course_cones && cfg.rule == LicenseRule::ConeSlalom {
+                            if let Some((origin, yaw)) = cfg.start_pose {
+                                let forward = [yaw.sin(), 0.0, yaw.cos()];
+                                self.racers[i].total_progress = dot(sub(st_p.pos, origin), forward);
+                                self.racers[i].wrong_way = dot(st_p.vel, forward) < -3.5;
+                            }
+                        }
                         let prog = self.racers[i].total_progress;
                         let mut fail_reason: Option<(&'static str, &'static str)> = None;
                         if st_p.last_impact > 0.45 {
@@ -1716,7 +1951,9 @@ impl RaceSession {
                         // Archetype-specific checks: Cone Slalom, Braking Zone, Pace Car.
                         if fail_reason.is_none() {
                             match cfg.rule {
-                                LicenseRule::ConeSlalom => {
+                                LicenseRule::KnockDown { .. }
+                                | LicenseRule::ConeStop { .. }
+                                | LicenseRule::ConeSlalom => {
                                     for cone in &mut self.slalom_cones {
                                         if cone.knocked {
                                             continue;
@@ -1725,6 +1962,7 @@ impl RaceSession {
                                         let dz = st_p.pos[2] - cone.pos[2];
                                         if dx * dx + dz * dz < 1.32 * 1.32 {
                                             cone.knocked = true;
+                                            if matches!(cfg.rule, LicenseRule::KnockDown { .. }) { continue; }
                                             fail_reason = Some(("HIT CONE — DISQUALIFIED", "FAIL — HIT CONE"));
                                             break;
                                         }
@@ -1759,6 +1997,15 @@ impl RaceSession {
                             self.banner_timer = 5.0;
                         } else {
                             let completed = match cfg.rule {
+                                LicenseRule::KnockDown { required } => {
+                                    self.slalom_cones.iter().filter(|c| c.knocked).count()
+                                        >= usize::from(required)
+                                }
+                                LicenseRule::ConeStop { center, half } => {
+                                    (st_p.pos[0] - center[0]).abs() <= half[0]
+                                        && (st_p.pos[2] - center[2]).abs() <= half[1]
+                                        && st_p.speed_mps < 0.35
+                                }
                                 LicenseRule::BrakingZone { stop_start_m, stop_end_m } => {
                                     prog >= stop_start_m
                                         && prog <= stop_end_m
@@ -1780,7 +2027,10 @@ impl RaceSession {
                         }
                     }
                 }
-                if new_lap > self.racers[i].lap && self.racers[i].lap_time > 5.0 {
+                if self.mode != RaceMode::LicenseTest
+                    && new_lap > self.racers[i].lap
+                    && self.racers[i].lap_time > 5.0
+                {
                     let lt = self.racers[i].lap_time;
                     let prev_best = self.racers[i].best_lap.or(if is_player {
                         self.course_record
@@ -3051,6 +3301,96 @@ mod tests {
     }
 
     #[test]
+    fn rolling_section_uses_timed_gates_speed_and_the_same_ghost_on_retry() {
+        use opengt4_formats::runway::LicenseSection;
+        use opengt4_formats::specdb::{LicenseFinish, LicenseSettings};
+        let mut runway = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+            min: [-400.0, 0.0, -400.0],
+            max: [400.0, 10.0, 400.0],
+        });
+        let start = runway.track_length - 50.0;
+        runway.license_sections.push(Some(LicenseSection {
+            start_m: start,
+            finish_m: 80.0,
+            grid: None,
+        }));
+        let mut test = LicenseTestRecord {
+            code: "lib0001".into(),
+            number: 1,
+            tier: 2,
+            course_code: "circuit".into(),
+            name_en: String::new(),
+            name_zh: String::new(),
+            settings: Some(LicenseSettings {
+                finish: LicenseFinish::Sector,
+                section: Some(0),
+                start_speed_kmh: 108,
+            }),
+            medal_times_sec: Some([9.15, 9.478, 10.220]),
+            loaner_car_label: None,
+        };
+        let cfg = LicenseConfig::from_test(&test, "circuit", &runway, None);
+        assert!((cfg.target_dist_m - 130.0).abs() < 0.001);
+        assert_eq!(cfg.medal(9.1501), 1);
+        assert_eq!(cfg.medal(9.151), 2);
+        assert_eq!(cfg.medal(9.479), 3);
+        assert_eq!(cfg.medal(10.221), 0);
+        assert_eq!(cfg.medal(f32::NAN), 0);
+        let alternate =
+            LicenseConfig::from_test(&test, "other", &runway, Some((([0.0; 3], 0.0), 12.0)));
+        assert!(alternate.start_pose.is_none());
+        assert_eq!(alternate.target_times, cfg.target_times);
+        test.settings.as_mut().unwrap().finish = LicenseFinish::GuideLap;
+        test.settings.as_mut().unwrap().section = None;
+        let guide = LicenseConfig::from_test(&test, "circuit", &runway, None);
+        assert_eq!(guide.rule, LicenseRule::PaceCar);
+        assert_eq!(guide.target_dist_m, runway.track_length);
+        let mut race = RaceSession::new(
+            "circuit".into(),
+            String::new(),
+            runway,
+            RaceMode::LicenseTest,
+            AiDifficulty::Normal,
+            1,
+            vec![RaceEntry {
+                car_id: "loaner".into(),
+                display_name: String::new(),
+                paint_index: 0,
+                gpu_slot: 0,
+                specs: CarSpecs::default(),
+                is_player: true,
+            }],
+            true,
+            false,
+            true,
+            true,
+        );
+        race.set_license_config(cfg);
+        let origin = race.player().state.pos;
+        assert_eq!(race.player().state.speed_mps, 30.0);
+        let ghost = race.best_ghost.as_ref().unwrap();
+        assert!(length(sub(ghost.samples[0].pos, origin)) < 8.0);
+        assert!((ghost.samples.last().unwrap().t - 9.15).abs() < 0.001);
+        assert!(
+            length(sub(
+                ghost.samples.last().unwrap().pos,
+                race.runway.sample_ribbon_at(80.0).unwrap().center
+            )) < 8.0
+        );
+        race.restart(true);
+        assert_eq!(race.player().state.pos, origin);
+        assert!(!race.player().state.abs_enabled && race.player().state.tcs_enabled);
+        assert_eq!(race.player().state.speed_mps, 0.0);
+        for _ in 0..600 {
+            race.update(1.0 / 60.0, DriveInput::default());
+            if race.phase == RacePhase::Racing {
+                break;
+            }
+        }
+        assert!((race.player().state.speed_mps - 30.0).abs() < 0.5);
+    }
+
+    #[test]
     fn license_test_synthesizes_gold_ghost_and_enforces_finish_and_dq() {
         let mut rnw = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
             min: [-400.0, 0.0, -400.0],
@@ -3083,9 +3423,11 @@ mod tests {
                 test_code: "b0001".into(),
                 target_times: [18.0, 19.5, 21.5],
                 target_dist_m: 320.0,
-                rolling_start: false,
+                start_speed_kmh: 0,
                 rule: LicenseRule::SectorTimeAttack,
                 start_pose: None,
+                start_v: None,
+                use_course_cones: false,
             });
             s
         };
@@ -3210,6 +3552,70 @@ mod tests {
     }
 
     #[test]
+    fn cone_field_counts_each_target_once_then_resets() {
+        use opengt4_formats::runway::CourseMarker;
+        let mut rw = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+            min: [-200.0, 0.0, -200.0],
+            max: [200.0, 10.0, 200.0],
+        });
+        let start = rw.grid[0].pos;
+        let far = rw.sample_ribbon_at(100.0).unwrap().center;
+        rw.markers = vec![
+            CourseMarker {
+                kind: 0,
+                pos: start,
+            },
+            CourseMarker { kind: 0, pos: far },
+        ];
+        let mut session = RaceSession::new(
+            "arena".into(),
+            String::new(),
+            rw,
+            RaceMode::LicenseTest,
+            AiDifficulty::Normal,
+            1,
+            vec![RaceEntry {
+                car_id: "car".into(),
+                display_name: String::new(),
+                paint_index: 0,
+                gpu_slot: 0,
+                specs: CarSpecs::default(),
+                is_player: true,
+            }],
+            true,
+            true,
+            true,
+            true,
+        );
+        session.set_license_config(LicenseConfig {
+            test_code: "test".into(),
+            target_times: [10.0, 12.0, 0.0],
+            target_dist_m: 50.0,
+            start_speed_kmh: 0,
+            rule: LicenseRule::KnockDown { required: 2 },
+            start_pose: None,
+            start_v: None,
+            use_course_cones: true,
+        });
+        for _ in 0..10 {
+            session.update(1.0 / 60.0, DriveInput::default());
+        }
+        assert_eq!(session.slalom_cones.iter().filter(|c| c.knocked).count(), 1);
+        assert_eq!(session.phase, RacePhase::Racing);
+        session.racers[0].state.pos = far;
+        assert!(
+            session
+                .update(1.0 / 60.0, DriveInput::default())
+                .player_finished
+        );
+        assert!(session.license_failed.is_none());
+        assert_eq!(session.license_cfg.as_ref().unwrap().medal(15.0), 3);
+        session.restart(true);
+        assert_eq!(session.slalom_cones.len(), 2);
+        assert!(session.slalom_cones.iter().all(|c| !c.knocked));
+    }
+
+    #[test]
     fn gt4_license_braking_box_cone_slalom_and_pace_car_rules() {
         let rnw = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
             min: [-400.0, 0.0, -400.0],
@@ -3243,12 +3649,14 @@ mod tests {
             test_code: "b0001".into(),
             target_times: [12.0, 13.5, 15.0],
             target_dist_m: 140.0,
-            rolling_start: false,
+            start_speed_kmh: 0,
             rule: LicenseRule::BrakingZone {
                 stop_start_m: 120.0,
                 stop_end_m: 156.0,
             },
             start_pose: None,
+            start_v: None,
+            use_course_cones: false,
         });
         assert!(!sb.braking_box_quads.is_empty());
         sb.racers[0].total_progress = 135.0;
@@ -3286,9 +3694,11 @@ mod tests {
             test_code: "b0004".into(),
             target_times: [16.0, 17.5, 19.0],
             target_dist_m: 380.0,
-            rolling_start: false,
+            start_speed_kmh: 0,
             rule: LicenseRule::ConeSlalom,
             start_pose: None,
+            start_v: None,
+            use_course_cones: false,
         });
         assert!(sc.slalom_cones.len() >= 4);
         let cone0 = sc.slalom_cones[0].pos;
@@ -3318,9 +3728,11 @@ mod tests {
             test_code: "ib0008".into(),
             target_times: [40.0, 44.0, 48.0],
             target_dist_m: 900.0,
-            rolling_start: false,
+            start_speed_kmh: 0,
             rule: LicenseRule::PaceCar,
             start_pose: None,
+            start_v: None,
+            use_course_cones: false,
         });
         assert_eq!(sp.pace_car_idx, Some(1));
         sp.racers[0].total_progress = sp.racers[1].total_progress + 8.0;

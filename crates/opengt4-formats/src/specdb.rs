@@ -435,45 +435,110 @@ pub struct LicenseTestRecord {
     pub name_en: String,
     pub name_zh: String,
     pub course_code: String,
-    /// Disc `[gold, silver, bronze]` target times in seconds (from `RACE.dbt`), when present.
+    /// Validated race settings. Older packs may lack the section selector.
+    pub settings: Option<LicenseSettings>,
+    /// `[gold, silver, bronze]` in seconds. Zero bronze denotes an untimed completion.
     pub medal_times_sec: Option<[f32; 3]>,
-    /// Disc loaner car (`GENERIC_CAR` label), from the test's `DEFAULT_PARAM` entry.
+    /// Disc loaner car (`GENERIC_CAR` label) from the test's parameter or parts entry.
     pub loaner_car_label: Option<String>,
 }
 
-/// `DEFAULT_PARAM` label prefix holding the loaner car of a license test code
-/// (`l0b0001` -> `gt4lcnspr0b01`, `lia0003` -> `gt4lcnspria03`).
-pub fn license_param_key(code: &str) -> Option<String> {
-    let (cls, num) = (code.get(1..3)?, code.get(5..7)?);
-    Some(format!("gt4lcnspr{cls}{num}"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LicenseFinish {
+    KnockDown(u8),
+    Stop,
+    Sector,
+    Lap,
+    GuideLap,
 }
 
-/// Loaner car label of `code` from a `DEFAULT_PARAM` entry label (`<key>_<car label>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LicenseSettings {
+    pub finish: LicenseFinish,
+    /// Zero for standing starts.
+    pub start_speed_kmh: u8,
+    /// Course-local section selector. Full laps use the grid instead.
+    pub section: Option<u8>,
+}
+
+impl LicenseSettings {
+    fn decode(row: &[u8]) -> Option<Self> {
+        let finish = match *row.get(68)? {
+            1 => LicenseFinish::Stop,
+            2 => LicenseFinish::Sector,
+            3 if row[67] == 0 && row.get(117).is_some_and(|&n| n > 0) => {
+                LicenseFinish::KnockDown(row[117])
+            }
+            3 => LicenseFinish::Lap,
+            6 if row[62] == 2 => LicenseFinish::GuideLap,
+            _ => return None,
+        };
+        let start_speed_kmh = match (row[64], row[66]) {
+            (1, 0) => 0,
+            (3, speed @ 1..=254) => speed,
+            _ => return None,
+        };
+        let section = row.get(137).copied().filter(|&id| id != u8::MAX);
+        Some(Self {
+            finish,
+            start_speed_kmh,
+            section,
+        })
+    }
+}
+
+/// `DEFAULT_PARAM` label prefix for the license test code.
+pub fn license_param_key(code: &str) -> Option<String> {
+    let (code, _, number) = parse_license_race_label(code)?;
+    Some(format!("gt4lcnspr{}{:02}", code.get(1..3)?, number))
+}
+
 pub fn license_loaner_from_param_label<'a>(code: &str, label: &'a str) -> Option<&'a str> {
     let key = license_param_key(code)?;
     label
-        .strip_prefix(key.as_str())?
+        .strip_prefix(&key)?
         .strip_prefix('_')
         .filter(|car| !car.is_empty())
 }
 
-/// Decode the `[gold, silver, bronze]` license target times stored as three
-/// `(minutes, seconds)` byte pairs at offset 120 of a license `RACE.dbt` row. A missing bronze
-/// (two-medal special tests) is derived from the gold/silver spacing.
+/// Index both tables once, preferring the parameter record when both are present.
+/// Split only the first underscore. Some car labels start with an underscore.
+fn license_loaners(parts: &[IdIndexEntry], params: &[IdIndexEntry]) -> HashMap<String, String> {
+    let mut cars = HashMap::new();
+    for (entries, prefix) in [(parts, "gt4lcnspt"), (params, "gt4lcnspr")] {
+        for row in entries {
+            let Some((key, car)) = row
+                .label
+                .strip_prefix(prefix)
+                .and_then(|s| s.split_once('_'))
+            else {
+                continue;
+            };
+            if key.len() == 4 && !car.is_empty() {
+                cars.insert(format!("gt4lcnspr{key}"), car.to_owned());
+            }
+        }
+    }
+    cars
+}
+
+/// `RACE` stores minutes and seconds in three adjacent pairs, with the three
+/// little-endian millisecond fields earlier in the row. Validate in integer ms.
 pub fn decode_license_medal_times(row: &[u8]) -> Option<[f32; 3]> {
-    let b = row.get(120..126)?;
-    let t = |m: u8, s: u8| -> Option<f32> { (s < 60).then(|| f32::from(m) * 60.0 + f32::from(s)) };
-    let gold = t(b[0], b[1])?;
-    let silver = t(b[2], b[3])?;
-    if gold <= 0.0 || silver < gold {
+    let pairs = row.get(118..124)?;
+    let mut times = [0u32; 3];
+    for (i, pair) in pairs.chunks_exact(2).enumerate() {
+        let ms = read_u16(row, 26 + 2 * i);
+        if pair[1] >= 60 || ms >= 1000 {
+            return None;
+        }
+        times[i] = (u32::from(pair[0]) * 60 + u32::from(pair[1])) * 1000 + u32::from(ms);
+    }
+    let [gold, silver, bronze] = times;
+    if gold == 0 || silver < gold || (bronze != 0 && bronze < silver) {
         return None;
     }
-    let bronze = match t(b[4], b[5])? {
-        x if x == 0.0 => silver + (silver - gold).max(gold * 0.04) * 2.0,
-        x if x >= silver => x,
-        _ => return None,
-    };
-    Some([gold, silver, bronze])
+    Some(times.map(|t| t as f32 / 1000.0))
 }
 
 impl LicenseTestRecord {
@@ -917,7 +982,7 @@ impl SpecDatabase {
                 if course_code.is_empty() {
                     continue;
                 }
-                // License tests across all disc regions (`{jp,us,eu,kr,as,cn,tw}l0{b,a,c,d,e|s}NNNN`).
+                // License tests across supported disc regions.
                 if let Some((code, tier, num)) = parse_license_race_label(&re.label) {
                     let loc = license_names.get(code).cloned().unwrap_or_default();
                     let fallback_en =
@@ -933,7 +998,9 @@ impl SpecDatabase {
                         },
                         name_zh: if gtmode_is_cjk { loc } else { String::new() },
                         course_code,
-                        medal_times_sec: decode_license_medal_times(row),
+                        settings: LicenseSettings::decode(row),
+                        medal_times_sec: decode_license_medal_times(row)
+                            .filter(|t| t[2] > 0.0 || tier == 5),
                         loaner_car_label: None,
                     });
                     continue;
@@ -995,12 +1062,13 @@ impl SpecDatabase {
                 });
             }
             licenses.sort_by_key(|l| (l.tier, l.number));
-            let params = read_gtid("DEFAULT_PARAM.idi").unwrap_or_default();
-            for l in &mut licenses {
-                l.loaner_car_label = params
-                    .iter()
-                    .find_map(|e| license_loaner_from_param_label(&l.code, &e.label))
-                    .map(str::to_string);
+            let loaners = license_loaners(
+                &read_gtid("DEFAULT_PARTS.idi").unwrap_or_default(),
+                &read_gtid("DEFAULT_PARAM.idi").unwrap_or_default(),
+            );
+            for test in &mut licenses {
+                test.loaner_car_label =
+                    license_param_key(&test.code).and_then(|key| loaners.get(&key).cloned());
             }
             events.sort_by(|a, b| a.hall.cmp(&b.hall).then_with(|| a.code.cmp(&b.code)));
         }
@@ -1692,22 +1760,20 @@ fn find_any_gtdb<F: Fn(&str) -> Option<GtdbTable>>(
     None
 }
 
-/// Parse a regional license race code (`{jp,us,eu,kr,as,cn,tw}l0{b,a,c,d,e|s}NNNN` or `l0...`)
-/// into `(canonical_code, tier 0..=4, test_number 1..=20)`.
+/// Regional or unprefixed license codes use a two-character class and four digits.
 pub fn parse_license_race_label(label: &str) -> Option<(&str, u8, u8)> {
-    let rest = if label.starts_with("l0") {
-        label
-    } else if label.len() >= 9 {
-        let pfx = &label[..2];
-        if matches!(pfx, "jp" | "us" | "eu" | "kr" | "as" | "cn" | "tw") {
+    let rest = match label.len() {
+        7 => label,
+        9 if matches!(
+            label.get(..2)?,
+            "jp" | "us" | "eu" | "kr" | "as" | "cn" | "tw"
+        ) =>
+        {
             &label[2..]
-        } else {
-            return None;
         }
-    } else {
-        return None;
+        _ => return None,
     };
-    if !rest.starts_with('l') || rest.len() < 7 {
+    if !rest.starts_with('l') || !rest.get(3..)?.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let tier = match rest.get(1..3)? {
@@ -1908,20 +1974,68 @@ mod tests {
     }
 
     #[test]
-    fn decodes_license_medal_minute_second_pairs() {
-        let mut row = vec![0u8; 151];
-        row[120..126].copy_from_slice(&[0, 30, 0, 31, 0, 33]);
-        assert_eq!(decode_license_medal_times(&row), Some([30.0, 31.0, 33.0]));
-        row[120..126].copy_from_slice(&[5, 47, 6, 9, 6, 43]);
-        assert_eq!(decode_license_medal_times(&row), Some([347.0, 369.0, 403.0]));
-        // Two-medal special test: bronze derived from the gold/silver spacing.
-        row[120..126].copy_from_slice(&[0, 11, 0, 13, 0, 0]);
-        assert_eq!(decode_license_medal_times(&row), Some([11.0, 13.0, 17.0]));
-        // Invalid seconds or out-of-order medals are rejected.
-        row[120..126].copy_from_slice(&[0, 70, 0, 71, 0, 72]);
+    fn license_settings_and_loaners_use_course_and_parts_records() {
+        let mut row = [0u8; 151];
+        row[62] = 1;
+        row[64] = 3;
+        row[66] = 125;
+        row[68] = 2;
+        row[137] = 3;
+        assert_eq!(
+            LicenseSettings::decode(&row),
+            Some(LicenseSettings {
+                finish: LicenseFinish::Sector,
+                section: Some(3),
+                start_speed_kmh: 125,
+            })
+        );
+        row[68] = 6;
+        assert!(LicenseSettings::decode(&row).is_none());
+        row[62] = 2;
+        row[64] = 1;
+        row[66] = 0;
+        row[137] = 255;
+        let guide = LicenseSettings::decode(&row).unwrap();
+        assert_eq!(guide.finish, LicenseFinish::GuideLap);
+        assert_eq!(guide.section, None);
+        assert_eq!(guide.start_speed_kmh, 0);
+        let entry = |label: &str| IdIndexEntry {
+            row_id: 0,
+            label: label.into(),
+        };
+        let map = license_loaners(
+            &[entry("gt4lcnspt0s16__car_y"), entry("gt4lcnsptib02_old")],
+            &[entry("gt4lcnsprib02_car_x"), entry("gt4lcnspr0b03_")],
+        );
+        assert_eq!(map[&license_param_key("l0s0016").unwrap()], "_car_y");
+        assert_eq!(map[&license_param_key("lib0002").unwrap()], "car_x");
+        assert_eq!(map.len(), 2);
+        assert!(parse_license_race_label("坏l0b001").is_none());
+    }
+
+    #[test]
+    fn decodes_full_medal_times_without_shifting_or_inventing_bronze() {
+        let mut row = [0u8; 151];
+        row[118..126].copy_from_slice(&[0, 10, 0, 10, 0, 11, 99, 90]);
+        for (i, ms) in [150u16, 400, 300].into_iter().enumerate() {
+            row[26 + 2 * i..28 + 2 * i].copy_from_slice(&ms.to_le_bytes());
+        }
+        assert_eq!(decode_license_medal_times(&row), Some([10.15, 10.4, 11.3]));
+        row[118..124].copy_from_slice(&[5, 47, 6, 9, 6, 43]);
+        assert_eq!(
+            decode_license_medal_times(&row),
+            Some([347.15, 369.4, 403.3])
+        );
+        row[30..32].fill(0);
+        row[118..124].copy_from_slice(&[0, 11, 0, 13, 0, 0]);
+        assert_eq!(decode_license_medal_times(&row), Some([11.15, 13.4, 0.0]));
+        assert_eq!(decode_license_medal_times(&row[..123]), None);
+        row[119] = 60;
         assert_eq!(decode_license_medal_times(&row), None);
-        row[120..126].copy_from_slice(&[0, 40, 0, 30, 0, 50]);
+        row[119] = 14;
         assert_eq!(decode_license_medal_times(&row), None);
-        assert_eq!(decode_license_medal_times(&row[..100]), None);
+        row[119] = 11;
+        row[26..28].copy_from_slice(&1000u16.to_le_bytes());
+        assert_eq!(decode_license_medal_times(&row), None);
     }
 }

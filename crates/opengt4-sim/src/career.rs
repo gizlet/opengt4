@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use opengt4_formats::specdb::{
-    CarSpecRecord, LicenseTestRecord, RaceEventRecord, SpecDatabase, SpecPartInfo,
+    CarSpecRecord, LicenseFinish, LicenseTestRecord, RaceEventRecord, SpecDatabase, SpecPartInfo,
 };
 
 use crate::physics::{TireCompound, TuningSetup};
@@ -1005,13 +1005,17 @@ pub fn classify_course_category(code: &str) -> CourseCategory {
     CourseCategory::Real
 }
 
-/// Signature GT4 License Test challenge archetypes across all 53 tests.
+/// Driving test rules for the license menu and the simulation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LicenseArchetype {
     /// Standing/rolling sector or full-lap time attack chasing a synthesized Gold-pace ghost.
     SectorTimeAttack,
     /// Starting & Braking drill: accelerate hard and come to a full stop inside a 36 m red box.
     BrakingZone,
+    /// Clear the specified number of traffic cones in an open arena.
+    KnockDown(u8),
+    /// Stop in a marked bay after navigating around obstacles.
+    ConeStop,
     /// Technical Cone Slalom: weave cleanly around alternating traffic cones without knocking any.
     ConeSlalom,
     /// Guide-Lap Pace Car drill: follow the strobe-lit Pace Car closely without passing or hitting it.
@@ -1021,6 +1025,10 @@ pub enum LicenseArchetype {
 impl LicenseArchetype {
     pub fn label(self, zh: bool) -> &'static str {
         match (self, zh) {
+            (Self::KnockDown(_), false) => "CLEAR CONES",
+            (Self::KnockDown(_), true) => "撞倒锥桶",
+            (Self::ConeStop, false) => "SLALOM STOP",
+            (Self::ConeStop, true) => "绕桩刹停",
             (Self::SectorTimeAttack, false) => "TIME ATTACK",
             (Self::SectorTimeAttack, true) => "计时挑战",
             (Self::BrakingZone, false) => "STOP BOX",
@@ -1033,23 +1041,33 @@ impl LicenseArchetype {
     }
 }
 
-/// Map each `(tier, number)` among the 53 SpecDB license tests to its iconic GT4 archetype.
+/// Prefer the race record to the tier fallback. Slalom courses share the sector finish type.
+pub fn license_archetype_for(test: &LicenseTestRecord) -> LicenseArchetype {
+    if test.course_code.split('_').any(|part| part == "slalom") {
+        return LicenseArchetype::ConeSlalom;
+    }
+    match test.settings.map(|s| s.finish) {
+        Some(LicenseFinish::KnockDown(n)) => LicenseArchetype::KnockDown(n),
+        Some(LicenseFinish::Stop) if test.tier == 5 => LicenseArchetype::ConeStop,
+        Some(LicenseFinish::Stop) => LicenseArchetype::BrakingZone,
+        Some(LicenseFinish::GuideLap) => LicenseArchetype::PaceCar,
+        Some(LicenseFinish::Lap | LicenseFinish::Sector) => LicenseArchetype::SectorTimeAttack,
+        None => license_test_archetype(test.tier, test.number),
+    }
+}
+
+/// Fallback for datasets that predate race settings.
 pub fn license_test_archetype(tier: u8, number: u8) -> LicenseArchetype {
     match (tier, number) {
-        // B-1 / B-2 / A-1: Classic Starting & Braking inside the red stopping box.
-        (0, 1) | (0, 2) | (1, 1) => LicenseArchetype::BrakingZone,
-        // B-4 / A-4 / IB-4: Technical Cone Slalom weaving drills.
-        (0, 4) | (1, 4) | (2, 4) => LicenseArchetype::ConeSlalom,
-        // IB-8 / IA-1 / IA-8 / S-1: Guide-lap Pace Car tests (follow closely, never pass or hit).
-        (2, 8) | (3, 1) | (3, 8) | (4, 1) => LicenseArchetype::PaceCar,
-        // Coffee-break cone challenges.
-        (5, _) => LicenseArchetype::ConeSlalom,
+        (0, 1 | 2 | 6 | 7) => LicenseArchetype::BrakingZone,
+        (2, 6 | 7) | (5, _) => LicenseArchetype::ConeSlalom,
+        (0..=3, 5 | 10 | 15) => LicenseArchetype::PaceCar,
         _ => LicenseArchetype::SectorTimeAttack,
     }
 }
 
 /// Compute realistic target distance (meters), rolling-start flag, and `[gold, silver, bronze]`
-/// target times (seconds) for any of the 53 license tests based on tier (`0=B..4=S`), test number,
+/// target times (seconds) for license tests based on tier (`0=B..4=S`), test number,
 /// and mounted track length.
 pub fn license_test_parameters(track_length: f32, tier: u8, number: u8) -> (f32, bool, [f32; 3]) {
     let tl = track_length.clamp(800.0, 25_000.0);
@@ -1115,18 +1133,23 @@ pub fn license_test_parameters(track_length: f32, tier: u8, number: u8) -> (f32,
     (target_dist_m, rolling_start, [gold, silver, bronze])
 }
 
-/// Like [`license_test_parameters`], but uses the disc's own `[gold, silver, bronze]` target
-/// times when the record carries them. The test distance is then derived from the disc gold time
-/// with the same per-archetype pace model (so the synthesized Gold ghost and the finish gate stay
-/// consistent). If that distance exceeds one lap of the mounted course (substitute course), the
-/// distance is capped to one lap and the times scaled by the same factor.
+/// Fallback distance for a course without decoded section geometry. The menu and the
+/// race always share the original target times when present, even on short courses.
 pub fn license_test_parameters_for(test: &LicenseTestRecord, track_length: f32) -> (f32, bool, [f32; 3]) {
     let base = license_test_parameters(track_length, test.tier, test.number);
-    let Some(disc) = test.medal_times_sec else {
-        return base;
-    };
-    let rolling = base.1;
-    let (pace_mps, start_pen) = match license_test_archetype(test.tier, test.number) {
+    let rolling = test.settings.map_or(base.1, |s| s.start_speed_kmh != 0);
+    let times = test.medal_times_sec.unwrap_or(base.2);
+    if test.settings.is_some_and(|s| {
+        s.section.is_none()
+            && test.tier != 5
+            && matches!(s.finish, LicenseFinish::Lap | LicenseFinish::GuideLap)
+    }) {
+        return (track_length, rolling, times);
+    }
+    if test.medal_times_sec.is_none() {
+        return (base.0, rolling, times);
+    }
+    let (pace_mps, start_pen) = match license_archetype_for(test) {
         LicenseArchetype::BrakingZone => (22.0f32, 4.8f32),
         LicenseArchetype::ConeSlalom => (24.5, 3.4),
         _ => (
@@ -1140,14 +1163,8 @@ pub fn license_test_parameters_for(test: &LicenseTestRecord, track_length: f32) 
             if rolling { 1.2 } else { 3.2 },
         ),
     };
-    let want = ((disc[0] - start_pen).max(4.0) * pace_mps).max(120.0);
-    let lap = track_length.max(300.0) * 0.98;
-    if want <= lap {
-        (want, rolling, disc)
-    } else {
-        let k = lap / want;
-        (lap, rolling, disc.map(|t| start_pen + (t - start_pen) * k))
-    }
+    let want = ((times[0] - start_pen).max(4.0) * pace_mps).max(120.0);
+    (want.min(track_length.max(1.0) * 0.98), rolling, times)
 }
 
 /// Loaner car of a license test: the disc's own loaner (`DEFAULT_PARAM`) when that car is in
@@ -1310,6 +1327,7 @@ mod tests {
                 name_en: "B-1".into(),
                 name_zh: "B-1".into(),
                 course_code: "c1".into(),
+                settings: None,
                 medal_times_sec: None,
                 loaner_car_label: None,
             },
@@ -1320,6 +1338,7 @@ mod tests {
                 name_en: "B-2".into(),
                 name_zh: "B-2".into(),
                 course_code: "c1".into(),
+                settings: None,
                 medal_times_sec: None,
                 loaner_car_label: None,
             },
@@ -1357,6 +1376,7 @@ mod tests {
             name_en: String::new(),
             name_zh: String::new(),
             course_code: "c".into(),
+            settings: None,
             medal_times_sec: Some([168.0, 171.0, 183.0]),
             loaner_car_label: None,
         };
@@ -1364,10 +1384,10 @@ mod tests {
         let (d, _, tt) = license_test_parameters_for(&t, 10_000.0);
         assert_eq!(tt, [168.0, 171.0, 183.0]);
         assert!((d - (168.0 - 3.2) * 35.0).abs() < 1.0, "d={d}");
-        // Short substitute course: one-lap cap with proportionally scaled targets.
+        // A short course caps only the estimated distance.
         let (d2, _, tt2) = license_test_parameters_for(&t, 2_000.0);
         assert!((d2 - 1960.0).abs() < 0.5);
-        assert!(tt2[0] < 168.0 && tt2[0] < tt2[1] && tt2[1] < tt2[2]);
+        assert_eq!(tt2, tt);
         // No disc data: falls back to the tier model.
         t.medal_times_sec = None;
         assert_eq!(license_test_parameters_for(&t, 2_000.0), license_test_parameters(2_000.0, 1, 10));

@@ -429,7 +429,7 @@ impl RaceEventRecord {
 #[derive(Debug, Clone)]
 pub struct LicenseTestRecord {
     pub code: String,
-    /// `0=B, 1=A, 2=IB, 3=IA, 4=S`.
+    /// `0=B, 1=A, 2=IB, 3=IA, 4=S, 5=C` (coffee-break cone challenges, outside license level).
     pub tier: u8,
     pub number: u8,
     pub name_en: String,
@@ -437,6 +437,24 @@ pub struct LicenseTestRecord {
     pub course_code: String,
     /// Disc `[gold, silver, bronze]` target times in seconds (from `RACE.dbt`), when present.
     pub medal_times_sec: Option<[f32; 3]>,
+    /// Disc loaner car (`GENERIC_CAR` label), from the test's `DEFAULT_PARAM` entry.
+    pub loaner_car_label: Option<String>,
+}
+
+/// `DEFAULT_PARAM` label prefix holding the loaner car of a license test code
+/// (`l0b0001` -> `gt4lcnspr0b01`, `lia0003` -> `gt4lcnspria03`).
+pub fn license_param_key(code: &str) -> Option<String> {
+    let (cls, num) = (code.get(1..3)?, code.get(5..7)?);
+    Some(format!("gt4lcnspr{cls}{num}"))
+}
+
+/// Loaner car label of `code` from a `DEFAULT_PARAM` entry label (`<key>_<car label>`).
+pub fn license_loaner_from_param_label<'a>(code: &str, label: &'a str) -> Option<&'a str> {
+    let key = license_param_key(code)?;
+    label
+        .strip_prefix(key.as_str())?
+        .strip_prefix('_')
+        .filter(|car| !car.is_empty())
 }
 
 /// Decode the `[gold, silver, bronze]` license target times stored as three
@@ -465,6 +483,7 @@ impl LicenseTestRecord {
             1 => "A",
             2 => "IB",
             3 => "IA",
+            5 => "C",
             _ => "S",
         }
     }
@@ -915,6 +934,7 @@ impl SpecDatabase {
                         name_zh: if gtmode_is_cjk { loc } else { String::new() },
                         course_code,
                         medal_times_sec: decode_license_medal_times(row),
+                        loaner_car_label: None,
                     });
                     continue;
                 }
@@ -975,6 +995,13 @@ impl SpecDatabase {
                 });
             }
             licenses.sort_by_key(|l| (l.tier, l.number));
+            let params = read_gtid("DEFAULT_PARAM.idi").unwrap_or_default();
+            for l in &mut licenses {
+                l.loaner_car_label = params
+                    .iter()
+                    .find_map(|e| license_loaner_from_param_label(&l.code, &e.label))
+                    .map(str::to_string);
+            }
             events.sort_by(|a, b| a.hall.cmp(&b.hall).then_with(|| a.code.cmp(&b.code)));
         }
         for n in 1..=34u8 {
@@ -1680,15 +1707,16 @@ pub fn parse_license_race_label(label: &str) -> Option<(&str, u8, u8)> {
     } else {
         return None;
     };
-    if !rest.starts_with("l0") || rest.len() < 7 {
+    if !rest.starts_with('l') || rest.len() < 7 {
         return None;
     }
-    let tier = match rest.as_bytes()[2] as char {
-        'b' => 0,
-        'a' => 1,
-        'c' => 2,
-        'd' => 3,
-        'e' | 's' => 4,
+    let tier = match rest.get(1..3)? {
+        "0b" => 0,
+        "0a" => 1,
+        "ib" => 2,
+        "ia" => 3,
+        "0s" | "0e" => 4,
+        "0c" => 5,
         _ => return None,
     };
     let num: u8 = rest[3..].parse().ok()?;
@@ -1850,8 +1878,10 @@ mod tests {
         assert_eq!(parse_license_race_label("jpl0b0001"), Some(("l0b0001", 0, 1)));
         assert_eq!(parse_license_race_label("usl0a0004"), Some(("l0a0004", 1, 4)));
         assert_eq!(parse_license_race_label("eul0s0016"), Some(("l0s0016", 4, 16)));
-        assert_eq!(parse_license_race_label("krl0c0008"), Some(("l0c0008", 2, 8)));
-        assert_eq!(parse_license_race_label("l0d0012"), Some(("l0d0012", 3, 12)));
+        assert_eq!(parse_license_race_label("krl0c0005"), Some(("l0c0005", 5, 5)));
+        assert_eq!(parse_license_race_label("jplib0016"), Some(("lib0016", 2, 16)));
+        assert_eq!(parse_license_race_label("jplia0003"), Some(("lia0003", 3, 3)));
+        assert_eq!(parse_license_race_label("jpl0m0001"), None);
         assert_eq!(parse_license_race_label("am_sunday_0001"), None);
 
         let pal_files = ["british_StrDB.sdb", "french_StrDB.sdb", "CAR_VARIATION_british.dbt"];
@@ -1864,6 +1894,17 @@ mod tests {
             pick_specdb_region(&jp_files, "_StrDB.sdb", &["american", "british", "japanese"]),
             Some("japanese")
         );
+    }
+
+    #[test]
+    fn license_loaner_car_comes_from_default_param_label() {
+        assert_eq!(license_param_key("l0b0001").as_deref(), Some("gt4lcnspr0b01"));
+        assert_eq!(license_param_key("lia0012").as_deref(), Some("gt4lcnspria12"));
+        let code = "l0a0007";
+        assert_eq!(license_loaner_from_param_label(code, "gt4lcnspr0a07_car_x_01"), Some("car_x_01"));
+        assert_eq!(license_loaner_from_param_label(code, "gt4lcnspr0a17_car_x_01"), None);
+        assert_eq!(license_loaner_from_param_label(code, "gt4lcnpr0m07r_car_x_01"), None);
+        assert_eq!(license_loaner_from_param_label(code, "gt4lcnspr0a07_"), None);
     }
 
     #[test]

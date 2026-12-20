@@ -10,7 +10,7 @@ use opengt4_formats::specdb::{
 use opengt4_gfx::sdl::*;
 use opengt4_sim::career::{
     classify_course_category, dealership_price_cr, format_credits, license_test_archetype,
-    license_test_parameters, pick_license_loaner_car, resolve_part_offer, tire_price_cr,
+    license_test_parameters_for, pick_license_loaner_car, resolve_part_offer, tire_price_cr,
     used_car_lot, CareerState, CourseCategory, LicenseArchetype, PartSlot, UsedCarOffer,
     CHASSIS_PRICE_CR, OIL_PRICE_CR, REPAINT_PRICE_CR, WASH_PRICE_CR, WING_PRICE_CR,
 };
@@ -1434,7 +1434,7 @@ impl GtModeController {
                         if let Some(&l) = list.get(self.sel.min(list.len().saturating_sub(1))) {
                             let arch = license_test_archetype(l.tier, l.number);
                             let (dist_m, rolling, [tg, ts, tb]) =
-                                license_test_parameters(2400.0, l.tier, l.number);
+                                license_test_parameters_for(l, 25_000.0);
                             let loaner = pick_license_loaner_car(l.tier, l.number, cars, Some(db))
                                 .map(|id| car_name_short(Some(db), &id, zh))
                                 .unwrap_or_else(|| "—".into());
@@ -1445,7 +1445,7 @@ impl GtModeController {
                             ));
                             detail_lines.push((
                                 if zh { "金 / 银 / 铜" } else { "G / S / B" }.into(),
-                                format!("{tg:.1} / {ts:.1} / {tb:.1}s"),
+                                format!("{} / {} / {}", fmt_mss(tg), fmt_mss(ts), fmt_mss(tb)),
                                 wht,
                             ));
                             detail_lines.push((
@@ -1744,4 +1744,11 @@ fn drivetrain_str(code: u8) -> &'static str {
 
 fn car_name_short(db: Option<&SpecDatabase>, car_id: &str, zh: bool) -> String {
     db.map_or_else(|| car_id.to_string(), |d| d.car_name(car_id, zh, true).to_string())
+}
+
+/// `m:ss.s` medal-time label (e.g. `0:30.0`, `5:47.0`).
+fn fmt_mss(t: f32) -> String {
+    let t = t.max(0.0);
+    let m = (t / 60.0).floor() as u32;
+    format!("{m}:{:04.1}", t - m as f32 * 60.0)
 }

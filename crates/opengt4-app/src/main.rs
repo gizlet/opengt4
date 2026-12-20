@@ -4603,7 +4603,12 @@ fn run_bench(
         car_idx,
         cfg.paint,
         course_id,
-        RaceMode::ArcadeRace,
+        // `--free-run --bench` measures the hero car alone (no AI field) for car-cost A/B runs.
+        if matches!(cfg.launch, LaunchMode::DirectRace(RaceMode::FreeRun)) {
+            RaceMode::FreeRun
+        } else {
+            RaceMode::ArcadeRace
+        },
         cfg.difficulty.unwrap_or_default(),
         3,
         true,

@@ -211,6 +211,7 @@ struct GpuMesh {
     vbo: BufferId,
     rect_vbo: Option<BufferId>,
     ebo: BufferId,
+    index_type: IndexType,
     textures: Vec<TextureId>,
     draws: Vec<GpuDraw>,
     vram_tex_bytes: usize,
@@ -3016,7 +3017,7 @@ fn draw_course_fast(
             let vbs_two = [mesh.vbo, mesh.rect_vbo.unwrap_or(BufferId::INVALID)];
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
-                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                index_buffer: Some((mesh.ebo, mesh.index_type, 0)),
                 textures: &[tex],
                 ..Default::default()
             });
@@ -3113,7 +3114,7 @@ fn draw_gpu_mesh(
             let vbs_two = [mesh.vbo, mesh.rect_vbo.unwrap_or(BufferId::INVALID)];
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
-                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                index_buffer: Some((mesh.ebo, mesh.index_type, 0)),
                 textures: &[tex, env_tex],
                 ..Default::default()
             });
@@ -3238,7 +3239,7 @@ fn draw_gpu_mesh_fast(
             let tex_two = [tex, env_tex];
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
-                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                index_buffer: Some((mesh.ebo, mesh.index_type, 0)),
                 textures: if is_fast { &tex_one } else { &tex_two },
                 ..Default::default()
             });
@@ -3326,7 +3327,7 @@ fn draw_sky_layer(
             let tex_two = [tex, pipes.env_maps[0]];
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
-                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                index_buffer: Some((mesh.ebo, mesh.index_type, 0)),
                 textures: if use_fast_unlit { &tex_one } else { &tex_two },
                 ..Default::default()
             });
@@ -3383,7 +3384,7 @@ fn draw_gpu_mesh_ghost(
             let vbs_two = [mesh.vbo, mesh.rect_vbo.unwrap_or(BufferId::INVALID)];
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
-                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                index_buffer: Some((mesh.ebo, mesh.index_type, 0)),
                 textures: &[tex, pipes.env_maps[0]],
                 ..Default::default()
             });
@@ -3799,6 +3800,15 @@ fn upload_raw_mesh(
     upload_raw_mesh_with_rects(gpu, verts, None, indices, textures, draws, vram_tex_bytes)
 }
 
+/// Keep the fixed restart sentinel out of the compact representation. Meshes
+/// with wide indices retain their original storage, including in mixed scenes.
+fn compact_indices(indices: &[u32]) -> Option<Vec<u16>> {
+    if indices.iter().any(|&i| i >= u32::from(u16::MAX)) {
+        return None;
+    }
+    Some(indices.iter().map(|&i| i as u16).collect())
+}
+
 fn upload_raw_mesh_with_rects(
     gpu: &mut GfxDevice,
     verts: &[GpuVertex],
@@ -3827,12 +3837,17 @@ fn upload_raw_mesh_with_rects(
         })
         .expect("create mesh rect vbo")
     });
+    let compact = compact_indices(indices);
+    let (index_type, index_data) = match compact.as_deref() {
+        Some(short) => (IndexType::U16, slice_as_bytes(short)),
+        None => (IndexType::U32, slice_as_bytes(indices)),
+    };
     let ebo = gpu
         .create_buffer(&BufferDesc {
             kind: BufferKind::Index,
             usage: BufferUsage::Immutable,
             size: 0,
-            data: Some(slice_as_bytes(indices)),
+            data: Some(index_data),
             label: "mesh_ibo",
         })
         .expect("create mesh ibo");
@@ -3840,6 +3855,7 @@ fn upload_raw_mesh_with_rects(
         vbo,
         rect_vbo,
         ebo,
+        index_type,
         textures,
         draws,
         vram_tex_bytes,
@@ -4329,6 +4345,13 @@ mod visibility_tests {
             bounds_radius: 0.0,
             vls_mask,
         }
+    }
+
+    #[test]
+    fn compact_indices_preserve_order_and_reject_restart_or_overflow() {
+        assert_eq!(compact_indices(&[65_534, 7, 42, 7]), Some(vec![65_534, 7, 42, 7]));
+        assert!(compact_indices(&[0, 65_535]).is_none());
+        assert!(compact_indices(&[65_536, 2, 1]).is_none());
     }
 
     #[test]

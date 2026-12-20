@@ -22,8 +22,10 @@ impl RaceResolution {
         let mean = self.elapsed_ms / self.frames as f32;
         self.elapsed_ms = 0.0;
         self.frames = 0;
-        if mean > 1000.0 / 45.0 && *scale > 0.605 {
-            *scale = (*scale - 0.05).max(0.60);
+        // Leave some margin above the 45 Hz target. The 30-frame average keeps
+        // an isolated stall from repeatedly reallocating the render target.
+        if mean > 1000.0 / 46.0 && *scale > 0.505 {
+            *scale = (*scale - 0.05).max(0.50);
         }
         if mean < 18.0 && *scale < 0.795 {
             self.fast_windows += 1;
@@ -57,13 +59,13 @@ mod tests {
         for _ in 0..120 {
             controller.sample(&mut scale, 25.0);
         }
-        assert_eq!(scale, 0.60);
+        assert_eq!(scale, 0.50);
         for _ in 0..89 {
             controller.sample(&mut scale, 16.7);
         }
-        assert_eq!(scale, 0.60);
+        assert_eq!(scale, 0.50);
         controller.sample(&mut scale, 16.7);
-        assert!((scale - 0.65).abs() < 0.0001);
+        assert!((scale - 0.55).abs() < 0.0001);
         for _ in 0..600 {
             controller.sample(&mut scale, 16.7);
         }

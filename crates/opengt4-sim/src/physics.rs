@@ -1450,14 +1450,30 @@ impl CarState {
                 let pad = if runway.wall_segments.is_empty() { 18.0 } else { 55.0 };
                 let max_lat = rp.half_width + pad;
                 if lat.abs() > max_lat {
-                    let rx = -rp.tangent[2];
-                    let rz = rp.tangent[0];
-                    let clamped = lat.signum() * max_lat;
-                    self.pos[0] = center[0] + rx * clamped;
-                    self.pos[2] = center[2] + rz * clamped;
-                    self.vel[0] *= 0.72;
-                    self.vel[2] *= 0.72;
-                    self.last_impact = self.last_impact.max(0.25);
+                    // A short practice ring can be far from the outer edge of the
+                    // paved pad. Reconstructing an offset from a segment tangent
+                    // can put the car beyond the wall on a tight bend. Pull along
+                    // the actual projection vector, and require a supported landing.
+                    let dx = center[0] - self.pos[0];
+                    let dz = center[2] - self.pos[2];
+                    let amount = ((lat.abs() - max_lat) / dx.hypot(dz).max(0.01)).min(1.0);
+                    let x = self.pos[0] + dx * amount;
+                    let z = self.pos[2] + dz * amount;
+                    let supported = runway.road_tris.is_empty()
+                        || runway
+                            .sample_ground(x, z, self.pos[1])
+                            .is_some_and(|h| (h.y - self.pos[1]).abs() < 2.0);
+                    if supported
+                        && runway
+                            .resolve_walls_swept(self.pos[0], self.pos[2], x, z, self.pos[1], 0.25)
+                            .is_none()
+                    {
+                        self.pos[0] = x;
+                        self.pos[2] = z;
+                        self.vel[0] *= 0.72;
+                        self.vel[2] *= 0.72;
+                        self.last_impact = self.last_impact.max(0.25);
+                    }
                 }
             }
         }

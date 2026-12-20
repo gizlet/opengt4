@@ -253,6 +253,9 @@ pub fn pack_source_v2(
                 }
                 skipped += 1;
             }
+            // License best-line overlays (a few KiB each) are keyed by test code; copy them all so
+            // license tests get their disc start pose and distance in any filtered pack.
+            "crs" if path.starts_with("crs/bestline/") => copy_paths.push(path),
             "crs" => {
                 if let Some(rest) = path.strip_prefix("crs/") {
                     if !rest.contains('/')

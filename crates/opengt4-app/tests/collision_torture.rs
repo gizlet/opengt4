@@ -103,7 +103,7 @@ fn packed_courses_collision_and_unstick_torture() {
                 steer,
                 ..Default::default()
             };
-            sess.update(dt, input);
+            let events = sess.update(dt, input);
 
             for (ri, r) in sess.racers.iter().enumerate() {
                 let p = r.state.pos;
@@ -186,6 +186,16 @@ fn packed_courses_collision_and_unstick_torture() {
                     }
                 }
             }
+            // After a sprint finish, the AI takes over and parks in the run-off.
+            // Start another active run so all 3,600 ticks exercise driving inputs.
+            if events.player_finished && !sess.runway.is_circuit {
+                assert_eq!(sess.phase, RacePhase::Finished);
+                assert!(sess.player().finished && sess.player().v_coord > 50.0);
+                sess.restart(true);
+                sess.phase = RacePhase::Racing;
+                assert!(!sess.player().finished);
+                stuck_run = 0;
+            }
         }
 
         // 2. Clean 90-second AI cruising pass: verify smooth multi-sector/lap progress (including
@@ -264,9 +274,9 @@ fn packed_courses_collision_and_unstick_torture() {
                 worst_stuck_pos
             ));
         }
-        if player_off_ground >= 15 || ai_off_ground >= 30 {
+        if player_off_ground > 0 || ai_off_ground > 0 || cruise_off_ground > 0 {
             failures.push(format!(
-                "course {cid}: escaped road geometry off_g=(pl:{player_off_ground}, ai:{ai_off_ground})"
+                "course {cid}: escaped road geometry off_g=(pl:{player_off_ground}, ai:{ai_off_ground}, cruise:{cruise_off_ground})"
             ));
         }
         let min_cruise_dist = match p2p_finish {

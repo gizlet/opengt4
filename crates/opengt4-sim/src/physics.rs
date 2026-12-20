@@ -1018,9 +1018,11 @@ impl CarState {
             self.shift_timer = (self.shift_timer - dt).max(0.0);
         }
         if self.auto_transmission {
-            if self.gear > 0 && v_fwd < 1.2 && brake > 0.25 && throttle < 0.15 {
+            // During a spin longitudinal velocity crosses zero even at racing
+            // speed. Only swap pedal roles once the whole car is nearly stopped.
+            if self.gear > 0 && speed < 1.2 && brake > 0.25 && throttle < 0.15 {
                 self.gear = -1;
-            } else if self.gear == -1 && v_fwd > -1.0 && throttle > 0.2 {
+            } else if self.gear == -1 && speed < 1.0 && throttle > 0.2 {
                 self.gear = 1;
             }
             if self.gear == -1 {
@@ -1097,8 +1099,9 @@ impl CarState {
         let steer_shaped = steer_cmd.signum() * (0.62 * sa + 0.38 * sa * sa);
         let slip_assist = if speed > 10.0 && v_fwd > 6.0 {
             let beta = (v_lat / v_fwd.max(6.0)).atan();
-            // Gently counter-steer into rear drift angle without fighting intentional turn-in.
-            (-beta * 0.26).clamp(-0.12, 0.12)
+            // Positive lateral velocity means motion to the right of the nose.
+            // Steer right to align with travel and arrest the slide.
+            (beta * 0.26).clamp(-0.12, 0.12)
         } else {
             0.0
         };
@@ -1216,8 +1219,11 @@ impl CarState {
                 f_long -= v_fwd.signum() * brake_force;
             } else if !self.auto_transmission || throttle < 0.05 {
                 f_long = 0.0;
-                self.vel[0] *= 0.6;
-                self.vel[2] *= 0.6;
+                // Parking damping must not cancel a sideways slide in one frame.
+                if speed < 1.2 {
+                    self.vel[0] *= 0.6;
+                    self.vel[2] *= 0.6;
+                }
             }
         }
         if input.handbrake && v_fwd.abs() > 0.2 {
@@ -1838,10 +1844,10 @@ pub fn nearest_drivable_ribbon_point(
     for k in 0..32 {
         let off = if k % 2 == 0 { -(k as f32) * 2.5 } else { (k as f32) * 2.5 };
         let rp = runway.sample_ribbon_at(v_coord + off)?;
-        match runway.sample_ground(rp.center[0], rp.center[2], rp.center[1] + 10.0) {
-            Some(h) => return Some((rp, h.y)),
+        match runway.sample_ground(rp.center[0], rp.center[2], rp.center[1]) {
+            Some(h) if (h.y - rp.center[1]).abs() < 3.0 => return Some((rp, h.y)),
             None if !has_tris => return Some((rp, rp.center[1])),
-            None => {}
+            _ => {}
         }
     }
     runway.sample_ribbon_at(v_coord).map(|rp| (rp, rp.center[1]))
@@ -1941,6 +1947,47 @@ mod tests {
         assert!(car.speed_kmh() > 95.0, "expected >95 km/h after 4.5s, got {}", car.speed_kmh());
         assert!(car.pos[0].is_finite() && car.pos[1].is_finite() && car.pos[2].is_finite());
         assert!(car.gear >= 2);
+    }
+
+    #[test]
+    fn countersteer_points_toward_the_direction_of_travel() {
+        let rw = test_runway();
+        for side in [-1.0f32, 1.0] {
+            let mut car = CarState::spawn(rw.grid[0].pos, 0.0, true);
+            car.vel = [-5.0 * side, 0.0, 20.0];
+            car.substep(
+                1.0 / 120.0,
+                DriveInput::default(),
+                &rw,
+                &CarSpecs::default(),
+                false,
+            );
+            assert!(car.steer_angle * side > 0.0);
+        }
+    }
+
+    #[test]
+    fn automatic_reverse_waits_for_the_whole_car_to_stop() {
+        let rw = test_runway();
+        let specs = CarSpecs::default();
+        for gear in [1, -1] {
+            let mut car = CarState::spawn(rw.grid[0].pos, 0.0, true);
+            car.gear = gear;
+            let input = DriveInput {
+                brake: if gear == 1 { 1.0 } else { 0.0 },
+                throttle: if gear == -1 { 1.0 } else { 0.0 },
+                ..Default::default()
+            };
+            for velocity in [[20.0, 0.0, 0.0], [0.0, 0.0, -12.0 * gear as f32]] {
+                car.vel = velocity;
+                car.substep(1.0 / 120.0, input, &rw, &specs, false);
+                assert_eq!(car.gear.signum(), gear);
+                assert!(car.speed_mps > velocity[0].hypot(velocity[2]) - 1.0);
+            }
+            car.vel = [0.0; 3];
+            car.substep(1.0 / 120.0, input, &rw, &specs, false);
+            assert_eq!(car.gear, -gear);
+        }
     }
 
     #[test]

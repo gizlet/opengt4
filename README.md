@@ -63,6 +63,12 @@ This v2 preset includes every available car and all license courses referenced b
 
 On compact open practice pads with incomplete routing data the engine can construct a circular reference path for AI and recovery. It checks the lane against the existing surface and barriers first. License challenges retain their original starting positions, cone placements and objectives.
 
+### Handheld frame timing
+
+Panfrost GLES can submit completed scene and bloom passes while the CPU prepares later work. Automatic 3D resolution ranges from 0.50 to 0.80 on these devices, uses 30-frame timing windows, and waits for three fast windows before increasing the render scale. The HUD remains at the output resolution. A saved manual scale or an explicit `--render-scale` disables automatic adjustment during play.
+
+Use `--bench 600` with a fixed `--car`, `--course`, output size and pack to compare builds. On Panfrost the benchmark follows the automatic policy unless you supply `--render-scale`, for example `--render-scale 0.70` for a fixed-scale comparison. `scale_min` and `scale_max` report the observed range. `c_draws` and `c_tris` count course geometry. `p1_fps` is the reciprocal of the 99th percentile frame duration. The time spent in the swap includes presentation waits and cannot isolate GPU execution time.
+
 ### Linux AArch64 (Gizlet OS Runtime 1)
 
 Linux builds load `libSDL2-2.0.so.0` dynamically at runtime via `dlopen`, requiring zero Linux SDL2 development headers or link-time `.so` files:

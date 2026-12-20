@@ -211,6 +211,7 @@ struct GpuMesh {
     vbo: BufferId,
     rect_vbo: Option<BufferId>,
     ebo: BufferId,
+    index_type: IndexType,
     textures: Vec<TextureId>,
     draws: Vec<GpuDraw>,
     vram_tex_bytes: usize,
@@ -272,7 +273,53 @@ impl CarGpu {
     }
 }
 
+/// Only the visibility node pair and pass type determine static course membership.
+/// Frustum intersection, distance, sorting and blending still run for each view.
+#[derive(Default)]
+struct CourseDrawList {
+    key: Option<(Option<(usize, usize)>, u8)>,
+    indices: Vec<usize>,
+    culled: u32,
+    culled_tris: u32,
+}
+
+impl CourseDrawList {
+    fn select(&mut self, draws: &[GpuDraw], pair: Option<(usize, usize)>, mask: u8) {
+        let pair = pair.map(|(a, b)| (a.min(b), a.max(b)));
+        if self.key == Some((pair, mask)) {
+            return;
+        }
+        self.key = Some((pair, mask));
+        self.indices.clear();
+        self.culled = 0;
+        self.culled_tris = 0;
+        for (i, d) in draws.iter().enumerate() {
+            if (mask == 1 && d.alpha_mode == 2)
+                || (mask == 2 && d.alpha_mode != 2)
+                || (mask == 3 && d.alpha_mode != 0)
+            {
+                continue;
+            }
+            if let Some((a, b)) = pair {
+                let visible = |n: usize| {
+                    d.vls_mask
+                        .get(n / 64)
+                        .is_some_and(|bits| bits & (1u64 << (n % 64)) != 0)
+                };
+                if !d.vls_mask.is_empty() && !visible(a) && !visible(b) {
+                    self.culled += 1;
+                    self.culled_tris += d.index_count / 3;
+                    continue;
+                }
+            }
+            self.indices.push(i);
+        }
+    }
+}
+
 struct CourseGpu {
+    // Independent working sets for opaque, translucent and mirror draws.
+    draw_lists: [CourseDrawList; 3],
     world: GpuMesh,
     sky: Option<GpuMesh>,
     sky_radius: f32,
@@ -914,6 +961,11 @@ impl Renderer {
         }
     }
 
+    pub fn uses_panfrost(&self) -> bool {
+        let caps = self.gpu.caps();
+        caps.is_gles && caps.renderer_name.contains("Panfrost")
+    }
+
     pub fn last_stats(&self) -> FrameStats {
         self.last_stats
     }
@@ -1112,6 +1164,7 @@ impl Renderer {
             + horizon.as_ref().map_or(0, |h| h.vram_tex_bytes);
         let roof_tris = extract_roof_tris(&baked.mesh);
         self.course = Some(CourseGpu {
+            draw_lists: Default::default(),
             world,
             sky,
             sky_radius,
@@ -1167,6 +1220,7 @@ impl Renderer {
             + horizon.as_ref().map_or(0, |h| h.vram_tex_bytes);
         let roof_tris = extract_roof_tris(&course.world);
         self.course = Some(CourseGpu {
+            draw_lists: Default::default(),
             world,
             sky,
             sky_radius,
@@ -1484,10 +1538,15 @@ impl Renderer {
     where
         F: FnOnce(&mut Hud2D),
     {
-        // Build & upload HUD vertex stream before starting any render pass.
+        // Leave the non-Panfrost paths on their existing upload schedule.
+        let early_submit = !is_showroom && self.uses_panfrost();
         self.hud.clear();
-        draw_hud(&mut self.hud);
-        let hud_verts = self.hud.upload(&mut self.gpu);
+        let (hud_builder, mut hud_verts) = if early_submit {
+            (Some(draw_hud), 0)
+        } else {
+            draw_hud(&mut self.hud);
+            (None, self.hud.upload(&mut self.gpu))
+        };
 
         let scale = self.render_scale.clamp(0.5, 1.0);
         let out_w = width.max(1) as u32;
@@ -2053,9 +2112,8 @@ impl Renderer {
         let disc_tex = self.disc_tex;
         let quad_vbo = self.quad_vbo;
         let quad_ebo = self.quad_ebo;
-        let course_opt = &self.course;
+        let course_opt = &mut self.course;
         let car_list = &self.cars;
-        let _hud = &self.hud;
 
         let visible_cars: Vec<(usize, &CarGpu, f32)> = visible_idx
             .into_iter()
@@ -2159,6 +2217,7 @@ impl Renderer {
                         &mut pass,
                         pipes,
                         &course.world,
+                        &mut course.draw_lists[0],
                         &mut world_frame,
                         &frustum,
                         vls_pair,
@@ -2326,6 +2385,7 @@ impl Renderer {
                             &mut pass,
                             pipes,
                             &course.world,
+                            &mut course.draw_lists[1],
                             &mut world_frame,
                             &frustum,
                             vls_pair,
@@ -2411,6 +2471,16 @@ impl Renderer {
             );
         }
 
+        // Submit once at the offscreen scene boundary. This lets the driver run
+        // the scene while we build the HUD, without splitting the scene pass.
+        if let Some(build) = hud_builder {
+            if used_scale_rt {
+                self.gpu.flush_hint();
+            }
+            build(&mut self.hud);
+            hud_verts = self.hud.upload(&mut self.gpu);
+        }
+
         // Render compact live rearview mirror pass (every 2nd frame at 160x48 on Handheld/GLES
         // for ~0.4 ms amortized cost; every frame at 224x64 on Balanced/High).
         if let (Some((mrt, _)), Some((m_eye, m_fwd))) = (mirror_tex, self.mirror_pose) {
@@ -2437,12 +2507,25 @@ impl Renderer {
                 };
                 let pipes = &self.pipes;
                 let mut mpass = self.gpu.begin_pass(Some(mrt), PassAction::clear([clear_rgb[0], clear_rgb[1], clear_rgb[2], 1.0]));
-                if let Some(course) = &self.course {
+                if let Some(course) = &mut self.course {
                     let vls_pair = nearest_vls_pair(&course.vls_coords, m_eye[0], m_eye[2], 220.0, true);
                     mpass.set_uniform(0, &m_wframe);
                     // On handheld 160x48 mirror, render opaque-only (`pass_mask = 3`) to skip foliage `discard`.
                     let mirror_mask = if low_q { 3 } else { 1 };
-                    draw_course_fast(&mut mpass, pipes, &course.world, &mut m_wframe, &m_frustum, vls_pair, m_eye, true, m_far, mirror_mask, &mut stats);
+                    draw_course_fast(
+                        &mut mpass,
+                        pipes,
+                        &course.world,
+                        &mut course.draw_lists[2],
+                        &mut m_wframe,
+                        &m_frustum,
+                        vls_pair,
+                        m_eye,
+                        true,
+                        m_far,
+                        mirror_mask,
+                        &mut stats,
+                    );
                 }
                 mpass.set_uniform(0, &m_cframe);
                 for inst in cars {
@@ -2564,6 +2647,9 @@ impl Renderer {
                 None
             };
 
+            if early_submit && bloom_tex.is_some() {
+                self.gpu.flush_hint();
+            }
             let mut out_pass = self
                 .gpu
                 .begin_pass(target, PassAction::clear([0.0, 0.0, 0.0, 1.0]));
@@ -2779,6 +2865,7 @@ fn draw_course_fast(
     pass: &mut Pass<'_>,
     pipes: &Pipelines,
     mesh: &GpuMesh,
+    candidates: &mut CourseDrawList,
     frame: &mut FrameUniforms,
     frustum: &Frustum,
     vls_pair: Option<(usize, usize)>,
@@ -2809,30 +2896,16 @@ fn draw_course_fast(
         index_offset: u32,
     }
 
-    let mut visible: Vec<VisibleDraw> = Vec::with_capacity(mesh.draws.len().min(256));
-    for (i, d) in mesh.draws.iter().enumerate() {
-        let is_blend = d.alpha_mode == 2;
-        if (pass_mask == 1 && is_blend)
-            || (pass_mask == 2 && !is_blend)
-            || (pass_mask == 3 && d.alpha_mode != 0)
-        {
-            continue;
-        }
+    candidates.select(&mesh.draws, vls_pair, pass_mask);
+    stats.culled_draws += candidates.culled;
+    stats.culled_triangles += candidates.culled_tris;
+    let mut visible: Vec<VisibleDraw> = Vec::with_capacity(candidates.indices.len().min(256));
+    for &i in &candidates.indices {
+        let d = &mesh.draws[i];
         if !frustum.intersects_aabb(d.bounds) {
             stats.culled_draws += 1;
             stats.culled_triangles += d.index_count / 3;
             continue;
-        }
-        if let Some((n0, n1)) = vls_pair {
-            if !d.vls_mask.is_empty() {
-                let v0 = d.vls_mask.get(n0 / 64).is_some_and(|w| (w & (1u64 << (n0 % 64))) != 0);
-                let v1 = d.vls_mask.get(n1 / 64).is_some_and(|w| (w & (1u64 << (n1 % 64))) != 0);
-                if !v0 && !v1 {
-                    stats.culled_draws += 1;
-                    stats.culled_triangles += d.index_count / 3;
-                    continue;
-                }
-            }
         }
         let d2 = aabb_dist_sq(d.bounds, eye);
         let skip = d2 > far_sq
@@ -2944,7 +3017,7 @@ fn draw_course_fast(
             let vbs_two = [mesh.vbo, mesh.rect_vbo.unwrap_or(BufferId::INVALID)];
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
-                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                index_buffer: Some((mesh.ebo, mesh.index_type, 0)),
                 textures: &[tex],
                 ..Default::default()
             });
@@ -3041,7 +3114,7 @@ fn draw_gpu_mesh(
             let vbs_two = [mesh.vbo, mesh.rect_vbo.unwrap_or(BufferId::INVALID)];
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
-                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                index_buffer: Some((mesh.ebo, mesh.index_type, 0)),
                 textures: &[tex, env_tex],
                 ..Default::default()
             });
@@ -3166,7 +3239,7 @@ fn draw_gpu_mesh_fast(
             let tex_two = [tex, env_tex];
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
-                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                index_buffer: Some((mesh.ebo, mesh.index_type, 0)),
                 textures: if is_fast { &tex_one } else { &tex_two },
                 ..Default::default()
             });
@@ -3254,7 +3327,7 @@ fn draw_sky_layer(
             let tex_two = [tex, pipes.env_maps[0]];
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
-                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                index_buffer: Some((mesh.ebo, mesh.index_type, 0)),
                 textures: if use_fast_unlit { &tex_one } else { &tex_two },
                 ..Default::default()
             });
@@ -3311,7 +3384,7 @@ fn draw_gpu_mesh_ghost(
             let vbs_two = [mesh.vbo, mesh.rect_vbo.unwrap_or(BufferId::INVALID)];
             pass.set_bindings(&Bindings {
                 vertex_buffers: if use_wrap { &vbs_two } else { &vbs_one },
-                index_buffer: Some((mesh.ebo, IndexType::U32, 0)),
+                index_buffer: Some((mesh.ebo, mesh.index_type, 0)),
                 textures: &[tex, pipes.env_maps[0]],
                 ..Default::default()
             });
@@ -3727,6 +3800,15 @@ fn upload_raw_mesh(
     upload_raw_mesh_with_rects(gpu, verts, None, indices, textures, draws, vram_tex_bytes)
 }
 
+/// Keep the fixed restart sentinel out of the compact representation. Meshes
+/// with wide indices retain their original storage, including in mixed scenes.
+fn compact_indices(indices: &[u32]) -> Option<Vec<u16>> {
+    if indices.iter().any(|&i| i >= u32::from(u16::MAX)) {
+        return None;
+    }
+    Some(indices.iter().map(|&i| i as u16).collect())
+}
+
 fn upload_raw_mesh_with_rects(
     gpu: &mut GfxDevice,
     verts: &[GpuVertex],
@@ -3755,12 +3837,17 @@ fn upload_raw_mesh_with_rects(
         })
         .expect("create mesh rect vbo")
     });
+    let compact = compact_indices(indices);
+    let (index_type, index_data) = match compact.as_deref() {
+        Some(short) => (IndexType::U16, slice_as_bytes(short)),
+        None => (IndexType::U32, slice_as_bytes(indices)),
+    };
     let ebo = gpu
         .create_buffer(&BufferDesc {
             kind: BufferKind::Index,
             usage: BufferUsage::Immutable,
             size: 0,
-            data: Some(slice_as_bytes(indices)),
+            data: Some(index_data),
             label: "mesh_ibo",
         })
         .expect("create mesh ibo");
@@ -3768,6 +3855,7 @@ fn upload_raw_mesh_with_rects(
         vbo,
         rect_vbo,
         ebo,
+        index_type,
         textures,
         draws,
         vram_tex_bytes,
@@ -4234,4 +4322,63 @@ fn upload_env_map_texture(gpu: &mut GfxDevice, mode: usize) -> TextureId {
         }
     }
     upload_rgba_texture(gpu, W as u32, H as u32, &rgba, false, true, false)
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+
+    fn draw(alpha_mode: i32, vls_mask: Vec<u64>) -> GpuDraw {
+        GpuDraw {
+            index_offset: 0,
+            index_count: 6,
+            texture: TextureId::INVALID,
+            tex_sort_key: 0,
+            is_wrapped: false,
+            max_grad: [0.0; 2],
+            alpha_mode,
+            diffuse: [1.0; 4],
+            specular: [0.0; 3],
+            emissive: [0.0; 3],
+            unlit: false,
+            bounds: Aabb::EMPTY,
+            bounds_radius: 0.0,
+            vls_mask,
+        }
+    }
+
+    #[test]
+    fn compact_indices_preserve_order_and_reject_restart_or_overflow() {
+        assert_eq!(compact_indices(&[65_534, 7, 42, 7]), Some(vec![65_534, 7, 42, 7]));
+        assert!(compact_indices(&[0, 65_535]).is_none());
+        assert!(compact_indices(&[65_536, 2, 1]).is_none());
+    }
+
+    #[test]
+    fn cache_tracks_pass_and_both_visibility_words() {
+        let draws = [
+            draw(0, vec![]),
+            draw(0, vec![2]),
+            draw(1, vec![0, 4]),
+            draw(2, vec![1]),
+        ];
+        let mut list = CourseDrawList::default();
+        list.select(&draws, Some((66, 1)), 1);
+        assert_eq!(list.indices, [0, 1, 2]);
+        list.select(&draws, Some((1, 66)), 1);
+        assert_eq!(list.indices, [0, 1, 2]);
+        list.select(&draws, Some((1, 66)), 3);
+        assert_eq!(list.indices, [0, 1]);
+        list.select(&draws, Some((1, 66)), 2);
+        assert!(list.indices.is_empty());
+        assert_eq!((list.culled, list.culled_tris), (1, 2));
+        list.select(&draws, Some((0, 0)), 2);
+        assert_eq!(list.indices, [3]);
+        list.select(&draws, Some((0, 0)), 1);
+        assert_eq!(list.indices, [0]);
+        assert_eq!((list.culled, list.culled_tris), (2, 4));
+        list.select(&draws, None, 1);
+        assert_eq!(list.indices, [0, 1, 2]);
+        assert_eq!((list.culled, list.culled_tris), (0, 0));
+    }
 }

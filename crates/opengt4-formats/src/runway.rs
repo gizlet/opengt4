@@ -1342,17 +1342,12 @@ impl Runway {
         } else {
             v_coord.clamp(self.ribbon[0].v_coord, self.ribbon[n - 1].v_coord)
         };
-        let mut idx = 0usize;
-        for i in 0..n {
-            if self.ribbon[i].v_coord <= v {
-                idx = i;
-            } else {
-                break;
-            }
-        }
-        if v < self.ribbon[0].v_coord && self.is_circuit {
-            idx = n - 1;
-        }
+        // Finalized ribbons are sorted by distance. Use the last point at or before v,
+        // including the closing interval before a circuit's first vertex.
+        let next_point = self.ribbon.partition_point(|p| p.v_coord <= v);
+        let idx = next_point
+            .checked_sub(1)
+            .unwrap_or(if self.is_circuit { n - 1 } else { 0 });
         let next = (idx + 1) % n;
         let a = self.ribbon[idx];
         let b = self.ribbon[next];
@@ -1728,6 +1723,27 @@ mod tests {
         let p = rw.sample_ribbon_at(rw.track_length * 0.25).unwrap();
         let proj = rw.project_onto_ribbon(p.center[0], p.center[2]).unwrap();
         assert!((proj.1 - rw.track_length * 0.25).abs() < 5.0);
+    }
+
+    #[test]
+    fn sampling_covers_the_closing_interval_and_open_ends() {
+        let mut rw = Runway::fallback_from_bounds(Aabb {
+            min: [-100.0, 0.0, -100.0], max: [100.0, 0.0, 100.0],
+        });
+        rw.ribbon.truncate(3);
+        rw.track_length = 100.0;
+        for (point, v) in rw.ribbon.iter_mut().zip([10.0, 40.0, 90.0]) {
+            point.v_coord = v;
+            point.center[0] = v;
+        }
+        let sample = |rw: &Runway, d| rw.sample_ribbon_at(d).unwrap().center[0];
+        assert_eq!(sample(&rw, 0.0), 50.0);
+        assert_eq!(sample(&rw, -5.0), 70.0);
+        assert_eq!(sample(&rw, 40.0), 40.0);
+        assert_eq!(sample(&rw, 165.0), 65.0);
+        rw.is_circuit = false;
+        assert_eq!(sample(&rw, 0.0), 10.0);
+        assert_eq!(sample(&rw, 102.0), 90.0);
     }
 
     #[test]

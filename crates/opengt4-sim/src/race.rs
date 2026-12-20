@@ -92,6 +92,9 @@ pub struct LicenseConfig {
     pub target_dist_m: f32,
     pub rolling_start: bool,
     pub rule: LicenseRule,
+    /// Disc start pose `(position, yaw)` from the test's best-line overlay; `None` keeps the
+    /// course grid slot.
+    pub start_pose: Option<([f32; 3], f32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -916,6 +919,17 @@ impl RaceSession {
         let Some(cfg) = self.license_cfg.clone() else {
             return;
         };
+        if let Some((pos, yaw)) = cfg.start_pose {
+            let v = self.runway.project_onto_ribbon(pos[0], pos[2]).map(|p| p.1);
+            if let (Some(v), Some(p)) = (v, self.racers.get_mut(self.player_idx)) {
+                let (abs, tcs) = (p.state.abs_enabled, p.state.tcs_enabled);
+                p.state = CarState::spawn(pos, yaw, p.state.auto_transmission);
+                p.state.abs_enabled = abs;
+                p.state.tcs_enabled = tcs;
+                p.v_coord = v;
+                self.camera.snap_to(&p.state);
+            }
+        }
         if let Some(p) = self.racers.get_mut(self.player_idx) {
             p.total_progress = 0.0;
         }
@@ -3071,6 +3085,7 @@ mod tests {
                 target_dist_m: 320.0,
                 rolling_start: false,
                 rule: LicenseRule::SectorTimeAttack,
+                start_pose: None,
             });
             s
         };
@@ -3233,6 +3248,7 @@ mod tests {
                 stop_start_m: 120.0,
                 stop_end_m: 156.0,
             },
+            start_pose: None,
         });
         assert!(!sb.braking_box_quads.is_empty());
         sb.racers[0].total_progress = 135.0;
@@ -3272,6 +3288,7 @@ mod tests {
             target_dist_m: 380.0,
             rolling_start: false,
             rule: LicenseRule::ConeSlalom,
+            start_pose: None,
         });
         assert!(sc.slalom_cones.len() >= 4);
         let cone0 = sc.slalom_cones[0].pos;
@@ -3303,6 +3320,7 @@ mod tests {
             target_dist_m: 900.0,
             rolling_start: false,
             rule: LicenseRule::PaceCar,
+            start_pose: None,
         });
         assert_eq!(sp.pace_car_idx, Some(1));
         sp.racers[0].total_progress = sp.racers[1].total_progress + 8.0;

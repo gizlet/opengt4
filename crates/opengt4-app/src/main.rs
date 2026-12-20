@@ -16,6 +16,7 @@ use std::process;
 use std::time::Instant;
 
 use opengt4_formats::ads;
+use opengt4_formats::bestline::BestLine;
 use opengt4_formats::engn::{self, EngineSoundSet};
 use opengt4_formats::font::{Ft01Font, KnjiFont};
 use opengt4_formats::inst::InstBank;
@@ -1030,6 +1031,37 @@ fn cycle_assists(tcs: &mut bool, abs: &mut bool, delta: isize) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Read the disc best-line overlay of a license test (`crs/bestline/<region><code>`).
+fn load_license_bestline(source: &AssetSource, code: &str) -> Option<BestLine> {
+    let path = source
+        .list_paths()
+        .iter()
+        .find(|p| p.strip_prefix("crs/bestline/").is_some_and(|n| n.ends_with(code)))?;
+    BestLine::parse(&source.read_file(path).ok()?)
+}
+
+/// Start pose and driven ribbon distance of a license best line on `runway`. Returns `None`
+/// when the line does not sit on this course's ribbon (wrong course or missing data).
+fn license_line_span(runway: &Runway, line: &BestLine) -> Option<(([f32; 3], f32), f32)> {
+    let (s, f) = (line.start(), line.finish());
+    let (_, v0, lat0, _) = runway.project_onto_ribbon(s[0], s[2])?;
+    let (_, v1, lat1, _) = runway.project_onto_ribbon(f[0], f[2])?;
+    if lat0.abs() > 25.0 || lat1.abs() > 25.0 {
+        return None;
+    }
+    let len = runway.track_length.max(1.0);
+    let mut span = v1 - v0;
+    if runway.is_circuit && span < 30.0 {
+        span += len;
+    }
+    let line_len = line.length();
+    // A ribbon span far from the drawn line length means the projection hit another branch.
+    if !(30.0..=len * 1.02).contains(&span) || (span - line_len).abs() > line_len.max(100.0) * 0.35 {
+        return None;
+    }
+    Some(((s, line.start_yaw()), span.min(len * 0.995)))
+}
+
 fn build_race_session(
     source: &AssetSource,
     pack_v2: Option<&PackV2Reader>,
@@ -3150,8 +3182,14 @@ fn run_game(
                         sess.bspec_order = req.bspec.then_some((3, false));
                         if let CareerRaceKind::License { ref test } = req.kind {
                             let arch = license_test_archetype(test.tier, test.number);
-                            let (dist_m, rolling, targets) =
+                            let (mut dist_m, rolling, targets) =
                                 license_test_parameters_for(test, sess.runway.track_length);
+                            let start_pose = load_license_bestline(source, &test.code)
+                                .and_then(|line| license_line_span(&sess.runway, &line))
+                                .map(|(pose, span_m)| {
+                                    dist_m = span_m;
+                                    pose
+                                });
                             let rule = match arch {
                                 LicenseArchetype::BrakingZone => LicenseRule::BrakingZone {
                                     stop_start_m: (dist_m - 18.0).max(60.0),
@@ -3167,6 +3205,7 @@ fn run_game(
                                 target_dist_m: dist_m,
                                 rolling_start: rolling,
                                 rule,
+                                start_pose,
                             });
                         }
                         sess.camera.mode = camera_mode;

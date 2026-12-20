@@ -5,6 +5,7 @@
 //! unpacked/locally-packed directory at runtime via [`AssetSource`].
 
 pub mod ads;
+pub mod bestline;
 pub mod engn;
 pub mod font;
 pub mod gpb;

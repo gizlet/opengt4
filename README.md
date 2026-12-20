@@ -49,7 +49,9 @@ cargo run --release -p opengt4-app -- --iso /path/to/disc.iso --viewer --car <CA
 
 ### Verify the license catalog
 
-Run `opengt4 --data <PACK> --test-licenses` or `opengt4 --iso <DISC> --test-licenses` without a display or a saved career. The check traverses seven tabs, launches each test from the menu, drives the first second, then verifies the restart. On the matching braking courses it also accelerates and stops inside the box. The report counts exact car and course matches separately so that a subset pack can be audited for substitutions.
+Run `opengt4 --data <PACK> --test-licenses` or `opengt4 --iso <DISC> --test-licenses` without a display or a saved career. The check traverses seven tabs, launches each test from the menu, drives the first second, then verifies the restart. On the matching braking courses it also accelerates and stops inside the box. For a matching guide lap it checks that the lead car is scheduled to cross the finish before the gold limit. The report counts exact car and course matches separately so that a subset pack can be audited for substitutions.
+
+The lead car follows a generated route on the collision mesh. Its speed varies with curvature, acceleration and braking, and the schedule keeps an 18 m head start at the gold time. Retries reuse the route. Passing the guide or making contact still disqualifies the player. When the engine cannot construct a connected path it falls back to ordinary opponent driving, which the check flags on matching courses.
 
 The reader combines the three minute/second pairs with their millisecond fields. Two-target challenges treat a clean finish as bronze. Rolling starts put the car at the timed gate at the recorded speed. Missing course sections fall back to a matching driving line or an estimated distance. Unmarked cone fields use a stop bay beyond the last obstacle. The check does not certify complete laps or visual fidelity.
 

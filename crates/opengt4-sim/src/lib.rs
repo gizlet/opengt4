@@ -6,6 +6,7 @@
 
 pub mod career;
 pub mod ghost;
+mod guide;
 pub mod physics;
 pub mod race;
 pub mod replay;

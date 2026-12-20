@@ -706,12 +706,42 @@ impl Runway {
         }
         // Probe at the recorded elevation. Looking down from above the entire
         // track can send an underpass onto a bridge tens of meters overhead.
+        let heights: Vec<_> = self
+            .ribbon
+            .iter()
+            .map(|p| {
+                let [x, y, z] = p.center;
+                self.sample_ground(x, z, y).map(|h| h.y)
+            })
+            .collect();
         for i in 0..n {
-            let c = self.ribbon[i].center;
-            if let Some(hit) = self.sample_ground(c[0], c[2], c[1]) {
-                self.ribbon[i].center[1] = hit.y;
-                self.ribbon[i].left[1] = hit.y;
-                self.ribbon[i].right[1] = hit.y;
+            // A coarse point outside the collision mesh may use a different
+            // vertical datum. Interpolate between supported neighbours before
+            // the lateral search, without changing the deck of a known point.
+            let height = heights[i].or_else(|| {
+                let neighbour = |dir: isize| {
+                    (1..n.min(16)).find_map(|step| {
+                        let idx = i as isize + dir * step as isize;
+                        if !self.is_circuit && !(0..n as isize).contains(&idx) {
+                            return None;
+                        }
+                        let j = idx.rem_euclid(n as isize) as usize;
+                        let y = heights[j]?;
+                        let dv = (self.ribbon[j].v_coord - self.ribbon[i].v_coord) * dir as f32;
+                        let d = if dv < 0. { dv + self.track_length } else { dv };
+                        Some((d, y))
+                    })
+                };
+                let (before, a) = neighbour(-1)?;
+                let (after, b) = neighbour(1)?;
+                let gap = before + after;
+                (gap > 0. && gap < 300. && (a - b).abs() < gap * 0.35)
+                    .then(|| a + (b - a) * before / gap)
+            });
+            if let Some(y) = height {
+                self.ribbon[i].center[1] = y;
+                self.ribbon[i].left[1] = y;
+                self.ribbon[i].right[1] = y;
             }
         }
         // 1. Subdivide coarse ribbon segments (> 18 m, common on 50-100 m sector ribbons) so
@@ -1995,6 +2025,44 @@ mod tests {
             assert!(pad.grid[..i]
                 .iter()
                 .all(|o| length(sub(g.pos, o.pos)) > 5.0));
+        }
+    }
+
+    #[test]
+    fn missing_seed_height_is_interpolated_before_searching_for_the_lane() {
+        let mut rw = Runway::fallback_from_bounds(Aabb {
+            min: [0., 0., -6.],
+            max: [120., 1., 6.],
+        });
+        rw.grid.clear();
+        rw.is_circuit = false;
+        rw.track_length = 110.;
+        rw.ribbon.truncate(3);
+        for (point, center) in
+            rw.ribbon
+                .iter_mut()
+                .zip([[5., 0., 0.], [55., 35., 18.], [105., 0., 0.]])
+        {
+            point.center = center;
+            point.v_coord = center[0];
+        }
+        rw.road_verts = vec![[0., 0., -6.], [120., 0., -6.], [0., 0., 6.], [120., 0., 6.]];
+        for v in [[0, 1, 2], [2, 1, 3]] {
+            rw.road_tris.push(RoadTri {
+                v,
+                surface: 0,
+                flags: 0,
+                normal: [0., 1., 0.],
+            });
+        }
+        for x in 0..8 {
+            for z in -1..=0 {
+                rw.tri_grid.insert((x, z), vec![0, 1]);
+            }
+        }
+        rw.finalize_ribbon();
+        for p in &rw.ribbon {
+            assert!(p.center[1].abs() < 0.01 && p.center[2].abs() < 6.);
         }
     }
 

@@ -10,7 +10,7 @@ use opengt4_formats::specdb::{
 use opengt4_gfx::sdl::*;
 use opengt4_sim::career::{
     classify_course_category, dealership_price_cr, format_credits, license_test_archetype,
-    license_test_parameters_for, pick_license_loaner_car, resolve_part_offer, tire_price_cr,
+    license_test_parameters_for, license_loaner_car, resolve_part_offer, tire_price_cr,
     used_car_lot, CareerState, CourseCategory, LicenseArchetype, PartSlot, UsedCarOffer,
     CHASSIS_PRICE_CR, OIL_PRICE_CR, REPAINT_PRICE_CR, WASH_PRICE_CR, WING_PRICE_CR,
 };
@@ -539,8 +539,8 @@ impl GtModeController {
             }
             GtSubPage::Licenses => {
                 let db = db?;
-                let tab_idx = self.tab % 6;
-                if tab_idx < 5 {
+                let tab_idx = self.tab % 7;
+                if tab_idx < 6 {
                     let list: Vec<&LicenseTestRecord> =
                         db.licenses.iter().filter(|l| l.tier == tab_idx as u8).collect();
                     let l = list.get(self.sel.min(list.len().saturating_sub(1)))?;
@@ -926,12 +926,12 @@ impl GtModeController {
             GtSubPage::Licenses => {
                 let td = tab_delta + if inp.right { 1 } else if inp.left { -1 } else { 0 };
                 if td != 0 {
-                    self.tab = ((self.tab as isize + td).rem_euclid(6)) as usize;
+                    self.tab = ((self.tab as isize + td).rem_euclid(7)) as usize;
                     self.sel = 0;
                 }
                 let Some(db) = db else { return GtAction::None };
-                let tab_idx = self.tab % 6;
-                if tab_idx < 5 {
+                let tab_idx = self.tab % 7;
+                if tab_idx < 6 {
                     let tier = tab_idx as u8;
                     let list: Vec<&LicenseTestRecord> =
                         db.licenses.iter().filter(|l| l.tier == tier).collect();
@@ -941,7 +941,7 @@ impl GtModeController {
                             let test = test.clone();
                             if courses.is_empty() { return GtAction::None; }
                             let (course_id, _) = resolve_playable_course(&test.course_code, courses);
-                            let cid = pick_license_loaner_car(test.tier, test.number, cars, Some(db))
+                            let cid = license_loaner_car(&test, cars, Some(db))
                                 .or_else(|| career.active().map(|c| c.car_id.clone()))
                                 .or_else(|| cars.first().cloned())
                                 .unwrap_or_default();
@@ -1391,7 +1391,7 @@ impl GtModeController {
                 (if zh { "赛事大厅" } else { "EVENT HALL" }, if zh { "左右: 组别  A: 开赛  F/X: 切A/B-Spec  Y: 仅本包赛道" } else { "L/R: HALL  ENTER/A: RACE  F/X: A/B-SPEC  C/Y: EXACT  ESC: BACK" })
             }
             GtSubPage::Licenses => {
-                let tab_idx = self.tab % 6;
+                let tab_idx = self.tab % 7;
                 tabs = Some(GtTabBar {
                     labels: vec![
                         "B".into(),
@@ -1399,12 +1399,13 @@ impl GtModeController {
                         "IB".into(),
                         "IA".into(),
                         "S".into(),
+                        "C".into(),
                         if zh { "任务 (34)" } else { "MISSIONS" }.into(),
                     ],
                     active: tab_idx,
                 });
                 if let Some(db) = db {
-                    if tab_idx < 5 {
+                    if tab_idx < 6 {
                         let tier = tab_idx as u8;
                         let list: Vec<&LicenseTestRecord> =
                             db.licenses.iter().filter(|l| l.tier == tier).collect();
@@ -1435,7 +1436,7 @@ impl GtModeController {
                             let arch = license_test_archetype(l.tier, l.number);
                             let (dist_m, rolling, [tg, ts, tb]) =
                                 license_test_parameters_for(l, 25_000.0);
-                            let loaner = pick_license_loaner_car(l.tier, l.number, cars, Some(db))
+                            let loaner = license_loaner_car(l, cars, Some(db))
                                 .map(|id| car_name_short(Some(db), &id, zh))
                                 .unwrap_or_else(|| "—".into());
                             detail_lines.push((

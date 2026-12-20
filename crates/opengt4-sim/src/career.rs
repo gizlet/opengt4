@@ -1042,6 +1042,8 @@ pub fn license_test_archetype(tier: u8, number: u8) -> LicenseArchetype {
         (0, 4) | (1, 4) | (2, 4) => LicenseArchetype::ConeSlalom,
         // IB-8 / IA-1 / IA-8 / S-1: Guide-lap Pace Car tests (follow closely, never pass or hit).
         (2, 8) | (3, 1) | (3, 8) | (4, 1) => LicenseArchetype::PaceCar,
+        // Coffee-break cone challenges.
+        (5, _) => LicenseArchetype::ConeSlalom,
         _ => LicenseArchetype::SectorTimeAttack,
     }
 }
@@ -1146,6 +1148,32 @@ pub fn license_test_parameters_for(test: &LicenseTestRecord, track_length: f32) 
         let k = lap / want;
         (lap, rolling, disc.map(|t| start_pen + (t - start_pen) * k))
     }
+}
+
+/// Loaner car of a license test: the disc's own loaner (`DEFAULT_PARAM`) when that car is in
+/// the mounted catalog, otherwise a tier-appropriate pick from [`pick_license_loaner_car`].
+pub fn license_loaner_car(
+    test: &LicenseTestRecord,
+    available_cars: &[String],
+    db: Option<&SpecDatabase>,
+) -> Option<String> {
+    disc_license_loaner(test, available_cars, db)
+        .or_else(|| pick_license_loaner_car(test.tier, test.number, available_cars, db))
+}
+
+/// The disc loaner of `test`, if that car is in `available_cars`.
+pub fn disc_license_loaner(
+    test: &LicenseTestRecord,
+    available_cars: &[String],
+    db: Option<&SpecDatabase>,
+) -> Option<String> {
+    let want = test.loaner_car_label.as_deref()?;
+    available_cars
+        .iter()
+        .find(|cid| {
+            cid.as_str() == want || db.and_then(|d| d.car(cid)).is_some_and(|r| r.label == want)
+        })
+        .cloned()
 }
 
 /// Deterministically assign a tier-appropriate loaner car from the mounted catalog so any
@@ -1283,6 +1311,7 @@ mod tests {
                 name_zh: "B-1".into(),
                 course_code: "c1".into(),
                 medal_times_sec: None,
+                loaner_car_label: None,
             },
             LicenseTestRecord {
                 code: "b0002".into(),
@@ -1292,6 +1321,7 @@ mod tests {
                 name_zh: "B-2".into(),
                 course_code: "c1".into(),
                 medal_times_sec: None,
+                loaner_car_label: None,
             },
         ];
         let cars: Vec<String> = (0..6).map(|i| format!("car_{i}")).collect();
@@ -1328,6 +1358,7 @@ mod tests {
             name_zh: String::new(),
             course_code: "c".into(),
             medal_times_sec: Some([168.0, 171.0, 183.0]),
+            loaner_car_label: None,
         };
         // Long enough course: disc times are kept exactly; distance follows the pace model.
         let (d, _, tt) = license_test_parameters_for(&t, 10_000.0);

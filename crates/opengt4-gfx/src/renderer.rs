@@ -960,6 +960,11 @@ impl Renderer {
         }
     }
 
+    pub fn uses_panfrost(&self) -> bool {
+        let caps = self.gpu.caps();
+        caps.is_gles && caps.renderer_name.contains("Panfrost")
+    }
+
     pub fn last_stats(&self) -> FrameStats {
         self.last_stats
     }
@@ -1533,8 +1538,7 @@ impl Renderer {
         F: FnOnce(&mut Hud2D),
     {
         // Leave the non-Panfrost paths on their existing upload schedule.
-        let caps = self.gpu.caps();
-        let early_submit = !is_showroom && caps.is_gles && caps.renderer_name.contains("Panfrost");
+        let early_submit = !is_showroom && self.uses_panfrost();
         self.hud.clear();
         let (hud_builder, mut hud_verts) = if early_submit {
             (Some(draw_hud), 0)
@@ -2642,6 +2646,9 @@ impl Renderer {
                 None
             };
 
+            if early_submit && bloom_tex.is_some() {
+                self.gpu.flush_hint();
+            }
             let mut out_pass = self
                 .gpu
                 .begin_pass(target, PassAction::clear([0.0, 0.0, 0.0, 1.0]));

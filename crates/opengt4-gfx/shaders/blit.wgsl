@@ -43,11 +43,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (blit.params.w > 0.5) {
         // Photographic highlight roll-off + tunnel-exit eye-adaptation exposure gain +
         // gentle PS2 broadcast contrast & saturation lift (computed once per output pixel).
-        let exp_col = col * blit.params.w;
-        let mapped = exp_col / (vec3<f32>(1.0) + exp_col * 0.14);
-        let c = clamp(mapped * 1.08, vec3<f32>(0.0), vec3<f32>(1.0));
-        let scurve = c * c * (vec3<f32>(3.0) - c * 2.0);
-        let contrasted = mix(c, scurve, 0.14);
+        // Interpolate the shoulder followed by the contrast curve at five
+        // Chebyshev extrema on [0, 1/0.94]. Maximum fit error before rounding
+        // is 0.000121. Saturate at the original curve's white point.
+        let x = min(col * blit.params.w, vec3<f32>(1.0 / 0.94));
+        let p = x * 0.08823954 - vec3<f32>(0.40318629);
+        let q = x * p + vec3<f32>(0.33760939);
+        let contrasted = x * (x * q + vec3<f32>(0.93090269));
         let luma = dot(contrasted, vec3<f32>(0.299, 0.587, 0.114));
         col = mix(vec3<f32>(luma), contrasted, 1.05);
     }

@@ -5,6 +5,7 @@ mod gtmode;
 mod gtmode_ui;
 mod license_check;
 mod race_hud;
+mod resolution;
 mod save;
 mod ui;
 mod world_map;
@@ -1574,6 +1575,7 @@ fn run_game(
     let mut drs_auto = renderer.gpu().caps().is_gles
         && cfg.render_scale.is_none()
         && save_data.render_scale.is_none();
+    let mut panfrost_drs = resolution::RaceResolution::default();
     let mut drs_ema_ms = 26.0f32;
     let mut drs_cooldown = 45u32;
     renderer.render_scale = cfg
@@ -3861,11 +3863,12 @@ fn run_game(
             }
         }
         win.swap();
-        // Smooth hysteresis dynamic resolution scaling on handheld GLES during live racing:
-        // steps down only if approaching the 30 FPS vblank cliff and steps up on fast tracks.
+        // Explicit settings disable auto scaling. Panfrost measures sustained load in windows.
         if drs_auto && matches!(screen, Screen::Race(_, _)) {
             let frame_ms = (win.now_seconds() - now) as f32 * 1000.0;
-            if frame_ms > 1.0 && frame_ms < 120.0 {
+            if renderer.uses_panfrost() {
+                panfrost_drs.sample(&mut renderer.render_scale, frame_ms);
+            } else if frame_ms > 1.0 && frame_ms < 120.0 {
                 drs_ema_ms = drs_ema_ms * 0.90 + frame_ms * 0.10;
                 if drs_cooldown > 0 {
                     drs_cooldown -= 1;
@@ -4583,7 +4586,11 @@ fn run_bench(
     renderer.render_scale = cfg
         .render_scale
         .unwrap_or_else(|| default_render_scale(renderer.gpu().caps().is_gles, init_dw, init_dh));
-    let cur_scale = renderer.render_scale;
+    let mut cur_scale = renderer.render_scale;
+    let mut min_scale = cur_scale;
+    let mut max_scale = cur_scale;
+    let auto = cfg.render_scale.is_none() && renderer.uses_panfrost();
+    let mut drs = resolution::RaceResolution::default();
     if let Some(dd) = cfg.draw_dist {
         renderer.draw_dist = dd;
     }
@@ -4697,6 +4704,9 @@ fn run_bench(
         sess.update(1.0 / 60.0, inp);
         let sim_t = ft.elapsed().as_secs_f64() * 1000.0;
         let (rc, rp) = collect_race_render(&sess, &handles);
+        cur_scale = renderer.render_scale;
+        min_scale = min_scale.min(cur_scale);
+        max_scale = max_scale.max(cur_scale);
         let st = renderer.render_race_frame(
             dw,
             dh,
@@ -4711,6 +4721,9 @@ fn run_bench(
         let cpu_t = ft.elapsed().as_secs_f64() * 1000.0;
         win.swap();
         let total_t = ft.elapsed().as_secs_f64() * 1000.0;
+        if auto {
+            drs.sample(&mut renderer.render_scale, total_t as f32);
+        }
         times_ms.push(total_t);
         sum_sim_ms += sim_t;
         sum_cpu_ms += cpu_t;
@@ -4734,7 +4747,7 @@ fn run_bench(
     println!(
         "BENCH backend={} gpu=\"{}\" etc2={} course={} out={}x{} render={}x{} scale={:.2} dist={:.0} frames={} \
          avg_fps={:.1} p1_fps={:.1} avg_ms={:.2} cpu_ms={:.2} swap_ms={:.2} sim_ms={:.2} p95_ms={:.2} p99_ms={:.2} \
-         avg_draws={} c_draws={} avg_culled={} avg_ubos={} avg_tris={} c_tris={} vram_mib={:.1}",
+         avg_draws={} c_draws={} avg_culled={} avg_ubos={} avg_tris={} c_tris={} vram_mib={:.1} auto_scale={auto} scale_min={min_scale:.2} scale_max={max_scale:.2}",
         renderer.backend_label(),
         renderer.gpu().caps().renderer_name,
         renderer.gpu().caps().supports_etc2,
@@ -4743,7 +4756,7 @@ fn run_bench(
         dh,
         last_stats.render_w,
         last_stats.render_h,
-        renderer.render_scale,
+        cur_scale,
         renderer.draw_dist,
         n,
         avg_fps,

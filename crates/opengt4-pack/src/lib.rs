@@ -265,8 +265,10 @@ fn should_include(
             }
         }
         "crs" => {
-            if let Some(rest) = path.strip_prefix("crs/bestline/") {
-                !filter_courses || course_filter.contains(rest)
+            if path.starts_with("crs/bestline/") {
+                // License best-line overlays are tiny and keyed by test code, not course code;
+                // keep them all so license tests get their disc start pose in any pack.
+                true
             } else if let Some(rest) = path.strip_prefix("crs/") {
                 let stem = rest.split('.').next().unwrap_or(rest);
                 !filter_courses || course_filter.contains(stem)

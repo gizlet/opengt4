@@ -905,6 +905,7 @@ impl RaceSession {
         skip_countdown: bool,
     ) -> Self {
         let mut runway = runway;
+        runway.prepare_practice_pad(mode == RaceMode::LicenseTest);
         let cond = TrackCondition::from_course_name(&course_id);
         if cond != TrackCondition::Dry {
             runway.set_condition(cond);

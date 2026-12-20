@@ -53,6 +53,16 @@ Run `opengt4 --data <PACK> --test-licenses` or `opengt4 --iso <DISC> --test-lice
 
 The reader combines the three minute/second pairs with their millisecond fields. Two-target challenges treat a clean finish as bronze. Rolling starts put the car at the timed gate at the recorded speed. Missing course sections fall back to a matching driving line or an estimated distance. Unmarked cone fields use a stop bay beyond the last obstacle. The check does not certify complete laps or visual fidelity.
 
+### Build a full personal pack
+
+```bash
+cargo run --locked --release -p opengt4-app -- pack --input /path/to/disc.iso --output /path/to/new-directory --preset full --bgm-limit 8
+```
+
+This v2 preset includes every available car and all license courses referenced by the disc, including short practice pads and braking lanes. Explicit `--car` or `--course` selections take priority. The music limit is optional. Use the resulting directory with `--data`, or as the mounted data directory for your own handheld. Keep the pack private.
+
+On compact open practice pads with incomplete routing data the engine can construct a circular reference path for AI and recovery. It checks the lane against the existing surface and barriers first. License challenges retain their original starting positions, cone placements and objectives.
+
 ### Linux AArch64 (Gizlet OS Runtime 1)
 
 Linux builds load `libSDL2-2.0.so.0` dynamically at runtime via `dlopen`, requiring zero Linux SDL2 development headers or link-time `.so` files:

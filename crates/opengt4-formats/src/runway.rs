@@ -1380,36 +1380,126 @@ impl Runway {
         })
     }
 
+    /// Some open practice pads provide just one point or a straight reference
+    /// through an enclosed area. Build a guide for recovery and AI cruising using
+    /// the actual paved surface. Keep the native start for cone challenges.
+    pub fn prepare_practice_pad(&mut self, preserve_grid: bool) {
+        if self.track_length > 300.0
+            || !self.checkpoints.is_empty()
+            || self.license_sections.iter().any(Option::is_some)
+            || self.grid.len() > 2
+            || self.markers.len() < 3
+            || self.road_tris.is_empty()
+        {
+            return;
+        }
+        let Some(grid) = self.grid.first().copied() else {
+            return;
+        };
+        let mut field = Aabb::EMPTY;
+        for marker in self.markers.iter().filter(|m| m.kind <= 2) {
+            field.expand(marker.pos);
+        }
+        if !field.is_valid() || field.max[1] - field.min[1] > 2.0 {
+            return;
+        }
+        // A license with a usable native guide must keep its original reset route.
+        if preserve_grid && self.ribbon.len() >= 2 {
+            return;
+        }
+        let radius = self.track_length / std::f32::consts::TAU;
+        if !(20.0..=50.0).contains(&radius) {
+            return;
+        }
+        let mut center = field.center();
+        center[1] = grid.pos[1];
+        let size = sub(self.bounds.max, self.bounds.min);
+        let mid = self.bounds.center();
+        let mut candidates = vec![center];
+        // Interior barriers sometimes divide the lot into separate practice areas.
+        // Only look outside the cone field in ordinary races without cone objectives.
+        if !preserve_grid {
+            for fz in [0.0, -0.10, -0.20, -0.28, 0.12] {
+                for fx in [0.0, 0.18, -0.18, 0.28, -0.28] {
+                    candidates.push([mid[0] + size[0] * fx, center[1], mid[2] + size[2] * fz]);
+                }
+            }
+        }
+        let Some((center, radius)) = [radius, radius * 0.8, radius * 0.6, radius * 0.5]
+            .into_iter()
+            .filter(|&r| r >= 16.0)
+            .find_map(|r| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|&c| self.clear_practice_lane(c, r))
+                    .map(|c| (c, r))
+            })
+        else {
+            return;
+        };
+        let (mut ring, length) = circle_ribbon(center, grid.pos[1], radius);
+        for point in &mut ring {
+            for pos in [&mut point.center, &mut point.left, &mut point.right] {
+                let Some(hit) = self.sample_ground(pos[0], pos[2], pos[1] + 2.0) else {
+                    return;
+                };
+                pos[1] = hit.y;
+            }
+        }
+        if !preserve_grid {
+            let mut slots = Vec::with_capacity(6);
+            let stride = (7.0 * ring.len() as f32 / length).ceil() as usize;
+            for i in 0..6 {
+                let p = ring[ring.len() - 1 - (i * stride) % ring.len()];
+                let lane = if i % 2 == 0 { 2.0 } else { -2.0 };
+                let x = p.center[0] - p.tangent[2] * lane;
+                let z = p.center[2] + p.tangent[0] * lane;
+                let Some(hit) = self.sample_ground(x, z, p.center[1] + 2.0) else {
+                    return;
+                };
+                slots.push(GridSlot {
+                    pos: [x, hit.y, z],
+                    yaw: p.tangent[0].atan2(p.tangent[2]),
+                });
+            }
+            self.grid = slots;
+        }
+        self.ribbon = ring;
+        self.track_length = length;
+        self.is_circuit = true;
+        self.rebuild_ribbon_grid();
+    }
+
+    fn clear_practice_lane(&self, center: Vec3, radius: f32) -> bool {
+        // Reject dividers, gaps and grade changes before mutating the course.
+        let samples = ((radius + 6.0) * std::f32::consts::TAU).ceil() as usize;
+        for i in 0..samples {
+            let angle = std::f32::consts::TAU * i as f32 / samples as f32;
+            let (sin, cos) = angle.sin_cos();
+            for offset in [-6.0, 0.0, 6.0] {
+                let x = center[0] + (radius + offset) * cos;
+                let z = center[2] + (radius + offset) * sin;
+                let Some(hit) = self.sample_ground(x, z, center[1] + 2.0) else {
+                    return false;
+                };
+                if !hit.surface.is_drivable()
+                    || (hit.y - center[1]).abs() > 1.0
+                    || self.resolve_walls(x, z, hit.y, 3.6).is_some()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Synthesize a flat fallback runway when a course lacks an `RNW4` chunk.
     pub fn fallback_from_bounds(bounds: Aabb) -> Self {
         let c = bounds.center();
         let y = bounds.min[1].is_finite().then_some(bounds.min[1] + 0.5).unwrap_or(0.0);
         let r = (bounds.radius() * 0.25).clamp(25.0, 120.0);
-        let mut ribbon = Vec::new();
-        let segs = 32;
-        let mut acc = 0.0f32;
-        for i in 0..segs {
-            let a = (i as f32) * std::f32::consts::TAU / segs as f32;
-            let cx = c[0] + a.cos() * r;
-            let cz = c[2] + a.sin() * r;
-            let lx = c[0] + a.cos() * (r - 8.0);
-            let lz = c[2] + a.sin() * (r - 8.0);
-            let rx = c[0] + a.cos() * (r + 8.0);
-            let rz = c[2] + a.sin() * (r + 8.0);
-            ribbon.push(RibbonPoint {
-                left: [lx, y, lz],
-                center: [cx, y, cz],
-                right: [rx, y, rz],
-                v_coord: acc,
-                half_width: 8.0,
-                road_half_width: 8.0,
-                tangent: [-a.sin(), 0.0, a.cos()],
-                curvature: 1.0 / r,
-                signed_curvature: -1.0 / r,
-                racing_offset: 0.0,
-            });
-            acc += std::f32::consts::TAU * r / segs as f32;
-        }
+        let (ribbon, acc) = circle_ribbon(c, y, r);
         let mut rw = Self {
             track_length: acc,
             bounds,
@@ -1444,6 +1534,35 @@ impl Runway {
         }
         rw
     }
+}
+
+fn circle_ribbon(c: Vec3, y: f32, r: f32) -> (Vec<RibbonPoint>, f32) {
+    let mut ribbon = Vec::new();
+    let segs = 32;
+    let mut acc = 0.0f32;
+    for i in 0..segs {
+        let a = (i as f32) * std::f32::consts::TAU / segs as f32;
+        let cx = c[0] + a.cos() * r;
+        let cz = c[2] + a.sin() * r;
+        let lx = c[0] + a.cos() * (r - 8.0);
+        let lz = c[2] + a.sin() * (r - 8.0);
+        let rx = c[0] + a.cos() * (r + 8.0);
+        let rz = c[2] + a.sin() * (r + 8.0);
+        ribbon.push(RibbonPoint {
+            left: [lx, y, lz],
+            center: [cx, y, cz],
+            right: [rx, y, rz],
+            v_coord: acc,
+            half_width: 8.0,
+            road_half_width: 8.0,
+            tangent: [-a.sin(), 0.0, a.cos()],
+            curvature: 1.0 / r,
+            signed_curvature: -1.0 / r,
+            racing_offset: 0.0,
+        });
+        acc += std::f32::consts::TAU * r / segs as f32;
+    }
+    (ribbon, acc)
 }
 
 fn is_ribbon_closed(ribbon: &[RibbonPoint]) -> bool {
@@ -1516,6 +1635,65 @@ fn segment_intersect_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn practice_guide_checks_pavement_and_preserves_the_recorded_exam_slot() {
+        let mut pad = Runway::fallback_from_bounds(Aabb {
+            min: [-70.0, 0., -70.0],
+            max: [70.0, 0., 70.0],
+        });
+        pad.grid.truncate(1);
+        pad.ribbon.truncate(1);
+        pad.checkpoints.clear();
+        pad.is_circuit = false;
+        for (x, z) in [(-10., -10.), (10., -10.), (0., 10.)] {
+            pad.markers.push(CourseMarker {
+                kind: 0,
+                pos: [x, 0., z],
+            });
+        }
+        pad.road_verts = vec![
+            [-60., 0., -60.],
+            [60., 0., -60.],
+            [-60., 0., 60.],
+            [60., 0., 60.],
+        ];
+        for v in [[0, 1, 2], [2, 1, 3]] {
+            pad.road_tris.push(RoadTri {
+                v,
+                surface: 0,
+                flags: 0,
+                normal: [0., 1., 0.],
+            });
+        }
+        // No triangle lookup entries yet. A missing surface must not create a shortcut.
+        pad.prepare_practice_pad(false);
+        assert_eq!(pad.ribbon.len(), 1);
+        for x in -4..=3 {
+            for z in -4..=3 {
+                pad.tri_grid.insert((x, z), vec![0, 1]);
+            }
+        }
+        let slot = pad.grid[0];
+        let mut exam = pad.clone();
+        exam.prepare_practice_pad(true);
+        assert_eq!(exam.grid.len(), 1);
+        assert_eq!(exam.grid[0].pos, slot.pos);
+        assert_eq!(exam.grid[0].yaw, slot.yaw);
+        assert!(exam.project_onto_ribbon(0., 0.).is_some());
+        let mut blocked = pad.clone();
+        blocked.push_wall_segment([-60., 0.], [60., 0.], 0., 0.);
+        assert!(!blocked.clear_practice_lane([0.; 3], 25.0));
+        pad.prepare_practice_pad(false);
+        assert!(pad.is_circuit);
+        assert_eq!(pad.grid.len(), 6);
+        for (i, g) in pad.grid.iter().enumerate() {
+            assert!(pad.sample_ground(g.pos[0], g.pos[2], 2.).is_some());
+            assert!(pad.grid[..i]
+                .iter()
+                .all(|o| length(sub(g.pos, o.pos)) > 5.0));
+        }
+    }
 
     #[test]
     fn timed_sections_keep_indices_wrap_and_validate_grid_offsets() {

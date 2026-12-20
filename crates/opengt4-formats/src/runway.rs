@@ -456,8 +456,7 @@ impl Runway {
                 if !v_coord.is_finite()
                     || !center[0].is_finite()
                     || !center[2].is_finite()
-                    || v_coord < -10.0
-                    || v_coord > 100_000.0
+                    || v_coord.abs() > 100_000.0
                 {
                     continue;
                 }
@@ -494,7 +493,26 @@ impl Runway {
         } else {
             ribbon.last().map_or(1000.0, |p| p.v_coord + 25.0)
         };
-        let is_circuit = (flags & 0x04) != 0 || is_ribbon_closed(&ribbon);
+        // Straight stages can carry the loop flag, yet their first point is
+        // hundreds of meters behind the starting line. The header includes
+        // that run-in. Closing those endpoints creates a second lane going
+        // backwards over the first one. Keep the signed grid coordinates.
+        let signed_stage = ribbon.first().zip(ribbon.last()).is_some_and(|(a, b)| {
+            a.v_coord < 0.0
+                && b.v_coord > 0.0
+                && (b.v_coord - a.v_coord - track_length).abs() < track_length * 0.01
+                && (b.center[0] - a.center[0]).hypot(b.center[2] - a.center[2]) > track_length * 0.8
+        });
+        if !signed_stage {
+            ribbon.retain(|p| p.v_coord >= -10.0);
+        }
+        let is_circuit = !signed_stage && ((flags & 0x04) != 0 || is_ribbon_closed(&ribbon));
+        // Open cone pads use the full span to size their practice guide.
+        let track_length = if signed_stage && track_length > 300.0 {
+            ribbon.last().unwrap().v_coord
+        } else {
+            track_length
+        };
 
         let mut runway = Self {
             track_length,
@@ -553,7 +571,11 @@ impl Runway {
     pub fn infer_condition(&mut self, course_name: &str) {
         let mut cond = TrackCondition::from_course_name(course_name);
         if cond == TrackCondition::Dry && !self.road_tris.is_empty() {
-            let loose = self.road_tris.iter().filter(|t| t.surface == 5).count();
+            let loose = self
+                .road_tris
+                .iter()
+                .filter(|t| matches!(t.surface, 5 | 8))
+                .count();
             if loose * 5 >= self.road_tris.len() * 2 {
                 cond = TrackCondition::Dirt;
             }
@@ -682,14 +704,11 @@ impl Runway {
         if n < 2 {
             return;
         }
-        // Snap ribbon Y onto the real road collision surface when available.
-        let hint_y = self
-            .grid
-            .first()
-            .map_or(self.bounds.center()[1] + 20.0, |g| g.pos[1] + 20.0);
+        // Probe at the recorded elevation. Looking down from above the entire
+        // track can send an underpass onto a bridge tens of meters overhead.
         for i in 0..n {
             let c = self.ribbon[i].center;
-            if let Some(hit) = self.sample_ground(c[0], c[2], hint_y.max(c[1] + 40.0)) {
+            if let Some(hit) = self.sample_ground(c[0], c[2], c[1]) {
                 self.ribbon[i].center[1] = hit.y;
                 self.ribbon[i].left[1] = hit.y;
                 self.ribbon[i].right[1] = hit.y;
@@ -762,7 +781,11 @@ impl Runway {
                 let p_next = self.ribbon[next].center;
                 *rt = normalize([p_next[0] - p_prev[0], 0.0, p_next[2] - p_prev[2]]);
             }
-            let loose_tris = self.road_tris.iter().filter(|t| t.surface == 5).count();
+            let loose_tris = self
+                .road_tris
+                .iter()
+                .filter(|t| matches!(t.surface, 5 | 8))
+                .count();
             let paved_tris = self
                 .road_tris
                 .iter()
@@ -824,12 +847,12 @@ impl Runway {
                     widths[i] = rhw;
                 } else {
                     // Stranded in gravel trap (e.g. coarse outer hairpin apex): search an expanding
-                    // ring up to 64 m for the nearest wall-free asphalt point, then center across it.
+                    // ring up to 96 m for the nearest wall-free asphalt point, then center across it.
                     let mut found: Option<Vec3> = None;
                     let mut best_d2 = f32::INFINITY;
                     let prev_c = if i > 0 { centers[i - 1] } else { c };
                     let mut ring = 4.0f32;
-                    while ring <= 64.0 && found.is_none() {
+                    while ring <= 96.0 && found.is_none() {
                         let dirs = 24usize;
                         for k in 0..dirs {
                             let a = (k as f32) * std::f32::consts::TAU / dirs as f32;
@@ -859,6 +882,34 @@ impl Runway {
                         widths[i] = rhw;
                     } else {
                         widths[i] = max_d.min(6.5);
+                    }
+                }
+            }
+            // A wide hairpin can have a coarse seed entirely outside the playable
+            // surface. A narrow strip beyond the wall may be geometrically closer
+            // than the actual lane. Check the opposing side before accepting it.
+            for i in 0..n {
+                let src = self.ribbon[i].center;
+                let c = centers[i];
+                if widths[i] > 3.1 || length(sub(src, c)) < 20.0 {
+                    continue;
+                }
+                let t = rough_tan[i];
+                let (rx, rz) = (-t[2], t[0]);
+                for sign in [-1.0, 1.0] {
+                    for d in [5.0, 9.0, 13.0, 17.0] {
+                        let (x, z) = (c[0] + rx * sign * d, c[2] + rz * sign * d);
+                        let Some(y) = is_paved(x, z, c[1]) else {
+                            continue;
+                        };
+                        if self.resolve_walls(x, z, y, 1.3).is_some() {
+                            continue;
+                        }
+                        let (candidate, width) = center_on_paved([x, y, z], rx, rz, 14.0);
+                        if width > widths[i] + 1.5 && width >= 4.5 {
+                            centers[i] = candidate;
+                            widths[i] = width;
+                        }
                     }
                 }
             }
@@ -1056,7 +1107,9 @@ impl Runway {
                         TrackCondition::Dirt => SurfaceKind::Dirt,
                         _ => SurfaceKind::Curb,
                     },
-                    5 => match self.condition {
+                    // Material 8 spans the entire road between the parapets
+                    // on rally bridges. Excluding it breaks route continuity.
+                    5 | 8 => match self.condition {
                         TrackCondition::Snow => SurfaceKind::Snow,
                         _ => SurfaceKind::Dirt,
                     },
@@ -1392,7 +1445,12 @@ impl Runway {
             if dv < 0.0 && self.is_circuit {
                 dv += self.track_length;
             }
-            let v = (a.v_coord + dv * t).rem_euclid(self.track_length.max(1.0));
+            let v = a.v_coord + dv * t;
+            let v = if self.is_circuit {
+                v.rem_euclid(self.track_length.max(1.0))
+            } else {
+                v
+            };
             let score = d2 + penalty(v, cy);
             if score < *best_d2 {
                 *best_d2 = score;
@@ -1482,6 +1540,37 @@ impl Runway {
         })
     }
 
+    /// Keep the steering target in the current lane on divided sprint stages.
+    /// A common guide can cross the median even when both strips run straight.
+    pub fn driving_target(&self, pos: Vec3, target: Vec3) -> Vec3 {
+        if self.is_circuit
+            || self
+                .resolve_walls_swept(pos[0], pos[2], target[0], target[2], pos[1], 1.0)
+                .is_none()
+        {
+            return target;
+        }
+        let Some(slot) = self.grid.first() else {
+            return target;
+        };
+        let (fx, fz) = slot.yaw.sin_cos();
+        let ahead = (target[0] - pos[0]) * fx + (target[2] - pos[2]) * fz;
+        let x = pos[0] + ahead * fx;
+        let z = pos[2] + ahead * fz;
+        if ahead > 1.0
+            && self
+                .resolve_walls_swept(pos[0], pos[2], x, z, pos[1], 1.0)
+                .is_none()
+        {
+            if let Some(hit) = self.sample_ground(x, z, pos[1]) {
+                if hit.surface.is_drivable() && (hit.y - pos[1]).abs() < 2.0 {
+                    return [x, hit.y, z];
+                }
+            }
+        }
+        target
+    }
+
     /// A practice pad is bounded by walls, independently of its AI guide.
     pub fn is_practice_pad(&self) -> bool {
         self.practice_pad
@@ -1546,7 +1635,27 @@ impl Runway {
         else {
             return;
         };
-        let (mut ring, length) = circle_ribbon(center, grid.pos[1], radius);
+        // In a narrow enclosure, shrinking the turns need not halve the lap
+        // length or force six cars onto a tiny circle. Keep the original length
+        // with two straights when the whole oval clears the pavement and walls.
+        let straight = (self.track_length - radius * std::f32::consts::TAU) * 0.5;
+        let (mut ring, length) =
+            if !preserve_grid && straight >= 8.0 && self.clear_oval(center, radius, straight) {
+                let samples = (self.track_length / 4.0).ceil() as usize;
+                let points = (0..samples)
+                    .map(|i| {
+                        oval_point(
+                            center,
+                            radius,
+                            straight,
+                            self.track_length * i as f32 / samples as f32,
+                        )
+                    })
+                    .collect();
+                (points, self.track_length)
+            } else {
+                circle_ribbon(center, grid.pos[1], radius)
+            };
         for point in &mut ring {
             for pos in [&mut point.center, &mut point.left, &mut point.right] {
                 let Some(hit) = self.sample_ground(pos[0], pos[2], pos[1] + 2.0) else {
@@ -1581,14 +1690,18 @@ impl Runway {
     }
 
     fn clear_practice_lane(&self, center: Vec3, radius: f32) -> bool {
+        self.clear_oval(center, radius, 0.)
+    }
+
+    fn clear_oval(&self, center: Vec3, radius: f32, straight: f32) -> bool {
         // Reject dividers, gaps and grade changes before mutating the course.
-        let samples = ((radius + 6.0) * std::f32::consts::TAU).ceil() as usize;
+        let length = radius * std::f32::consts::TAU + straight * 2.0;
+        let samples = (length * (1.0 + 6.0 / radius)).ceil() as usize;
         for i in 0..samples {
-            let angle = std::f32::consts::TAU * i as f32 / samples as f32;
-            let (sin, cos) = angle.sin_cos();
+            let p = oval_point(center, radius, straight, length * i as f32 / samples as f32);
             for offset in [-6.0, 0.0, 6.0] {
-                let x = center[0] + (radius + offset) * cos;
-                let z = center[2] + (radius + offset) * sin;
+                let x = p.center[0] + offset * p.tangent[2];
+                let z = p.center[2] - offset * p.tangent[0];
                 let Some(hit) = self.sample_ground(x, z, center[1] + 2.0) else {
                     return false;
                 };
@@ -1643,6 +1756,34 @@ impl Runway {
             });
         }
         rw
+    }
+}
+
+/// Equal-distance sample on two semicircles joined by parallel straights.
+fn oval_point(c: Vec3, radius: f32, straight: f32, distance: f32) -> RibbonPoint {
+    let arc = std::f32::consts::PI * radius;
+    let half = arc + straight;
+    let (d, sign) = if distance < half {
+        (distance, 1.0)
+    } else {
+        (distance - half, -1.0)
+    };
+    let a = (d / radius).min(std::f32::consts::PI) - std::f32::consts::FRAC_PI_2;
+    let (sin, cos) = a.sin_cos();
+    let cx = straight * 0.5 - (d - arc).max(0.0);
+    let point = |r| [c[0] + sign * (cx + cos * r), c[1], c[2] + sign * sin * r];
+    let curvature = if d < arc { radius.recip() } else { 0.0 };
+    RibbonPoint {
+        left: point(radius + 8.0),
+        center: point(radius),
+        right: point(radius - 8.0),
+        v_coord: distance,
+        half_width: 8.0,
+        road_half_width: 8.0,
+        tangent: [-sign * sin, 0.0, sign * cos],
+        curvature,
+        signed_curvature: curvature,
+        racing_offset: 0.0,
     }
 }
 
@@ -1747,6 +1888,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oval_joins_straights_without_skipping_distance() {
+        let r = 18.0;
+        let straight = 50.0;
+        let length = std::f32::consts::TAU * r + 2.0 * straight;
+        let mut p = oval_point([0.; 3], r, straight, 0.0);
+        for i in 1..=256 {
+            let next = oval_point([0.; 3], r, straight, length * i as f32 / 256.0);
+            let delta = sub(next.center, p.center);
+            assert!((dot(delta, p.tangent) - length / 256.0).abs() < 0.005);
+            assert!(dot(p.tangent, next.tangent) > 0.99);
+            p = next;
+        }
+        assert!(p.center[0] > 24.99 && (p.center[2] + r).abs() < 0.01);
+    }
+
+    #[test]
+    fn signed_straight_keeps_the_run_in_without_a_return_lane() {
+        let mut data = vec![0u8; 0xa0 + 5 * 40];
+        data[..4].copy_from_slice(RNW4_MAGIC);
+        let size = data.len() as u32;
+        data[8..12].copy_from_slice(&size.to_le_bytes());
+        data[0x10..0x14].copy_from_slice(&4u32.to_le_bytes());
+        data[0x14..0x18].copy_from_slice(&800f32.to_le_bytes());
+        data[0x3c..0x3e].copy_from_slice(&5u16.to_le_bytes());
+        data[0x60..0x64].copy_from_slice(&0xa0u32.to_le_bytes());
+        for (i, v) in [-200f32, -50., 0., 200., 600.].into_iter().enumerate() {
+            let base = 0xa0 + i * 40;
+            for offset in [0, 12, 24, 36] {
+                data[base + offset..base + offset + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let rw = Runway::parse(&data).unwrap();
+        assert!(!rw.is_circuit);
+        assert_eq!(rw.track_length, 600.0);
+        for v in [-175., -20., 0., 20., 600.] {
+            let p = rw.sample_ribbon_at(v).unwrap();
+            assert!(p.tangent[0] > 0.99);
+            assert!((p.center[0] - v).abs() < 0.001);
+            assert!((rw.project_onto_ribbon(v, 0.).unwrap().1 - v).abs() < 0.001);
+        }
+    }
+
+    #[test]
     fn practice_guide_checks_pavement_and_preserves_the_recorded_exam_slot() {
         let mut pad = Runway::fallback_from_bounds(Aabb {
             min: [-70.0, 0., -70.0],
@@ -1796,6 +1980,13 @@ mod tests {
         let mut blocked = pad.clone();
         blocked.push_wall_segment([-60., 0.], [60., 0.], 0., 0.);
         assert!(!blocked.clear_practice_lane([0.; 3], 25.0));
+        assert!(!blocked.clear_oval([0.; 3], 18.0, 40.0));
+        let mut divided = pad.clone();
+        divided.grid[0].yaw = 0.0;
+        divided.push_wall_segment([0., -40.], [0., 40.], 0., 0.);
+        let pos = [5., 0., 0.];
+        assert_eq!(divided.driving_target(pos, [-5., 0., 15.]), [5., 0., 15.]);
+        assert_eq!(divided.driving_target(pos, [4., 0., 15.]), [4., 0., 15.]);
         pad.prepare_practice_pad(false);
         assert!(pad.is_circuit);
         assert_eq!(pad.grid.len(), 6);
@@ -1805,6 +1996,37 @@ mod tests {
                 .iter()
                 .all(|o| length(sub(g.pos, o.pos)) > 5.0));
         }
+    }
+
+    #[test]
+    fn underpass_samples_stay_on_the_recorded_lower_deck() {
+        let mut rw = Runway::fallback_from_bounds(Aabb {
+            min: [-80., 0., -80.],
+            max: [80., 5., 80.],
+        });
+        rw.is_circuit = false;
+        rw.grid.clear();
+        rw.ribbon.truncate(2);
+        for (i, point) in rw.ribbon.iter_mut().enumerate() {
+            let z = 1.0 + 2.0 * i as f32;
+            point.center = [1., 0.4, z];
+            point.left = [0., 0.4, z];
+            point.right = [2., 0.4, z];
+        }
+        for deck in [0., 24.] {
+            let base = rw.road_verts.len() as u16;
+            rw.road_verts
+                .extend([[0., deck, 0.], [8., deck, 0.], [0., deck, 8.]]);
+            rw.road_tris.push(RoadTri {
+                v: [base, base + 1, base + 2],
+                surface: 0,
+                flags: 0,
+                normal: [0., 1., 0.],
+            });
+        }
+        rw.tri_grid.insert((0, 0), vec![0, 1]);
+        rw.finalize_ribbon();
+        assert!(rw.ribbon.iter().all(|p| p.center[1].abs() < 0.001));
     }
 
     #[test]
@@ -1866,6 +2088,12 @@ mod tests {
         assert_eq!(
             rw.sample_ground(1., 1., 0.).unwrap().surface,
             SurfaceKind::Wet
+        );
+        rw.road_tris[0].surface = 8;
+        rw.set_condition(TrackCondition::Dirt);
+        assert_eq!(
+            rw.sample_ground(1., 1., 0.).unwrap().surface,
+            SurfaceKind::Dirt
         );
         rw.road_tris[0].surface = 3;
         assert_eq!(

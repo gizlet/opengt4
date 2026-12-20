@@ -815,6 +815,7 @@ pub struct RaceSession {
     pub mode: RaceMode,
     pub difficulty: AiDifficulty,
     pub total_laps: u32,
+    stage_finish: Option<f32>,
     pub phase: RacePhase,
     pub countdown: f32,
     last_countdown_int: i32,
@@ -896,6 +897,52 @@ fn extend_starting_grid(runway: &mut Runway, count: usize) {
     if count <= runway.grid.len() || runway.ribbon.len() < 2 {
         return;
     }
+    if !runway.is_circuit {
+        // The two lanes of a drag strip may have a divider. Extend each
+        // native lane along its own heading, stopping at a closed start box.
+        let native = runway.grid.clone();
+        for sign in [-1.0f32, 1.0] {
+            let mut active = native.clone();
+            for _ in 1..count {
+                active.retain_mut(|slot| {
+                    let [x, y, z] = slot.pos;
+                    let nx = x + sign * 8.0 * slot.yaw.sin();
+                    let nz = z + sign * 8.0 * slot.yaw.cos();
+                    if runway.grid.len() == count
+                        || runway.resolve_walls_swept(x, z, nx, nz, y, 1.2).is_some()
+                        || runway.resolve_walls(nx, nz, y, 2.1).is_some()
+                    {
+                        return false;
+                    }
+                    let height = match runway.sample_ground(nx, nz, y) {
+                        Some(h) if h.surface.is_drivable() && (h.y - y).abs() < 2.0 => h.y,
+                        None if runway.road_tris.is_empty() => y,
+                        _ => return false,
+                    };
+                    slot.pos = [nx, height, nz];
+                    if runway
+                        .grid
+                        .iter()
+                        .all(|g| (g.pos[0] - nx).hypot(g.pos[2] - nz) >= 6.5)
+                    {
+                        if sign > 0.0 {
+                            runway.grid.insert(0, *slot);
+                        } else {
+                            runway.grid.push(*slot);
+                        }
+                    }
+                    true
+                });
+                if runway.grid.len() == count {
+                    return;
+                }
+                if active.is_empty() {
+                    break;
+                }
+            }
+        }
+        return;
+    }
     let Some(first) = runway.grid.first() else {
         return;
     };
@@ -962,9 +1009,29 @@ impl RaceSession {
         let mut player_idx = 0usize;
         let grid_len = runway.grid.len().max(1);
         let track_len = runway.track_length.max(100.0);
+        // Open stages have one finish gate. Prefer the recorded timed section
+        // starting at the grid. Otherwise reserve space before the end barrier.
+        let stage_finish = (mode == RaceMode::ArcadeRace && !runway.is_circuit).then(|| {
+            runway
+                .license_sections
+                .iter()
+                .flatten()
+                .find(|s| s.start_m.abs() < 1.0 && s.finish_m > 50.0)
+                .map_or(track_len - 40.0, |s| s.finish_m)
+        });
         let (sk_min, sk_max) = difficulty.skill_range();
 
-        for (i, entry) in entries.into_iter().enumerate() {
+        for (i, mut entry) in entries.into_iter().enumerate() {
+            // Arcade, free-run and loaner sessions begin with the default road
+            // compound. Fit the existing rally compound before calculating grip.
+            // A configured garage setup or a subsequent tire change still wins.
+            if entry.specs.tire_compound == TireCompound::SportsMedium {
+                entry.specs.tire_compound = match runway.condition {
+                    TrackCondition::Snow => TireCompound::Snow,
+                    TrackCondition::Dirt => TireCompound::Dirt,
+                    _ => entry.specs.tire_compound,
+                };
+            }
             let slot = runway.grid[i % grid_len];
             let mut state = CarState::spawn(slot.pos, slot.yaw, auto_tx || !entry.is_player);
             if let Some(hit) = runway.sample_ground(slot.pos[0], slot.pos[2], slot.pos[1]) {
@@ -998,7 +1065,11 @@ impl RaceSession {
                 state,
                 lap: 1,
                 v_coord,
-                total_progress: initial_progress.clamp(-track_len * 0.2, 0.0),
+                total_progress: if stage_finish.is_some() {
+                    v_coord
+                } else {
+                    initial_progress.clamp(-track_len * 0.2, 0.0)
+                },
                 lap_time: 0.0,
                 best_lap: None,
                 total_time: 0.0,
@@ -1032,6 +1103,7 @@ impl RaceSession {
             }
         }
 
+        let track_len = stage_finish.unwrap_or(track_len);
         let sector_splits = if runway.checkpoints.len() >= 2 {
             let mut cps: Vec<f32> = runway
                 .checkpoints
@@ -1056,7 +1128,12 @@ impl RaceSession {
             course_name,
             mode,
             difficulty,
-            total_laps: total_laps.clamp(1, 20),
+            total_laps: if stage_finish.is_some() {
+                1
+            } else {
+                total_laps.clamp(1, 20)
+            },
+            stage_finish,
             phase,
             countdown,
             last_countdown_int: last_ci,
@@ -1541,7 +1618,11 @@ impl RaceSession {
                 .runway
                 .project_onto_ribbon(slot.pos[0], slot.pos[2])
                 .map_or(0.0, |p| p.1);
-            r.total_progress = -((i as f32) * 7.5 + 4.0);
+            r.total_progress = if self.stage_finish.is_some() {
+                r.v_coord
+            } else {
+                -((i as f32) * 7.5 + 4.0)
+            };
             r.lap = 1;
             r.lap_time = 0.0;
             r.best_lap = if r.is_player { self.course_record } else { None };
@@ -1738,7 +1819,11 @@ impl RaceSession {
             self.racers[i].state.slipstream_factor =
                 (cur_draft + (target_draft - cur_draft) * (dt * draft_rate).min(1.0)).clamp(0.0, 1.0);
 
-            let car_locked = locked || (is_player && self.pit_menu.service_timer > 0.0);
+            let car_locked = locked
+                || (is_player && self.pit_menu.service_timer > 0.0)
+                || (self.stage_finish.is_some()
+                    && self.racers[i].finished
+                    && self.racers[i].state.speed_mps < 1.2);
             let specs = self.racers[i].specs;
             self.racers[i]
                 .state
@@ -1857,11 +1942,11 @@ impl RaceSession {
                         });
                     }
                 }
-            } else if !locked {
+            } else if !locked && !self.racers[i].finished {
                 if self.racers[i].state.speed_mps < 1.8 {
                     self.racers[i].ai_stuck_timer += dt;
                     if self.racers[i].ai_stuck_timer > 3.0 {
-                        let v = (self.racers[i].v_coord + 5.0).rem_euclid(track_len);
+                        let v = self.racers[i].v_coord + 5.0;
                         self.racers[i].state.reset_to_ribbon(&self.runway, v);
                         self.racers[i].ai_stuck_timer = 0.0;
                         self.racers[i].ai_lane_offset = 0.0;
@@ -1945,8 +2030,11 @@ impl RaceSession {
             if !locked && !self.racers[i].finished {
                 self.racers[i].lap_time += dt;
                 self.racers[i].total_time += dt;
-                let new_lap =
-                    1 + (self.racers[i].total_progress / track_len).floor().max(0.0) as u32;
+                let new_lap = if let Some(finish) = self.stage_finish {
+                    1 + u32::from(self.racers[i].v_coord >= finish)
+                } else {
+                    1 + (self.racers[i].total_progress / track_len).floor().max(0.0) as u32
+                };
                 // Sector split tracking for player HUD.
                 if is_player && self.current_sector < 2 {
                     let boundary = self.sector_splits[self.current_sector];
@@ -2842,7 +2930,9 @@ fn compute_ai_input(
     }
     v_target = v_target.max(7.5);
 
-    let lookahead = (8.0 + speed * 0.34).clamp(8.0, 40.0);
+    // Above town speeds a short pursuit distance causes successive steering
+    // corrections to overshoot, particularly when braking into a corner.
+    let lookahead = (8.0 + speed * 0.34 + (speed - 20.0).max(0.0) * 0.55).clamp(8.0, 45.0);
     let Some(tgt_rp) = runway.sample_ribbon_at(r.v_coord + lookahead) else {
         return (DriveInput::default(), r.ai_lane_offset);
     };
@@ -2961,7 +3051,7 @@ fn compute_ai_input(
     let lane = (base_lane + next_offset).clamp(-lane_lim, lane_lim);
 
     let rp_right = [-tgt_rp.tangent[2], 0.0, tgt_rp.tangent[0]];
-    let aim = add(tgt_rp.center, scale_v3(rp_right, lane));
+    let aim = runway.driving_target(st.pos, add(tgt_rp.center, scale_v3(rp_right, lane)));
     let to_aim = sub(aim, st.pos);
     let dist = length([to_aim[0], 0.0, to_aim[2]]).max(0.5);
     let dir = [to_aim[0] / dist, 0.0, to_aim[2] / dist];
@@ -3069,6 +3159,119 @@ mod tests {
         cam.look_back = false;
         cam.update(0.016, &car);
         assert!(dot(sub(cam.target, cam.eye), fwd) > 1.0);
+    }
+
+    #[test]
+    fn rally_defaults_use_surface_tires_and_leave_custom_compounds_alone() {
+        for (condition, expected) in [
+            (TrackCondition::Snow, TireCompound::Snow),
+            (TrackCondition::Dirt, TireCompound::Dirt),
+            (TrackCondition::Dry, TireCompound::SportsMedium),
+        ] {
+            let mut rw = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+                min: [-100., 0., -100.],
+                max: [100., 1., 100.],
+            });
+            rw.set_condition(condition);
+            let entries = [TireCompound::SportsMedium, TireCompound::RacingSoft]
+                .into_iter()
+                .enumerate()
+                .map(|(i, tire_compound)| RaceEntry {
+                    car_id: i.to_string(),
+                    display_name: String::new(),
+                    paint_index: 0,
+                    gpu_slot: i,
+                    specs: CarSpecs {
+                        tire_compound,
+                        ..CarSpecs::default()
+                    },
+                    is_player: i == 0,
+                })
+                .collect();
+            let mut race = RaceSession::new(
+                "test".into(),
+                String::new(),
+                rw,
+                RaceMode::ArcadeRace,
+                AiDifficulty::Normal,
+                1,
+                entries,
+                true,
+                true,
+                true,
+                false,
+            );
+            assert_eq!(race.player().specs.tire_compound, expected);
+            assert_eq!(race.racers[1].specs.tire_compound, TireCompound::RacingSoft);
+            race.restart(true);
+            assert_eq!(race.player().specs.tire_compound, expected);
+        }
+    }
+
+    #[test]
+    fn sprint_grid_stays_inside_the_box_and_finishes_once() {
+        let mut rw = Runway::fallback_from_bounds(opengt4_formats::math::Aabb {
+            min: [-300., 0., -300.],
+            max: [300., 1., 300.],
+        });
+        rw.is_circuit = false;
+        rw.grid = vec![GridSlot {
+            pos: [0., 0., 0.],
+            yaw: 0.,
+        }];
+        rw.push_wall_segment([20., -12.], [-20., -12.], 0., 0.);
+        extend_starting_grid(&mut rw, 6);
+        assert_eq!(rw.grid.len(), 6);
+        assert!(rw.grid.iter().all(|slot| slot.pos[2] > -12.0));
+        assert!(rw
+            .grid
+            .windows(2)
+            .all(|slots| slots[0].pos[2] - slots[1].pos[2] >= 6.5));
+
+        let start = rw.sample_ribbon_at(10.).unwrap();
+        rw.grid = vec![GridSlot {
+            pos: start.center,
+            yaw: start.tangent[0].atan2(start.tangent[2]),
+        }];
+        rw.license_sections = vec![Some(opengt4_formats::runway::LicenseSection {
+            start_m: 0.,
+            finish_m: 125.,
+            grid: None,
+        })];
+        let entry = RaceEntry {
+            car_id: "sprint".into(),
+            display_name: String::new(),
+            paint_index: 0,
+            gpu_slot: 0,
+            specs: CarSpecs::default(),
+            is_player: true,
+        };
+        let mut race = RaceSession::new(
+            "stage".into(),
+            String::new(),
+            rw,
+            RaceMode::ArcadeRace,
+            AiDifficulty::Normal,
+            3,
+            vec![entry],
+            true,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(race.total_laps, 1);
+        race.racers[0].lap_time = 6.;
+        for v in [124., 126., 128.] {
+            let p = race.runway.sample_ribbon_at(v).unwrap();
+            race.racers[0].state.pos = p.center;
+            race.racers[0].v_coord = v;
+            let ev = race.update(1. / 60., DriveInput::default());
+            assert_eq!(ev.player_finished, v == 126.);
+        }
+        assert_eq!(race.phase, RacePhase::Finished);
+        race.restart(true);
+        assert!(!race.player().finished);
+        assert!((race.player().total_progress - 10.).abs() < 0.1);
     }
 
     #[test]

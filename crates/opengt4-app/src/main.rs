@@ -3202,8 +3202,9 @@ fn run_game(
                 ) {
                     Ok((mut sess, handles)) => {
                         let pi = sess.player_idx;
-                        let tuned = sess.racers[pi].specs.with_tuning(&req.tuning);
-                        sess.racers[pi].specs = tuned;
+                        if !matches!(req.kind, CareerRaceKind::License { .. }) {
+                            sess.racers[pi].specs = sess.racers[pi].specs.with_tuning(&req.tuning);
+                        }
                         sess.bspec_order = req.bspec.then_some((3, false));
                         if let CareerRaceKind::License { ref test } = req.kind {
                             configure_license(source, &mut sess, test);
@@ -4349,7 +4350,10 @@ fn run_test_drive(
         let p = sess.player();
         // Gentle centerline-following test steering so the car stays cleanly down the straight.
         let steer = if let Some(tgt) = sess.runway.sample_ribbon_at(p.v_coord + 22.0) {
-            let to = sub(tgt.center, p.state.pos);
+            let to = sub(
+                sess.runway.driving_target(p.state.pos, tgt.center),
+                p.state.pos,
+            );
             let fwd = p.state.forward();
             let right = p.state.right();
             (dot(to, right).atan2(dot(to, fwd)) * 1.8).clamp(-1.0, 1.0)
@@ -4432,7 +4436,10 @@ fn run_test_drive(
     for step in 0..300 {
         let p = sess.player();
         let steer = if let Some(tgt) = sess.runway.sample_ribbon_at(p.v_coord + 14.0) {
-            let to = sub(tgt.center, p.state.pos);
+            let to = sub(
+                sess.runway.driving_target(p.state.pos, tgt.center),
+                p.state.pos,
+            );
             let fwd = p.state.forward();
             let right = p.state.right();
             let err = dot(to, right).atan2(dot(to, fwd));
@@ -4635,7 +4642,10 @@ fn run_bench(
     let autopilot = |s: &RaceSession| -> DriveInput {
         let p = s.player();
         let steer = if let Some(tgt) = s.runway.sample_ribbon_at(p.v_coord + 22.0) {
-            let to = sub(tgt.center, p.state.pos);
+            let to = sub(
+                s.runway.driving_target(p.state.pos, tgt.center),
+                p.state.pos,
+            );
             let fwd = p.state.forward();
             let right = p.state.right();
             (dot(to, right).atan2(dot(to, fwd)) * 2.0).clamp(-1.0, 1.0)

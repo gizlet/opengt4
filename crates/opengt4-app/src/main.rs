@@ -370,9 +370,14 @@ struct AppArgs {
     tcs_enabled: Option<bool>,
     skip_countdown: bool,
     start_paused: bool,
+    start_finish: bool,
+    start_pit: bool,
+    start_bspec: bool,
+    start_replay: bool,
     start_title: bool,
     start_bumper: bool,
     start_braking: bool,
+    start_gtmode_page: Option<String>,
     no_audio: bool,
     no_bgm: bool,
     prefer_lod: bool,
@@ -422,9 +427,14 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
         tcs_enabled: None,
         skip_countdown: false,
         start_paused: false,
+        start_finish: false,
+        start_pit: false,
+        start_bspec: false,
+        start_replay: false,
         start_title: false,
         start_bumper: false,
         start_braking: false,
+        start_gtmode_page: None,
         no_audio: false,
         no_bgm: false,
         prefer_lod: false,
@@ -520,9 +530,21 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
             "--no-tcs" => cfg.tcs_enabled = Some(false),
             "--skip-countdown" => cfg.skip_countdown = true,
             "--paused" => cfg.start_paused = true,
+            "--finish" => cfg.start_finish = true,
+            "--pit" => cfg.start_pit = true,
+            "--bspec" => cfg.start_bspec = true,
+            "--replay" => cfg.start_replay = true,
             "--title" => cfg.start_title = true,
             "--bumper" => cfg.start_bumper = true,
             "--braking" => cfg.start_braking = true,
+            "--gtmode-page" => {
+                i += 1;
+                cfg.start_gtmode_page = Some(
+                    args.get(i)
+                        .ok_or("--gtmode-page requires home|garage|dealership|tuning|events|licenses")?
+                        .clone(),
+                );
+            }
             "--no-audio" => cfg.no_audio = true,
             "--no-bgm" => cfg.no_bgm = true,
             "--quality" => {
@@ -1592,6 +1614,7 @@ fn run_game(
     // while keeping analog triggers direct and responsive.
     let mut digital_thr_ramp = 0.0f32;
     let mut digital_brk_ramp = 0.0f32;
+    let mut digital_str_ramp = 0.0f32;
 
     let hidden = cfg.screenshot.is_some();
     let (mut win, gpu) = open_window_and_gfx(
@@ -1736,10 +1759,47 @@ fn run_game(
             if cfg.start_paused {
                 sess.phase = RacePhase::Paused;
             }
+            if cfg.start_pit {
+                sess.phase = RacePhase::Racing;
+                sess.open_pit_menu();
+            }
+            if cfg.start_bspec {
+                sess.phase = RacePhase::Racing;
+                sess.bspec_order = Some((3, true));
+            }
+            if cfg.start_finish {
+                sess.phase = RacePhase::Finished;
+                for (k, r) in sess.racers.iter_mut().enumerate() {
+                    r.finished = true;
+                    r.rank = k + 1;
+                    r.finish_time = 108.425 + k as f32 * 1.835;
+                }
+            }
             Screen::Race(Box::new(sess), handles)
         }
         _ => {
-            if cfg.start_title {
+            if let Some(ref pg_name) = cfg.start_gtmode_page {
+                let mut ctrl = GtModeController::new(&catalog.cars, specdb, &career);
+                ctrl.page = match pg_name.to_ascii_lowercase().as_str() {
+                    "home" | "worldmap" => GtSubPage::Home,
+                    "garage" => GtSubPage::Garage,
+                    "dealership" | "dealer" => GtSubPage::Dealership,
+                    "used" | "usedcars" => GtSubPage::UsedCars,
+                    "tuning" | "tune" => GtSubPage::Tuning,
+                    "events" | "eventhall" => GtSubPage::EventHall,
+                    "licenses" | "license" => GtSubPage::Licenses,
+                    "setup" => GtSubPage::Setup,
+                    _ => GtSubPage::Dealership,
+                };
+                if career.garage.is_empty() {
+                    let _ = career.buy_car(&catalog.cars[car_idx], 0, paint_idx as u16);
+                }
+                ctrl.sel = 0;
+                ctrl.cursor_row_smooth = 0.0;
+                ctrl.toast = None;
+                gt_ctrl = Some(ctrl);
+                Screen::GtMode
+            } else if cfg.start_title {
                 Screen::Title(TitleState {
                     selected: 0,
                     options_open: false,
@@ -1969,22 +2029,106 @@ fn run_game(
                     false,
                     out,
                     |hud| {
-                        draw_race_hud_ex(
-                            hud,
-                            cfg.width,
-                            cfg.height,
-                            sess,
-                            pause_sel,
-                            mixer.muted,
-                            bgm_label.as_deref(),
-                            cur_scale,
-                            zh,
-                            &extras,
-                        )
+                        if cfg.start_replay {
+                            draw_replay_hud(
+                                hud,
+                                cfg.width,
+                                cfg.height,
+                                &sess.course_name,
+                                &sess.player().display_name,
+                                0,
+                                sess.racers.len(),
+                                if zh { "实况转播" } else { "BROADCAST" },
+                                42.35,
+                                108.42,
+                                1.0,
+                                false,
+                                None,
+                                zh,
+                                Some(&race_hud_art),
+                            );
+                        } else {
+                            draw_race_hud_ex(
+                                hud,
+                                cfg.width,
+                                cfg.height,
+                                sess,
+                                pause_sel,
+                                mixer.muted,
+                                bgm_label.as_deref(),
+                                cur_scale,
+                                zh,
+                                &extras,
+                            );
+                            if let Some((pace, ot)) = sess.bspec_order {
+                                draw_bspec_hud(hud, cfg.width, cfg.height, pace, ot, 2, zh);
+                            }
+                        }
                     },
                 )?;
             }
-            Screen::GtMode | Screen::Replay(_) => {}
+            Screen::GtMode => {
+                if let Some(ctrl) = gt_ctrl.as_mut() {
+                    if let Some(h) = sr_handle {
+                        let (view, proj, eye, cars) = showroom_frame_params(h, sr_car.bounds(), sr_angle, aspect);
+                        let hi_course = ctrl.highlighted_course(specdb, &catalog.courses);
+                        let contour_pts = hi_course
+                            .as_deref()
+                            .map(|cid| load_course_contour(&mut contour_cache, source, pack_v2, catalog, cid))
+                            .unwrap_or_default();
+                        let active_sp = career.active().map(|c| {
+                            resolve_car_specs(specdb, &c.car_id, sr_car.bounds(), sr_car.wheels())
+                        });
+                        let is_home = ctrl.page == GtSubPage::Home;
+                        let mut label_buf = String::new();
+                        let frame = ctrl.build_frame(
+                            &career,
+                            &keybinds,
+                            &catalog.cars,
+                            &catalog.courses,
+                            specdb,
+                            active_sp,
+                            (!contour_pts.is_empty()).then_some(contour_pts.as_slice()),
+                            zh,
+                            &mut label_buf,
+                        );
+                        let g_empty = career.garage.is_empty();
+                        renderer.render_race_to_ppm(
+                            cfg.width,
+                            cfg.height,
+                            view,
+                            proj,
+                            eye,
+                            &cars,
+                            &[],
+                            true,
+                            out,
+                            |hud| {
+                                if is_home {
+                                    let active_label = career
+                                        .active()
+                                        .map(|c| car_display_name(specdb, &c.car_id, zh, true))
+                                        .unwrap_or("--");
+                                    let hdr = WorldMapHeader {
+                                        zh,
+                                        credits: career.credits,
+                                        day: career.day,
+                                        active_car_label: active_label,
+                                        active_car_rgb: sr_car.paint_preview_rgb(),
+                                        has_active_car: career.active().is_some(),
+                                        garage_empty: g_empty,
+                                        toast: None,
+                                    };
+                                    draw_authentic_world_map(hud, cfg.width, cfg.height, &world_map, &map_state, &ui_art, &hdr);
+                                } else {
+                                    draw_gtmode_ui_with_art(hud, cfg.width, cfg.height, &frame, Some(&ui_art), g_empty, ui_pulse_t);
+                                }
+                            },
+                        )?;
+                    }
+                }
+            }
+            Screen::Replay(_) => {}
         }
         println!("Saved screenshot to {}", out.display());
         return Ok(());
@@ -2803,15 +2947,15 @@ fn run_game(
                             sess.camera.look_back = kb_look_back || gc_look_back;
                             let kb_thr_btn = keys[keybinds.codes[0]] || keys[SCANCODE_UP];
                             let kb_brk_btn = keys[keybinds.codes[1]] || keys[SCANCODE_DOWN];
-                            let kb_str = (if keys[keybinds.codes[3]] || keys[SCANCODE_RIGHT] { 1.0 } else { 0.0 })
+                            let kb_str: f32 = (if keys[keybinds.codes[3]] || keys[SCANCODE_RIGHT] { 1.0 } else { 0.0 })
                                 - (if keys[keybinds.codes[2]] || keys[SCANCODE_LEFT] { 1.0 } else { 0.0 });
-                            let (gc_thr_analog, gc_brk_analog, gc_thr_btn, gc_brk_btn, gc_str, gc_hb) = if has_pad {
+                            let (gc_thr_analog, gc_brk_analog, gc_thr_btn, gc_brk_btn, gc_stick_x, gc_dpad_str, gc_hb) = if has_pad {
                                 let m = &pad_frame.mapped;
                                 let thr_a = m.triggers[1].clamp(0.0, 1.0).powf(1.20);
                                 let brk_a = m.triggers[0].clamp(0.0, 1.0).powf(1.25);
                                 let thr_b = m.down(Button::A) || m.down(Button::R2);
                                 let brk_b = m.down(Button::X) || m.down(Button::L2);
-                                let dpad_str = (if m.down(Button::Right) { 1.0 } else { 0.0 })
+                                let dpad_str: f32 = (if m.down(Button::Right) { 1.0 } else { 0.0 })
                                     - (if m.down(Button::Left) { 1.0 } else { 0.0 });
                                 let raw_sx = m.sticks[0].0;
                                 let stick_x = if raw_sx.abs() > 0.08 {
@@ -2819,10 +2963,9 @@ fn run_game(
                                 } else {
                                     0.0
                                 };
-                                let str_x = if stick_x != 0.0 { stick_x } else { dpad_str };
-                                (thr_a, brk_a, thr_b, brk_b, str_x, m.down(Button::B))
+                                (thr_a, brk_a, thr_b, brk_b, stick_x, dpad_str, m.down(Button::B))
                             } else {
-                                (0.0, 0.0, false, false, 0.0, false)
+                                (0.0, 0.0, false, false, 0.0, 0.0, false)
                             };
                             if kb_thr_btn || gc_thr_btn {
                                 digital_thr_ramp = (digital_thr_ramp + dt * 5.8).min(1.0);
@@ -2834,14 +2977,34 @@ fn run_game(
                             } else {
                                 digital_brk_ramp = (digital_brk_ramp - dt * 11.5).max(0.0);
                             }
+                            // Progressive D-pad/keyboard steering ramp matching PS2 DualShock 2 D-pad feel:
+                            // short taps apply gentle lane corrections instead of instant 100% steering lock,
+                            // while analog sticks pass directly through the physics progressive curve.
+                            let dig_str_cmd = if kb_str != 0.0 { kb_str } else { gc_dpad_str };
+                            if dig_str_cmd != 0.0 {
+                                let rate = if digital_str_ramp * dig_str_cmd < 0.0 { 10.5 } else { 4.4 };
+                                digital_str_ramp = (digital_str_ramp + dig_str_cmd * dt * rate).clamp(-1.0, 1.0);
+                            } else if digital_str_ramp.abs() > 1e-4 {
+                                let back = dt * 9.5;
+                                if digital_str_ramp.abs() <= back {
+                                    digital_str_ramp = 0.0;
+                                } else {
+                                    digital_str_ramp -= digital_str_ramp.signum() * back;
+                                }
+                            }
                             // Progressive curve so quick taps modulate trail-braking instead of instant 100% slam.
                             let dig_thr = digital_thr_ramp * (0.45 + 0.55 * digital_thr_ramp);
                             let dig_brk = digital_brk_ramp * (0.40 + 0.60 * digital_brk_ramp);
                             let gc_nos = has_pad && auto_tx && pad_frame.mapped.down(Button::L1);
+                            let final_steer = if gc_stick_x != 0.0 && kb_str == 0.0 {
+                                gc_stick_x
+                            } else {
+                                digital_str_ramp
+                            };
                             let mut input = DriveInput {
                                 throttle: dig_thr.max(gc_thr_analog),
                                 brake: dig_brk.max(gc_brk_analog),
-                                steer: if kb_str != 0.0 { kb_str } else { gc_str },
+                                steer: final_steer,
                                 handbrake: keys[keybinds.codes[4]] || gc_hb,
                                 shift_up: shift_up || raw_key_pressed == Some(keybinds.codes[5]),
                                 shift_down: shift_down || raw_key_pressed == Some(keybinds.codes[6]),

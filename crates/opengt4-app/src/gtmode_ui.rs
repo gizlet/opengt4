@@ -5,7 +5,7 @@
 use opengt4_gfx::Hud2D;
 use opengt4_sim::career::format_credits;
 
-use crate::ui::UiArt;
+use crate::ui::{draw_gt4_dark_pill, draw_gt4_glass_panel, draw_gt4_metallic_pill, UiArt};
 use crate::world_map::career_calendar_date;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,8 +91,8 @@ pub fn draw_course_contour(
     if pts.len() < 4 || w < 24.0 || h < 20.0 {
         return;
     }
-    hud.rect(x, y, w, h, [0.05, 0.06, 0.08, 0.78]);
-    hud.rect_outline(x, y, w, h, 1.0, [0.68, 0.70, 0.74, 0.50]);
+    hud.rect_vgrad(x, y, w, h, [0.07, 0.074, 0.084, 0.84], [0.03, 0.034, 0.042, 0.90]);
+    hud.rect_outline(x, y, w, h, 1.0, [0.68, 0.70, 0.75, 0.48]);
     let (mut min_x, mut max_x, mut min_z, mut max_z) =
         (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
     for &[px, pz] in pts {
@@ -240,32 +240,30 @@ pub fn draw_gtmode_ui_with_art(
     let sub_fit = hud.truncate_text(&sub_car, 0.96 * ui_s, (coin_x - pad - 18.0 * ui_s).max(80.0 * ui_s));
     hud.text_shadow(&sub_fit, pad, 36.0 * ui_s, 0.96 * ui_s, [0.80, 0.82, 0.86, 0.94]);
 
-    // 2. Category tab bar — sleek GT4 brushed silver tabs (active = bright pearl white + dark ink).
+    // 2. Authentic PS2 GT4 rounded metallic capsule category tabs (champagne-gold active,
+    //    brushed-silver inactive — matching real PS2 GT4 Car Selection / Facility tab bars).
     let mut body_y = top_h + 6.0 * ui_s;
     if let Some(ref tabs) = f.tabs {
         if !tabs.labels.is_empty() {
-            let th = 24.0 * ui_s;
+            let th = 22.0 * ui_s;
             let total_w = fw - pad * 2.0;
-            let gap = 4.0 * ui_s;
+            let gap = 5.0 * ui_s;
             let n = tabs.labels.len();
             let tw = ((total_w - gap * (n.saturating_sub(1)) as f32) / n as f32).max(32.0 * ui_s);
             for (i, lbl) in tabs.labels.iter().enumerate() {
                 let tx = pad + i as f32 * (tw + gap);
                 let act = i == tabs.active;
-                let bg = if act { [0.92, 0.93, 0.95, 0.96] } else { [0.10, 0.11, 0.13, 0.80] };
-                hud.rect(tx, body_y, tw, th, bg);
-                hud.rect_outline(tx, body_y, tw, th, 1.0, if act { [1.0, 1.0, 1.0, 0.95] } else { [0.56, 0.58, 0.62, 0.50] });
-                if act {
-                    hud.rect(tx, body_y + th - 2.5 * ui_s, tw, 2.5 * ui_s, [0.88, 0.64, 0.12, 1.0]);
-                }
-                let fit = hud.truncate_text(lbl, 0.96 * ui_s, tw - 6.0 * ui_s);
-                if act {
-                    hud.text_center_plain_ttf(&fit, tx + tw * 0.5, body_y + 5.0 * ui_s, 0.96 * ui_s, [0.08, 0.09, 0.11, 1.0]);
-                } else {
-                    hud.text_center(&fit, tx + tw * 0.5, body_y + 5.0 * ui_s, 0.96 * ui_s, [0.84, 0.86, 0.90, 0.92]);
-                }
+                draw_gt4_metallic_pill(hud, tx, body_y, tw, th, act);
+                let fit = hud.truncate_text(lbl, 0.94 * ui_s, (tw - 14.0 * ui_s).max(16.0 * ui_s));
+                hud.text_center_plain_ttf(
+                    &fit,
+                    tx + tw * 0.5,
+                    body_y + 4.5 * ui_s,
+                    0.94 * ui_s,
+                    if act { [0.06, 0.04, 0.02, 1.0] } else { [0.10, 0.11, 0.13, 1.0] },
+                );
             }
-            body_y += th + 7.0 * ui_s;
+            body_y += th + 8.0 * ui_s;
         }
     }
 
@@ -274,102 +272,125 @@ pub fn draw_gtmode_ui_with_art(
     let right_w = fw - pad * 2.0 - left_w - 10.0 * ui_s;
     let right_x = pad + left_w + 10.0 * ui_s;
 
-    // 3. Left frosted charcoal-silver glass list panel (ZERO dark-blue glow!).
-    hud.rect(pad, body_y, left_w, body_h, [0.08, 0.09, 0.11, 0.84]);
-    hud.rect_outline(pad, body_y, left_w, body_h, 1.1 * ui_s, [0.76, 0.78, 0.82, 0.56]);
-    hud.rect(pad, body_y, left_w, 2.5 * ui_s, [0.88, 0.90, 0.94, 0.84]);
+    // 3. Left authentic PS2 GT4 brushed-silver header + dark charcoal zebra table (matching Garage).
+    draw_gt4_glass_panel(hud, pad, body_y, left_w, body_h, ui_s, None);
+    let tbl_hdr_h = 20.0 * ui_s;
+    hud.rect_vgrad(
+        pad + 1.0,
+        body_y + 2.0 * ui_s,
+        left_w - 2.0,
+        tbl_hdr_h,
+        [0.64, 0.66, 0.70, 0.92],
+        [0.42, 0.44, 0.48, 0.94],
+    );
+    let list_hdr_lbl = hud.truncate_text(f.title, 0.92 * ui_s, left_w * 0.62);
+    hud.text_plain_ttf(&list_hdr_lbl, pad + 10.0 * ui_s, body_y + 5.5 * ui_s, 0.92 * ui_s, [0.08, 0.09, 0.11, 1.0]);
+    let count_txt = if f.items.is_empty() {
+        "0 / 0".to_string()
+    } else {
+        format!("{} / {}", f.selected.min(f.items.len() - 1) + 1, f.items.len())
+    };
+    hud.text_right_plain_ttf(&count_txt, pad + left_w - 10.0 * ui_s, body_y + 5.5 * ui_s, 0.90 * ui_s, [0.12, 0.13, 0.16, 1.0]);
+
+    let list_y0 = body_y + tbl_hdr_h + 5.0 * ui_s;
+    let list_h = (body_h - tbl_hdr_h - 10.0 * ui_s).max(40.0 * ui_s);
 
     if f.items.is_empty() {
         let empty_msg = if zh { "暂无条目" } else { "NO ENTRIES" };
-        hud.text_center(empty_msg, pad + left_w * 0.5, body_y + body_h * 0.45, 1.35 * ui_s, [0.74, 0.76, 0.80, 0.9]);
+        hud.text_center(empty_msg, pad + left_w * 0.5, list_y0 + list_h * 0.44, 1.32 * ui_s, [0.74, 0.76, 0.80, 0.9]);
     } else {
-        let row_h = if narrow { 39.0 * ui_s } else { 37.0 * ui_s };
-        let inner_h = (body_h - 14.0 * ui_s).max(row_h);
-        let visible = ((inner_h / row_h).floor() as usize).clamp(1, 12);
+        let row_h = if narrow { 38.0 * ui_s } else { 36.0 * ui_s };
+        let visible = ((list_h / row_h).floor() as usize).clamp(1, 12);
         let sel = f.selected.min(f.items.len() - 1);
         let max_scroll = f.items.len().saturating_sub(visible);
         let scroll = sel.saturating_sub(visible / 2).min(max_scroll);
         for (vi, idx) in (scroll..(scroll + visible).min(f.items.len())).enumerate() {
             let it = &f.items[idx];
-            let ry = body_y + 7.0 * ui_s + vi as f32 * row_h;
+            let ry = list_y0 + vi as f32 * row_h;
             let is_sel = idx == sel;
+            let row_x = pad + 7.0 * ui_s;
+            let row_w = left_w - 16.0 * ui_s;
             if is_sel {
-                // Iconic GT4 pearl-white active row with dark charcoal ink + amber edge!
-                hud.rect(pad + 5.0 * ui_s, ry + 1.0, left_w - 13.0 * ui_s, row_h - 2.5, [0.92, 0.93, 0.95, 0.96]);
-                hud.rect(pad + 5.0 * ui_s, ry + 1.0, 3.5 * ui_s, row_h - 2.5, [0.88, 0.64, 0.12, 1.0]);
-            } else if vi % 2 == 1 {
-                hud.rect(pad + 5.0 * ui_s, ry + 1.0, left_w - 13.0 * ui_s, row_h - 2.5, [0.14, 0.15, 0.18, 0.40]);
+                // Iconic PS2 GT4 glossy champagne-gold rounded metallic capsule focus row!
+                draw_gt4_metallic_pill(hud, row_x, ry + 1.5, row_w, row_h - 3.5, true);
+            } else {
+                let zebra = if vi % 2 == 1 {
+                    [0.145, 0.15, 0.17, 0.74]
+                } else {
+                    [0.095, 0.10, 0.115, 0.68]
+                };
+                hud.rect(row_x + 4.0 * ui_s, ry + 1.0, row_w - 8.0 * ui_s, row_h - 2.5, zebra);
             }
-            let right_reserve = if it.right.is_empty() { 14.0 * ui_s } else { 94.0 * ui_s };
-            let mut tx = pad + 13.0 * ui_s;
+            let right_reserve = if it.right.is_empty() { 24.0 * ui_s } else { 98.0 * ui_s };
+            let mut tx = pad + 18.0 * ui_s;
             // On Tuning Shop, show real `TuningRoot.gpb` category icons beside each part!
             if f.page == GtSubPage::Tuning {
                 let ik = tuning_icon_key(&it.title);
                 if let Some(sp) = art.and_then(|a| a.tune_icons.get(ik).copied()) {
-                    let ih = row_h - 9.0 * ui_s;
+                    let ih = row_h - 10.0 * ui_s;
                     let iw = ih * (sp.w as f32 / sp.h.max(1) as f32);
-                    hud.sprite(sp.tex, tx, ry + 4.0 * ui_s, iw, ih, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
+                    hud.sprite(sp.tex, tx, ry + 4.5 * ui_s, iw, ih, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
                     tx += iw + 6.0 * ui_s;
                 }
             }
             if let Some((ref btxt, bcol)) = it.badge {
-                let bw = (hud.text_width_ttf(btxt, 0.86 * ui_s) + 8.0 * ui_s).max(20.0 * ui_s);
-                hud.rect(tx, ry + 6.0 * ui_s, bw, 14.0 * ui_s, bcol);
-                hud.text_center_plain_ttf(btxt, tx + bw * 0.5, ry + 7.5 * ui_s, 0.86 * ui_s, [0.06, 0.06, 0.08, 1.0]);
+                let bw = (hud.text_width_ttf(btxt, 0.84 * ui_s) + 10.0 * ui_s).max(22.0 * ui_s);
+                draw_gt4_dark_pill(hud, tx, ry + 5.5 * ui_s, bw, 14.0 * ui_s, Some(bcol));
+                hud.text_center_plain_ttf(btxt, tx + bw * 0.5, ry + 7.2 * ui_s, 0.84 * ui_s, bcol);
                 tx += bw + 6.0 * ui_s;
             }
             let max_tw = (pad + left_w - tx - right_reserve).max(40.0 * ui_s);
-            let t_fit = hud.truncate_text(&it.title, 1.15 * ui_s, max_tw);
+            let t_fit = hud.truncate_text(&it.title, 1.12 * ui_s, max_tw);
             if is_sel {
-                let tc = if it.enabled { [0.06, 0.07, 0.09, 1.0] } else { [0.42, 0.44, 0.48, 1.0] };
-                hud.text_plain_ttf(&t_fit, tx, ry + 5.5 * ui_s, 1.15 * ui_s, tc);
+                let tc = if it.enabled { [0.06, 0.04, 0.02, 1.0] } else { [0.36, 0.28, 0.18, 1.0] };
+                hud.text_plain_ttf(&t_fit, tx, ry + 5.0 * ui_s, 1.12 * ui_s, tc);
                 if !it.subtitle.is_empty() {
-                    let s_fit = hud.truncate_text(&it.subtitle, 0.88 * ui_s, max_tw);
-                    hud.text_plain_ttf(&s_fit, tx, ry + 21.5 * ui_s, 0.88 * ui_s, [0.30, 0.32, 0.36, 1.0]);
+                    let s_fit = hud.truncate_text(&it.subtitle, 0.86 * ui_s, max_tw);
+                    hud.text_plain_ttf(&s_fit, tx, ry + 20.5 * ui_s, 0.86 * ui_s, [0.24, 0.16, 0.06, 1.0]);
                 }
                 if !it.right.is_empty() {
-                    let r_fit = hud.truncate_text(&it.right, 1.02 * ui_s, 84.0 * ui_s);
+                    let r_fit = hud.truncate_text(&it.right, 1.00 * ui_s, 84.0 * ui_s);
                     let rc = if it.right_color[0] > 0.8 && it.right_color[1] < 0.5 {
-                        [0.72, 0.14, 0.12, 1.0]
+                        [0.58, 0.08, 0.06, 1.0]
                     } else if it.right_color[1] > 0.8 && it.right_color[0] < 0.5 {
-                        [0.10, 0.46, 0.20, 1.0]
+                        [0.06, 0.34, 0.14, 1.0]
                     } else {
-                        [0.14, 0.16, 0.20, 1.0]
+                        [0.10, 0.06, 0.02, 1.0]
                     };
-                    hud.text_right_plain_ttf(&r_fit, pad + left_w - 26.0 * ui_s, ry + 11.0 * ui_s, 1.02 * ui_s, rc);
+                    hud.text_right_plain_ttf(&r_fit, pad + left_w - 30.0 * ui_s, ry + 11.0 * ui_s, 1.00 * ui_s, rc);
                 }
                 // Authentic yellow `cursor.png` arrow smoothly gliding between rows!
                 let smooth_rel = (f.cursor_row_smooth - scroll as f32).clamp(0.0, (visible.saturating_sub(1)) as f32);
-                let cur_ry = body_y + 7.0 * ui_s + smooth_rel * row_h;
+                let cur_ry = list_y0 + smooth_rel * row_h;
                 if let Some(cur) = art.and_then(|a| a.cursor_arrow) {
-                    hud.sprite(cur.tex, pad + left_w - 24.0 * ui_s, cur_ry + 9.0 * ui_s, 20.0 * ui_s, 20.0 * ui_s, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
+                    hud.sprite(cur.tex, pad + left_w - 27.0 * ui_s, cur_ry + 8.5 * ui_s, 20.0 * ui_s, 20.0 * ui_s, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
                 }
             } else {
                 let tc = if it.enabled { [0.90, 0.91, 0.94, 0.96] } else { [0.54, 0.56, 0.60, 0.84] };
-                hud.text_shadow(&t_fit, tx, ry + 5.5 * ui_s, 1.15 * ui_s, tc);
+                hud.text_shadow(&t_fit, tx, ry + 5.0 * ui_s, 1.12 * ui_s, tc);
                 if !it.subtitle.is_empty() {
-                    let s_fit = hud.truncate_text(&it.subtitle, 0.88 * ui_s, max_tw);
-                    hud.text_shadow(&s_fit, tx, ry + 21.5 * ui_s, 0.88 * ui_s, [0.68, 0.70, 0.74, 0.90]);
+                    let s_fit = hud.truncate_text(&it.subtitle, 0.86 * ui_s, max_tw);
+                    hud.text_shadow(&s_fit, tx, ry + 20.5 * ui_s, 0.86 * ui_s, [0.68, 0.70, 0.74, 0.90]);
                 }
                 if !it.right.is_empty() {
-                    let r_fit = hud.truncate_text(&it.right, 1.02 * ui_s, 84.0 * ui_s);
-                    hud.text_right(&r_fit, pad + left_w - 13.0 * ui_s, ry + 11.0 * ui_s, 1.02 * ui_s, it.right_color);
+                    let r_fit = hud.truncate_text(&it.right, 1.00 * ui_s, 84.0 * ui_s);
+                    hud.text_right(&r_fit, pad + left_w - 15.0 * ui_s, ry + 11.0 * ui_s, 1.00 * ui_s, it.right_color);
                 }
             }
         }
         // Sleek brushed-silver scrollbar thumb.
         if f.items.len() > visible {
-            let track_x = pad + left_w - 5.0 * ui_s;
-            let track_y = body_y + 8.0 * ui_s;
-            let track_h = body_h - 16.0 * ui_s;
-            hud.rect(track_x, track_y, 2.5 * ui_s, track_h, [0.24, 0.25, 0.28, 0.75]);
+            let track_x = pad + left_w - 5.5 * ui_s;
+            let track_y = list_y0 + 2.0 * ui_s;
+            let track_h = list_h - 4.0 * ui_s;
+            hud.rect(track_x, track_y, 2.5 * ui_s, track_h, [0.22, 0.23, 0.26, 0.78]);
             let thumb_h = (track_h * visible as f32 / f.items.len() as f32).max(14.0 * ui_s);
             let frac = scroll as f32 / max_scroll.max(1) as f32;
-            hud.rect(track_x, track_y + (track_h - thumb_h) * frac, 2.5 * ui_s, thumb_h, [0.88, 0.90, 0.94, 0.95]);
+            hud.rect(track_x, track_y + (track_h - thumb_h) * frac, 2.5 * ui_s, thumb_h, [0.88, 0.74, 0.36, 0.95]);
         }
     }
 
-    // 4. Right frosted glass detail panel (compact height so rotating 3D `CarFace` stays vivid below!).
+    // 4. Right smoked-glass detail card (compact height so rotating 3D `CarFace` stays vivid below!).
     if right_w >= 110.0 * ui_s {
         let has_contour = f.course_contour.is_some_and(|p| p.len() >= 4);
         let contour_h = if has_contour { 76.0 * ui_s } else { 0.0 };
@@ -377,30 +398,28 @@ pub fn draw_gtmode_ui_with_art(
         let line_h = 18.0 * ui_s;
         let max_lines = f.detail_lines.len().min(8);
         let card_h = (34.0 * ui_s + max_lines as f32 * line_h + contour_h + note_h + 10.0 * ui_s).min(body_h);
-        hud.rect(right_x, body_y, right_w, card_h, [0.08, 0.09, 0.11, 0.80]);
-        hud.rect_outline(right_x, body_y, right_w, card_h, 1.1 * ui_s, [0.76, 0.78, 0.82, 0.52]);
-        hud.rect(right_x, body_y, right_w, 2.5 * ui_s, [0.88, 0.90, 0.94, 0.80]);
+        draw_gt4_glass_panel(hud, right_x, body_y, right_w, card_h, ui_s, Some([0.88, 0.70, 0.26, 0.88]));
 
-        let dt_fit = hud.truncate_text(&f.detail_title, 1.18 * ui_s, right_w - 18.0 * ui_s);
-        hud.text_shadow(&dt_fit, right_x + 9.0 * ui_s, body_y + 8.0 * ui_s, 1.18 * ui_s, [0.96, 0.86, 0.42, 1.0]);
-        hud.rect(right_x + 9.0 * ui_s, body_y + 25.0 * ui_s, right_w - 18.0 * ui_s, 1.0, [0.72, 0.74, 0.78, 0.45]);
+        let dt_fit = hud.truncate_text(&f.detail_title, 1.16 * ui_s, right_w - 18.0 * ui_s);
+        hud.text_shadow(&dt_fit, right_x + 10.0 * ui_s, body_y + 8.0 * ui_s, 1.16 * ui_s, [0.96, 0.86, 0.46, 1.0]);
+        hud.rect(right_x + 10.0 * ui_s, body_y + 25.0 * ui_s, right_w - 20.0 * ui_s, 1.0, [0.70, 0.72, 0.78, 0.42]);
 
         let mut cy = body_y + 31.0 * ui_s;
         for (k, v, col) in f.detail_lines.iter().take(max_lines) {
             let kf = hud.truncate_text(k, 0.96 * ui_s, right_w * 0.46);
-            hud.text_shadow(&kf, right_x + 9.0 * ui_s, cy, 0.96 * ui_s, [0.72, 0.74, 0.78, 0.94]);
+            hud.text_shadow(&kf, right_x + 10.0 * ui_s, cy, 0.96 * ui_s, [0.72, 0.74, 0.78, 0.94]);
             let vf = hud.truncate_text(v, 0.98 * ui_s, right_w * 0.50);
-            hud.text_right(&vf, right_x + right_w - 9.0 * ui_s, cy, 0.98 * ui_s, *col);
+            hud.text_right(&vf, right_x + right_w - 10.0 * ui_s, cy, 0.98 * ui_s, *col);
             cy += line_h;
         }
         if let Some(pts) = f.course_contour {
             if pts.len() >= 4 && cy + 68.0 * ui_s <= body_y + card_h {
-                draw_course_contour(hud, right_x + 9.0 * ui_s, cy + 3.0 * ui_s, right_w - 18.0 * ui_s, 66.0 * ui_s, pts, [0.90, 0.92, 0.96, 0.95]);
+                draw_course_contour(hud, right_x + 10.0 * ui_s, cy + 3.0 * ui_s, right_w - 20.0 * ui_s, 66.0 * ui_s, pts, [0.92, 0.94, 0.98, 0.95]);
                 cy += contour_h;
             }
         }
         if !f.detail_note.is_empty() && cy + 16.0 * ui_s <= body_y + card_h {
-            let max_w = right_w - 18.0 * ui_s;
+            let max_w = right_w - 20.0 * ui_s;
             let chars: Vec<char> = f.detail_note.chars().collect();
             let mut split = chars.len();
             while split > 0 {
@@ -411,24 +430,23 @@ pub fn draw_gtmode_ui_with_art(
                 split -= 1;
             }
             let l1: String = chars[..split].iter().collect();
-            hud.text_shadow(&l1, right_x + 9.0 * ui_s, cy + 3.0 * ui_s, 0.90 * ui_s, [0.84, 0.86, 0.90, 0.94]);
+            hud.text_shadow(&l1, right_x + 10.0 * ui_s, cy + 3.0 * ui_s, 0.90 * ui_s, [0.84, 0.86, 0.90, 0.94]);
             if split < chars.len() {
                 let rest: String = chars[split..].iter().collect();
                 let l2 = hud.truncate_text(rest.trim_start(), 0.90 * ui_s, max_w);
-                hud.text_shadow(&l2, right_x + 9.0 * ui_s, cy + 18.0 * ui_s, 0.90 * ui_s, [0.84, 0.86, 0.90, 0.94]);
+                hud.text_shadow(&l2, right_x + 10.0 * ui_s, cy + 18.0 * ui_s, 0.90 * ui_s, [0.84, 0.86, 0.90, 0.94]);
             }
         }
     }
 
-    // 5. Optional transient toast banner.
+    // 5. Optional transient capsule toast banner.
     if let Some((msg, is_err)) = f.toast {
-        let tw = (hud.text_width(msg, 1.15 * ui_s) + 28.0 * ui_s).clamp(180.0 * ui_s, fw - 32.0 * ui_s);
+        let tw = (hud.text_width(msg, 1.12 * ui_s) + 32.0 * ui_s).clamp(180.0 * ui_s, fw - 32.0 * ui_s);
         let ty = fh - bot_h - 32.0 * ui_s;
-        let bg = if is_err { [0.58, 0.14, 0.14, 0.94] } else { [0.12, 0.42, 0.24, 0.94] };
-        hud.rect((fw - tw) * 0.5, ty, tw, 24.0 * ui_s, bg);
-        hud.rect_outline((fw - tw) * 0.5, ty, tw, 24.0 * ui_s, 1.0, [0.95, 0.96, 0.98, 0.85]);
-        let fit = hud.truncate_text(msg, 1.12 * ui_s, tw - 14.0 * ui_s);
-        hud.text_center(&fit, fw * 0.5, ty + 5.0 * ui_s, 1.12 * ui_s, [1.0, 1.0, 1.0, 1.0]);
+        let accent = if is_err { [0.92, 0.28, 0.24, 0.96] } else { [0.32, 0.88, 0.54, 0.96] };
+        draw_gt4_dark_pill(hud, (fw - tw) * 0.5, ty, tw, 24.0 * ui_s, Some(accent));
+        let fit = hud.truncate_text(msg, 1.10 * ui_s, tw - 20.0 * ui_s);
+        hud.text_center(&fit, fw * 0.5, ty + 5.0 * ui_s, 1.10 * ui_s, [0.98, 0.99, 1.0, 1.0]);
     }
 
     // 6. Authentic pure-black `Template/Common/ToolTip` bottom bar (`y = 444..480` logical).

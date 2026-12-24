@@ -212,16 +212,14 @@ pub fn draw_showroom_ui_with_art(
     };
     hud.text_right(&badge, fw - 24.0 * s, 22.0 * s, 1.50 * s, [0.82, 0.84, 0.88, 0.92]);
 
-    // Left selector card — sleek GT4 smoked charcoal-silver glass (zero neon-blue boxes).
+    // Left selector card — authentic GT4 smoked-black translucent glass (zero dark-blue boxes).
     let narrow = fw <= 700.0;
     let px = if narrow { 16.0 * s } else { 26.0 * s };
     let py = 86.0 * s;
     let pw = if narrow { 336.0 * s } else { 398.0 * s };
     let row_h = 48.0 * s;
     let ph = row_h * SHOWROOM_ROWS as f32 + 22.0 * s;
-    hud.rect(px, py, pw, ph, [0.08, 0.09, 0.11, 0.80]);
-    hud.rect_outline(px, py, pw, ph, 1.2, [0.76, 0.78, 0.82, 0.55]);
-    hud.rect(px, py, pw, 2.5 * s, [0.86, 0.88, 0.92, 0.82]);
+    draw_gt4_glass_panel(hud, px, py, pw, ph, s, None);
 
     let mode_val = if st.gtmode_selected {
         tr(zh, "GT MODE (CAREER)", "GT 生涯模式").to_string()
@@ -284,97 +282,96 @@ pub fn draw_showroom_ui_with_art(
         let sel = i == st.selected_row;
         let is_start = i == SHOWROOM_ROWS - 1;
         if is_start {
-            let bg = if sel {
-                [0.92, 0.93, 0.95, 0.96]
-            } else {
-                [0.20, 0.21, 0.24, 0.86]
-            };
-            hud.rect(px + 14.0 * s, ry + 5.0 * s, pw - 28.0 * s, row_h - 8.0 * s, bg);
-            hud.rect(px + 14.0 * s, ry + 5.0 * s, 4.5 * s, row_h - 8.0 * s, [0.88, 0.20, 0.18, 1.0]);
-            if sel {
-                hud.rect_outline(
-                    px + 14.0 * s,
-                    ry + 5.0 * s,
-                    pw - 28.0 * s,
-                    row_h - 8.0 * s,
-                    1.5,
-                    [1.0, 1.0, 1.0, 1.0],
-                );
-            }
+            let pill_x = px + 16.0 * s;
+            let pill_y = ry + 6.0 * s;
+            let pill_w = pw - 32.0 * s;
+            let pill_h = row_h - 10.0 * s;
+            draw_gt4_metallic_pill(hud, pill_x, pill_y, pill_w, pill_h, sel);
             let lbl = if st.gtmode_selected {
                 tr(zh, "ENTER GT MODE", "进入 GT 生涯模式")
             } else {
                 tr(zh, "START RACE", "开始比赛")
             };
+            let ty = pill_y + (pill_h - 18.0 * s) * 0.5;
+            hud.text_center_plain_ttf(
+                lbl,
+                px + pw * 0.5,
+                ty,
+                2.1 * s,
+                if sel { [0.06, 0.04, 0.02, 1.0] } else { [0.08, 0.09, 0.11, 1.0] },
+            );
             if sel {
-                hud.text_center_plain_ttf(lbl, px + pw * 0.5, ry + 14.0 * s, 2.2 * s, [0.08, 0.09, 0.11, 1.0]);
                 if let Some(cur) = art.and_then(|a| a.cursor_arrow) {
-                    hud.sprite(cur.tex, px + pw - 42.0 * s, ry + 10.0 * s, 24.0 * s, 24.0 * s, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
+                    hud.sprite(cur.tex, pill_x + pill_w - 30.0 * s, pill_y + 7.0 * s, 22.0 * s, 22.0 * s, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
                 }
-            } else {
-                hud.text_center(lbl, px + pw * 0.5, ry + 14.0 * s, 2.2 * s, [0.92, 0.94, 0.96, 1.0]);
             }
             continue;
         }
 
         if sel {
-            // Authentic GT4 bright pearl-white highlight bar with dark ink + amber lead accent.
-            hud.rect(
-                px + 8.0 * s,
+            // Authentic PS2 GT4 glossy champagne-gold metallic capsule focus pill.
+            draw_gt4_metallic_pill(
+                hud,
+                px + 10.0 * s,
                 ry + 2.0 * s,
-                pw - 16.0 * s,
+                pw - 20.0 * s,
                 row_h - 4.0 * s,
-                [0.92, 0.93, 0.95, 0.95],
+                true,
             );
+        } else if i % 2 == 1 {
             hud.rect(
-                px + 8.0 * s,
+                px + 10.0 * s,
                 ry + 2.0 * s,
-                4.0 * s,
+                pw - 20.0 * s,
                 row_h - 4.0 * s,
-                [0.88, 0.64, 0.12, 1.0],
+                [0.14, 0.145, 0.165, 0.40],
             );
         }
         if sel {
-            hud.text_plain_ttf(label, px + 20.0 * s, ry + 5.0 * s, 1.18 * s, [0.34, 0.36, 0.40, 1.0]);
+            hud.text_plain_ttf(label, px + 26.0 * s, ry + 5.0 * s, 1.16 * s, [0.24, 0.15, 0.04, 1.0]);
         } else {
-            hud.text_shadow(label, px + 20.0 * s, ry + 5.0 * s, 1.18 * s, [0.66, 0.68, 0.72, 0.92]);
+            hud.text_shadow(label, px + 26.0 * s, ry + 5.0 * s, 1.16 * s, [0.68, 0.70, 0.74, 0.92]);
         }
         if i == 1 && !st.car_filter_label.is_empty() && st.car_filter_label != "ALL" {
             let fl = format!("[{}]", st.car_filter_label);
             if sel {
-                hud.text_right_plain_ttf(&fl, px + pw - 20.0 * s, ry + 5.0 * s, 1.12 * s, [0.68, 0.36, 0.04, 1.0]);
+                hud.text_right_plain_ttf(&fl, px + pw - 26.0 * s, ry + 5.0 * s, 1.10 * s, [0.32, 0.16, 0.02, 1.0]);
             } else {
-                hud.text_right(&fl, px + pw - 20.0 * s, ry + 5.0 * s, 1.12 * s, [0.96, 0.78, 0.30, 0.95]);
+                hud.text_right(&fl, px + pw - 26.0 * s, ry + 5.0 * s, 1.10 * s, [0.94, 0.78, 0.34, 0.95]);
             }
         }
         if i == 3 {
             if let Some(best) = st.course_best_lap {
                 let rec = format!("{} {}", tr(zh, "BEST", "纪录"), format_lap_time(best));
                 if sel {
-                    hud.text_right_plain_ttf(&rec, px + pw - 20.0 * s, ry + 5.0 * s, 1.16 * s, [0.10, 0.48, 0.22, 1.0]);
+                    hud.text_right_plain_ttf(&rec, px + pw - 26.0 * s, ry + 5.0 * s, 1.14 * s, [0.06, 0.34, 0.14, 1.0]);
                 } else {
-                    hud.text_right(&rec, px + pw - 20.0 * s, ry + 5.0 * s, 1.16 * s, [0.46, 0.92, 0.60, 0.95]);
+                    hud.text_right(&rec, px + pw - 26.0 * s, ry + 5.0 * s, 1.14 * s, [0.46, 0.92, 0.60, 0.95]);
                 }
             } else if !st.course_filter_label.is_empty() && st.course_filter_label != "ALL" && st.course_filter_label != "全部" {
                 let fl = format!("[{}]", st.course_filter_label);
-                hud.text_right(&fl, px + pw - 20.0 * s, ry + 5.0 * s, 1.12 * s, [0.80, 0.86, 0.92, 0.95]);
+                if sel {
+                    hud.text_right_plain_ttf(&fl, px + pw - 26.0 * s, ry + 5.0 * s, 1.10 * s, [0.22, 0.14, 0.04, 1.0]);
+                } else {
+                    hud.text_right(&fl, px + pw - 26.0 * s, ry + 5.0 * s, 1.10 * s, [0.84, 0.86, 0.90, 0.95]);
+                }
             }
         }
         let tx = if *is_paint {
             let col = [st.paint_rgb[0], st.paint_rgb[1], st.paint_rgb[2], 1.0];
             if let Some(chip) = art.and_then(|a| a.chip_metallic) {
-                hud.sprite(chip.tex, px + 20.0 * s, ry + 21.0 * s, 11.0 * s, 20.0 * s, 0.0, 0.0, 1.0, 1.0, col);
-                px + 38.0 * s
+                hud.sprite(chip.tex, px + 26.0 * s, ry + 21.0 * s, 11.0 * s, 20.0 * s, 0.0, 0.0, 1.0, 1.0, col);
+                px + 44.0 * s
             } else {
-                hud.rect(px + 20.0 * s, ry + 24.0 * s, 18.0 * s, 13.0 * s, col);
-                hud.rect_outline(px + 20.0 * s, ry + 24.0 * s, 18.0 * s, 13.0 * s, 1.0, [0.5, 0.5, 0.5, 0.8]);
-                px + 46.0 * s
+                hud.rect(px + 26.0 * s, ry + 24.0 * s, 18.0 * s, 13.0 * s, col);
+                hud.rect_outline(px + 26.0 * s, ry + 24.0 * s, 18.0 * s, 13.0 * s, 1.0, [0.45, 0.45, 0.48, 0.85]);
+                px + 50.0 * s
             }
         } else {
-            px + 20.0 * s
+            px + 26.0 * s
         };
-        let val_scale = 1.56 * s;
-        let max_val_w = (px + pw - tx - 28.0 * s).max(60.0);
+        let val_scale = 1.54 * s;
+        let max_val_w = (px + pw - tx - 34.0 * s).max(60.0);
         let disp = if sel {
             let inner = hud.truncate_text(val, val_scale, (max_val_w - 28.0 * s).max(40.0));
             format!("< {inner} >")
@@ -382,30 +379,28 @@ pub fn draw_showroom_ui_with_art(
             hud.truncate_text(val, val_scale, max_val_w)
         };
         if sel {
-            hud.text_plain_ttf(&disp, tx, ry + 23.0 * s, val_scale, [0.06, 0.07, 0.09, 1.0]);
+            hud.text_plain_ttf(&disp, tx, ry + 23.0 * s, val_scale, [0.06, 0.04, 0.02, 1.0]);
             if let Some(cur) = art.and_then(|a| a.cursor_arrow) {
-                hud.sprite(cur.tex, px + pw - 32.0 * s, ry + 14.0 * s, 22.0 * s, 22.0 * s, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
+                hud.sprite(cur.tex, px + pw - 34.0 * s, ry + 14.0 * s, 22.0 * s, 22.0 * s, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
             }
         } else {
-            hud.text_shadow(&disp, tx, ry + 23.0 * s, val_scale, [0.88, 0.90, 0.93, 0.94]);
+            hud.text_shadow(&disp, tx, ry + 23.0 * s, val_scale, [0.90, 0.91, 0.94, 0.96]);
         }
     }
 
-    // Right compact vehicle spec card — matching frosted charcoal-silver glass.
+    // Right compact vehicle spec card — matching smoked charcoal-silver glass.
     let sw = if narrow { 244.0 * s } else { 272.0 * s };
     let sh = 204.0 * s;
     let sx = fw - sw - if narrow { 16.0 * s } else { 26.0 * s };
     let sy = 86.0 * s;
-    hud.rect(sx, sy, sw, sh, [0.08, 0.09, 0.11, 0.78]);
-    hud.rect_outline(sx, sy, sw, sh, 1.2, [0.76, 0.78, 0.82, 0.50]);
-    hud.rect(sx, sy, sw, 2.5 * s, [0.86, 0.88, 0.92, 0.78]);
+    draw_gt4_glass_panel(hud, sx, sy, sw, sh, s, None);
     let spec_hdr = if st.specs.from_db {
         tr(zh, "CATALOG SPECS", "原厂参数")
     } else {
         tr(zh, "EST. SPECS", "估算参数")
     };
-    hud.text_shadow(spec_hdr, sx + 14.0 * s, sy + 11.0 * s, 1.62 * s, [0.94, 0.95, 0.97, 1.0]);
-    hud.rect(sx + 14.0 * s, sy + 30.0 * s, sw - 28.0 * s, 1.0, [0.72, 0.74, 0.78, 0.45]);
+    hud.text_shadow(spec_hdr, sx + 14.0 * s, sy + 11.0 * s, 1.62 * s, [0.94, 0.86, 0.56, 1.0]);
+    hud.rect(sx + 14.0 * s, sy + 30.0 * s, sw - 28.0 * s, 1.0, [0.72, 0.74, 0.78, 0.42]);
 
     let eng_val = match st.engine_summary {
         Some(sum) if !sum.is_empty() => sum.to_string(),
@@ -427,9 +422,9 @@ pub fn draw_showroom_ui_with_art(
     ];
     for (i, (k, v)) in spec_rows.iter().enumerate() {
         let ry = sy + 42.0 * s + i as f32 * 22.0 * s;
-        hud.text_shadow(k, sx + 14.0 * s, ry, 1.4 * s, [0.60, 0.68, 0.78, 0.92]);
+        hud.text_shadow(k, sx + 14.0 * s, ry, 1.4 * s, [0.70, 0.72, 0.76, 0.94]);
         let fit = hud.truncate_text(v, 1.45 * s, sw - 102.0 * s);
-        hud.text_right(&fit, sx + sw - 14.0 * s, ry, 1.45 * s, [0.95, 0.97, 1.0, 1.0]);
+        hud.text_right(&fit, sx + sw - 14.0 * s, ry, 1.45 * s, [0.96, 0.97, 0.99, 1.0]);
     }
 
     // Compact 2D course contour preview directly beneath the spec card (all screen sizes).
@@ -1057,14 +1052,13 @@ pub fn draw_race_hud_ex(
         let rw = 138.0 * s;
         let rx = (fw - rw) * 0.5;
         let ry = 42.0 * s;
-        hud.rect(rx, ry, rw, 26.0 * s, [0.04, 0.06, 0.11, 0.80]);
-        hud.rect_outline(rx, ry, rw, 26.0 * s, 1.2, [0.36, 0.72, 1.0, 0.85]);
+        draw_gt4_dark_pill(hud, rx, ry, rw, 26.0 * s, Some([0.84, 0.86, 0.90, 0.80]));
         hud.text_center(
             tr(zh, "REAR VIEW", "后视"),
             fw * 0.5,
-            ry + 7.0 * s,
+            ry + 6.5 * s,
             1.4 * s,
-            [0.86, 0.94, 1.0, 0.96],
+            [0.94, 0.95, 0.98, 0.98],
         );
     }
 
@@ -1129,9 +1123,7 @@ pub fn draw_race_hud_ex(
             let ly = left_sub_y + 4.0 * s;
             let lw = 216.0 * s;
             let lh = 86.0 * s;
-            hud.rect(lx, ly, lw, lh, [0.03, 0.05, 0.10, 0.82]);
-            hud.rect(lx, ly, 4.0 * s, lh, [1.0, 0.84, 0.22, 0.96]);
-            hud.rect_outline(lx, ly, lw, lh, 1.1, [0.36, 0.54, 0.82, 0.72]);
+            draw_gt4_glass_panel(hud, lx, ly, lw, lh, s, Some([0.92, 0.74, 0.24, 0.95]));
             let (hdr, frac) = match cfg.rule {
                 opengt4_sim::race::LicenseRule::KnockDown { required } => {
                     let hits = race.slalom_cones.iter().filter(|c| c.knocked).count();
@@ -1254,14 +1246,13 @@ pub fn draw_race_hud_ex(
         } else {
             fh - 142.0 * s
         };
-        hud.rect(dx, dy, dw, dh, [0.02, 0.14, 0.24, 0.82 * a]);
-        hud.rect_outline(dx, dy, dw, dh, 1.3, [0.26, 0.88, 1.0, 0.96 * a]);
+        draw_gt4_dark_pill(hud, dx, dy, dw, dh, Some([0.92, 0.74, 0.28, 0.90 * a]));
         hud.text_center(
             tr(zh, ">> DRAFT <<", ">> 尾流加速 <<"),
             dx + dw * 0.5,
             dy + 6.0 * s,
             1.15 * s,
-            [0.62, 0.96, 1.0, a],
+            [0.98, 0.90, 0.62, a],
         );
     }
 
@@ -1441,21 +1432,34 @@ pub fn draw_race_hud_ex(
         }
     }
 
-    // Finish standings overlay (or GT4 License Test FAIL / MEDAL plate).
+    // Authentic GT4 Finish Standings & License Award / Disqualification Card.
     if race.phase == RacePhase::Finished {
-        hud.rect(0.0, 0.0, fw, fh, [0.02, 0.03, 0.06, 0.58]);
-        let mw = (560.0 * s).min(fw - 36.0 * s);
-        let mh = 150.0 * s + race.racers.len() as f32 * 34.0 * s;
+        hud.rect(0.0, 0.0, fw, fh, [0.01, 0.014, 0.02, 0.54]);
+        let mw = (540.0 * s).min(fw - 32.0 * s);
+        let hdr_h = 66.0 * s;
+        let row_h = 34.0 * s;
+        let foot_h = 48.0 * s;
+        let mh = hdr_h + 18.0 * s + race.racers.len() as f32 * row_h + foot_h;
         let mx = (fw - mw) * 0.5;
-        let my = (fh - mh) * 0.5;
+        let my = (fh - mh) * 0.48;
         let is_lic_fail = race.license_failed.is_some();
-        hud.rect(mx, my, mw, mh, [0.05, 0.08, 0.14, 0.94]);
-        let border_col = if is_lic_fail {
-            [0.98, 0.22, 0.20, 0.96]
+        let hdr_accent = if is_lic_fail {
+            [0.86, 0.18, 0.14, 0.96]
         } else {
-            [1.0, 0.84, 0.22, 0.95]
+            [0.88, 0.66, 0.18, 0.96]
         };
-        hud.rect_outline(mx, my, mw, mh, 2.0, border_col);
+        draw_gt4_glass_panel(hud, mx, my, mw, mh, s, Some(hdr_accent));
+
+        // Authentic PS2 GT4 top header banner inside card (warm amber-gold or crimson warning).
+        let ban_h = 34.0 * s;
+        hud.rect_vgrad(
+            mx + 1.0,
+            my + 1.0,
+            mw - 2.0,
+            ban_h,
+            hdr_accent,
+            [hdr_accent[0] * 0.68, hdr_accent[1] * 0.68, hdr_accent[2] * 0.68, 0.96],
+        );
         let headline = if is_lic_fail {
             tr(zh, "FAIL — DISQUALIFIED", "不合格 — 取消成绩").to_string()
         } else if race.mode == RaceMode::LicenseTest {
@@ -1471,16 +1475,16 @@ pub fn draw_race_hud_ex(
                 tr(zh, "FINISH!", "完赛!").to_string()
             }
         } else if zh {
-            format!("完赛 - 第 {} 名", p.rank)
+            format!("完赛成绩  ·  第 {} 名", p.rank)
         } else {
-            format!("FINISH - {}", ordinal(p.rank))
+            format!("RACE FINISH  ·  {}", ordinal(p.rank))
         };
-        let head_col = if is_lic_fail {
-            [1.0, 0.34, 0.28, 1.0]
+        if is_lic_fail {
+            hud.text_center(&headline, fw * 0.5, my + 7.5 * s, 2.05 * s, [1.0, 0.96, 0.94, 1.0]);
         } else {
-            [1.0, 0.90, 0.28, 1.0]
-        };
-        hud.text_center(&headline, fw * 0.5, my + 20.0 * s, 3.4 * s, head_col);
+            hud.text_center_plain_ttf(&headline, fw * 0.5, my + 7.5 * s, 2.05 * s, [0.06, 0.04, 0.02, 1.0]);
+        }
+
         if let Some(reason) = race.license_failed {
             let msg = if zh {
                 if reason.contains("WALL") {
@@ -1499,38 +1503,41 @@ pub fn draw_race_hud_ex(
             } else {
                 reason
             };
-            hud.text_center(msg, fw * 0.5, my + 52.0 * s, 1.48 * s, [1.0, 0.62, 0.56, 1.0]);
+            hud.text_center(msg, fw * 0.5, my + ban_h + 9.0 * s, 1.40 * s, [1.0, 0.58, 0.52, 1.0]);
         } else if race.new_record_this_race {
             hud.text_center(
                 tr(zh, "NEW COURSE RECORD!", "刷新赛道纪录!"),
                 fw * 0.5,
-                my + 52.0 * s,
-                1.55 * s,
-                [0.36, 0.98, 0.54, 1.0],
+                my + ban_h + 9.0 * s,
+                1.48 * s,
+                [0.42, 0.96, 0.58, 1.0],
             );
         } else if race.mode == RaceMode::ArcadeRace && p.rank == 1 {
             let pts = race.compute_aspec_points();
             hud.text_center(
-                &format!("+{pts} A-SPEC PTS"),
+                &format!("{}  ·  +{pts} A-SPEC PTS", race.course_name),
                 fw * 0.5,
-                my + 52.0 * s,
-                1.55 * s,
-                [0.48, 0.86, 1.0, 1.0],
+                my + ban_h + 9.0 * s,
+                1.38 * s,
+                [0.94, 0.84, 0.48, 1.0],
             );
+        } else {
+            let sub = hud.truncate_text(&race.course_name, 1.36 * s, mw - 36.0 * s);
+            hud.text_center(&sub, fw * 0.5, my + ban_h + 9.0 * s, 1.36 * s, [0.80, 0.82, 0.86, 0.94]);
         }
+
         let mut sorted: Vec<usize> = (0..race.racers.len()).collect();
         sorted.sort_by_key(|&i| race.racers[i].rank);
         for (row, idx) in sorted.into_iter().enumerate() {
             let r = &race.racers[idx];
-            let ry = my + 78.0 * s + row as f32 * 34.0 * s;
-            if r.is_player {
-                hud.rect(mx + 14.0 * s, ry - 4.0 * s, mw - 28.0 * s, 28.0 * s, [0.16, 0.44, 0.78, 0.65]);
-            }
-            let col = if r.is_player { [1.0, 1.0, 1.0, 1.0] } else { [0.80, 0.86, 0.92, 0.9] };
+            let ry = my + hdr_h + 6.0 * s + row as f32 * row_h;
+            let pill_x = mx + 18.0 * s;
+            let pill_w = mw - 36.0 * s;
+            let pill_h = row_h - 6.0 * s;
             let tag = if r.is_player { tr(zh, "YOU", "你") } else { "AI" };
             let rank_s = if zh { format!("{}.", r.rank) } else { ordinal(r.rank) };
             let left_raw = format!("{rank_s}  {} ({tag})", r.display_name);
-            let left = hud.truncate_text(&left_raw, 1.65 * s, mw - 165.0 * s);
+            let left = hud.truncate_text(&left_raw, 1.54 * s, pill_w - 148.0 * s);
             let right = if r.finished {
                 format_lap_time(r.finish_time)
             } else if zh {
@@ -1538,20 +1545,41 @@ pub fn draw_race_hud_ex(
             } else {
                 format!("LAP {}", r.lap)
             };
-            hud.text_shadow(&left, mx + 24.0 * s, ry + 2.0 * s, 1.65 * s, col);
-            hud.text_right(&right, mx + mw - 24.0 * s, ry + 2.0 * s, 1.65 * s, col);
+            if r.is_player {
+                draw_gt4_metallic_pill(hud, pill_x, ry, pill_w, pill_h, true);
+                hud.text_plain_ttf(&left, pill_x + 18.0 * s, ry + 5.5 * s, 1.54 * s, [0.06, 0.04, 0.02, 1.0]);
+                hud.text_right_plain_ttf(&right, pill_x + pill_w - 18.0 * s, ry + 5.5 * s, 1.54 * s, [0.10, 0.06, 0.02, 1.0]);
+            } else {
+                if row % 2 == 1 {
+                    hud.rect(pill_x + 6.0 * s, ry, pill_w - 12.0 * s, pill_h, [0.14, 0.145, 0.165, 0.56]);
+                }
+                hud.text_shadow(&left, pill_x + 18.0 * s, ry + 5.5 * s, 1.52 * s, [0.86, 0.88, 0.92, 0.94]);
+                hud.text_right(&right, pill_x + pill_w - 18.0 * s, ry + 5.5 * s, 1.52 * s, [0.80, 0.82, 0.88, 0.92]);
+            }
         }
-        hud.text_center(
-            tr(
-                zh,
-                "ENTER/A: RESTART   R/Y: REPLAY   ESC/B: SHOWROOM",
-                "A: 重赛   Y: 回放   B: 展厅",
-            ),
-            fw * 0.5,
-            my + mh - 36.0 * s,
-            1.55 * s,
-            [0.86, 0.92, 1.0, 0.95],
-        );
+
+        // Bottom 3 authentic PS2 GT4 metallic action pills (`Restart`, `Replay`, `Exit`).
+        let act_y = my + mh - foot_h + 10.0 * s;
+        let act_h = 26.0 * s;
+        let gap = 12.0 * s;
+        let act_w = ((mw - 48.0 * s - gap * 2.0) / 3.0).max(90.0 * s);
+        let acts = [
+            (tr(zh, "A: Restart", "A: 重新开始"), true),
+            (tr(zh, "Y: Replay", "Y: 观看回放"), false),
+            (tr(zh, "B: Showroom", "B: 返回展厅"), false),
+        ];
+        for (i, (lbl, hi)) in acts.iter().enumerate() {
+            let ax = mx + 24.0 * s + i as f32 * (act_w + gap);
+            draw_gt4_metallic_pill(hud, ax, act_y, act_w, act_h, *hi);
+            let fit = hud.truncate_text(lbl, 1.24 * s, act_w - 16.0 * s);
+            hud.text_center_plain_ttf(
+                &fit,
+                ax + act_w * 0.5,
+                act_y + 5.5 * s,
+                1.24 * s,
+                if *hi { [0.06, 0.04, 0.02, 1.0] } else { [0.08, 0.09, 0.11, 1.0] },
+            );
+        }
     }
 }
 
@@ -1754,7 +1782,7 @@ fn draw_minimap(
     }
 }
 
-/// Interactive GT4-style Pit Strategy Popup overlay (tire compound & fuel top-up selector).
+/// Interactive GT4 smoked-glass Pit Strategy Popup with champagne-gold/silver metallic pills.
 fn draw_pit_menu_overlay(
     hud: &mut Hud2D,
     fw: f32,
@@ -1763,28 +1791,27 @@ fn draw_pit_menu_overlay(
     race: &RaceSession,
     zh: bool,
 ) {
-    hud.rect(0.0, 0.0, fw, fh, [0.02, 0.04, 0.08, 0.56]);
-    let mw = (430.0 * s).min(fw - 28.0 * s);
-    let mh = 258.0 * s;
+    hud.rect(0.0, 0.0, fw, fh, [0.01, 0.014, 0.02, 0.48]);
+    let mw = (446.0 * s).min(fw - 28.0 * s);
+    let mh = 270.0 * s;
     let mx = (fw - mw) * 0.5;
-    let my = (fh - mh) * 0.5;
+    let my = (fh - mh) * 0.48;
 
-    hud.rect(mx, my, mw, mh, [0.04, 0.07, 0.14, 0.96]);
-    hud.rect(mx, my, mw, 4.0 * s, [0.18, 0.68, 1.0, 1.0]);
-    hud.rect_outline(mx, my, mw, mh, 1.6, [0.36, 0.66, 0.98, 0.88]);
+    draw_gt4_glass_panel(hud, mx, my, mw, mh, s, Some([0.88, 0.68, 0.22, 0.94]));
 
     let title = tr(zh, "PIT STRATEGY", "进站维修策略");
-    hud.text_shadow(title, mx + 18.0 * s, my + 14.0 * s, 2.05 * s, [1.0, 0.96, 0.84, 1.0]);
+    hud.text_shadow(title, mx + 20.0 * s, my + 14.0 * s, 1.95 * s, [0.96, 0.88, 0.58, 1.0]);
 
     let p = race.player();
     let avg_wear = p.state.tire_wear.iter().sum::<f32>() * 25.0;
     let cur_fuel = (p.state.fuel * 100.0).round() as u32;
     let status = if zh {
-        format!("当前胎耗 {:.0}%  |  油量 {}%", avg_wear, cur_fuel)
+        format!("当前胎耗 {:.0}%  ·  油量 {}%", avg_wear, cur_fuel)
     } else {
-        format!("TIRES {:.0}%  |  FUEL {}%", avg_wear, cur_fuel)
+        format!("TIRES {:.0}%  ·  FUEL {}%", avg_wear, cur_fuel)
     };
-    hud.text_right(&status, mx + mw - 18.0 * s, my + 18.0 * s, 1.24 * s, [0.76, 0.88, 1.0, 0.94]);
+    hud.text_right(&status, mx + mw - 20.0 * s, my + 18.0 * s, 1.24 * s, [0.80, 0.82, 0.86, 0.94]);
+    hud.rect(mx + 18.0 * s, my + 44.0 * s, mw - 36.0 * s, 1.0, [0.64, 0.66, 0.72, 0.36]);
 
     let sel_tire = TireCompound::from_index(race.pit_menu.tire_idx);
     let grip_ratio = (sel_tire.grip_mul(p.state.surface) / 1.48).clamp(0.25, 1.0);
@@ -1804,60 +1831,76 @@ fn draw_pit_menu_overlay(
     };
 
     let row_y0 = my + 56.0 * s;
-    let row_h = 54.0 * s;
+    let row_h = 58.0 * s;
     let row_gap = 10.0 * s;
 
-    // Row 0: Tire compound
     for row in 0..3usize {
         let ry = row_y0 + row as f32 * (row_h + row_gap);
-        let rh = if row == 2 { 40.0 * s } else { row_h };
+        let rh = if row == 2 { 36.0 * s } else { row_h };
         let sel = race.pit_menu.row == row;
-        let bg = if row == 2 {
-            if sel { [0.14, 0.56, 0.30, 0.96] } else { [0.08, 0.24, 0.16, 0.88] }
-        } else if sel {
-            [0.14, 0.34, 0.62, 0.95]
+        let rx = mx + 18.0 * s;
+        let rw = mw - 36.0 * s;
+        if row == 2 {
+            draw_gt4_metallic_pill(hud, rx + 12.0 * s, ry + 2.0 * s, rw - 24.0 * s, rh - 2.0 * s, sel);
+            let lbl = tr(zh, "CONFIRM PIT SERVICE  (2.4s)", "确认开始进站作业 (2.4秒)");
+            hud.text_center_plain_ttf(
+                lbl,
+                mx + mw * 0.5,
+                ry + 9.0 * s,
+                1.52 * s,
+                if sel { [0.06, 0.04, 0.02, 1.0] } else { [0.08, 0.09, 0.11, 1.0] },
+            );
+            continue;
+        }
+        if sel {
+            hud.rect_vgrad(rx, ry, rw, rh, [0.18, 0.15, 0.10, 0.92], [0.11, 0.09, 0.06, 0.94]);
+            hud.rect(rx, ry, 4.0 * s, rh, [0.92, 0.72, 0.28, 1.0]);
+            hud.rect_outline(rx, ry, rw, rh, 1.2, [0.92, 0.74, 0.34, 0.85]);
         } else {
-            [0.06, 0.10, 0.18, 0.86]
-        };
-        hud.rect(mx + 14.0 * s, ry, mw - 28.0 * s, rh, bg);
-        hud.rect_outline(
-            mx + 14.0 * s,
-            ry,
-            mw - 28.0 * s,
-            rh,
-            if sel { 2.0 } else { 1.1 },
-            if sel { [1.0, 0.90, 0.36, 1.0] } else { [0.28, 0.44, 0.68, 0.65] },
-        );
+            hud.rect(rx, ry, rw, rh, [0.10, 0.105, 0.12, 0.80]);
+            hud.rect_outline(rx, ry, rw, rh, 1.0, [0.54, 0.56, 0.62, 0.38]);
+        }
         match row {
             0 => {
-                hud.text_shadow(tr(zh, "TIRE COMPOUND", "更换轮胎配方"), mx + 24.0 * s, ry + 8.0 * s, 1.24 * s, [0.78, 0.88, 1.0, 0.94]);
+                hud.text_shadow(tr(zh, "TIRE COMPOUND", "更换轮胎配方"), rx + 12.0 * s, ry + 8.0 * s, 1.22 * s, [0.80, 0.82, 0.86, 0.94]);
                 let val = format!("< {} >", sel_tire.label(zh));
-                hud.text_right(&val, mx + mw - 24.0 * s, ry + 8.0 * s, 1.48 * s, [1.0, 0.96, 0.78, 1.0]);
-                // Grip & Durability mini-bars.
-                let bx = mx + 24.0 * s;
-                let bw = (mw - 68.0 * s) * 0.44;
-                let lbl_w = 46.0 * s;
-                hud.text_shadow(tr(zh, "GRIP", "抓地"), bx, ry + 32.0 * s, 1.05 * s, [0.76, 0.92, 0.82, 0.92]);
-                hud.rect(bx + lbl_w, ry + 34.0 * s, bw - lbl_w, 8.0 * s, [0.10, 0.14, 0.22, 0.92]);
-                hud.rect(bx + lbl_w, ry + 34.0 * s, (bw - lbl_w) * grip_ratio, 8.0 * s, [0.28, 0.92, 0.56, 0.96]);
+                let pw_v = (hud.text_width(&val, 1.32 * s) + 22.0 * s).clamp(112.0 * s, rw * 0.52);
+                draw_gt4_metallic_pill(hud, rx + rw - pw_v - 10.0 * s, ry + 5.0 * s, pw_v, 22.0 * s, sel);
+                hud.text_center_plain_ttf(
+                    &hud.truncate_text(&val, 1.30 * s, pw_v - 12.0 * s),
+                    rx + rw - pw_v * 0.5 - 10.0 * s,
+                    ry + 8.5 * s,
+                    1.30 * s,
+                    if sel { [0.06, 0.04, 0.02, 1.0] } else { [0.08, 0.09, 0.11, 1.0] },
+                );
+                let bx = rx + 12.0 * s;
+                let bw = (rw - 36.0 * s) * 0.46;
+                let lbl_w = 44.0 * s;
+                hud.text_shadow(tr(zh, "GRIP", "抓地"), bx, ry + 35.0 * s, 1.04 * s, [0.78, 0.86, 0.80, 0.92]);
+                hud.rect(bx + lbl_w, ry + 37.0 * s, bw - lbl_w, 7.0 * s, [0.06, 0.07, 0.08, 0.92]);
+                hud.rect(bx + lbl_w, ry + 37.0 * s, (bw - lbl_w) * grip_ratio, 7.0 * s, [0.34, 0.88, 0.52, 0.96]);
                 let dx = bx + bw + 14.0 * s;
-                hud.text_shadow(tr(zh, "LIFE", "耐久"), dx, ry + 32.0 * s, 1.05 * s, [0.80, 0.88, 1.0, 0.92]);
-                hud.rect(dx + lbl_w, ry + 34.0 * s, bw - lbl_w, 8.0 * s, [0.10, 0.14, 0.22, 0.92]);
-                hud.rect(dx + lbl_w, ry + 34.0 * s, (bw - lbl_w) * dur_ratio, 8.0 * s, [0.26, 0.72, 1.0, 0.96]);
-            }
-            1 => {
-                hud.text_shadow(tr(zh, "FUEL TOP-UP", "进站加油量"), mx + 24.0 * s, ry + 8.0 * s, 1.24 * s, [0.78, 0.88, 1.0, 0.94]);
-                let val = format!("< {fuel_label} >");
-                hud.text_right(&val, mx + mw - 24.0 * s, ry + 8.0 * s, 1.42 * s, [1.0, 0.88, 0.34, 1.0]);
-                let fx = mx + 24.0 * s;
-                let fw_bar = mw - 48.0 * s;
-                hud.rect(fx, ry + 34.0 * s, fw_bar, 9.0 * s, [0.10, 0.14, 0.22, 0.92]);
-                hud.rect(fx, ry + 34.0 * s, fw_bar * target_fuel, 9.0 * s, [1.0, 0.76, 0.20, 0.95]);
-                hud.rect(fx, ry + 34.0 * s, fw_bar * p.state.fuel.clamp(0.0, 1.0), 9.0 * s, [0.34, 0.84, 0.98, 0.95]);
+                hud.text_shadow(tr(zh, "LIFE", "耐久"), dx, ry + 35.0 * s, 1.04 * s, [0.82, 0.84, 0.88, 0.92]);
+                hud.rect(dx + lbl_w, ry + 37.0 * s, bw - lbl_w, 7.0 * s, [0.06, 0.07, 0.08, 0.92]);
+                hud.rect(dx + lbl_w, ry + 37.0 * s, (bw - lbl_w) * dur_ratio, 7.0 * s, [0.88, 0.72, 0.30, 0.96]);
             }
             _ => {
-                let lbl = tr(zh, "CONFIRM PIT SERVICE  (2.4s)", "确认开始进站作业 (2.4秒)");
-                hud.text_center(lbl, mx + mw * 0.5, ry + 11.0 * s, 1.52 * s, [1.0, 1.0, 1.0, 1.0]);
+                hud.text_shadow(tr(zh, "FUEL TOP-UP", "进站加油量"), rx + 12.0 * s, ry + 8.0 * s, 1.22 * s, [0.80, 0.82, 0.86, 0.94]);
+                let val = format!("< {fuel_label} >");
+                let pw_v = (hud.text_width(&val, 1.26 * s) + 22.0 * s).clamp(124.0 * s, rw * 0.56);
+                draw_gt4_metallic_pill(hud, rx + rw - pw_v - 10.0 * s, ry + 5.0 * s, pw_v, 22.0 * s, sel);
+                hud.text_center_plain_ttf(
+                    &hud.truncate_text(&val, 1.24 * s, pw_v - 12.0 * s),
+                    rx + rw - pw_v * 0.5 - 10.0 * s,
+                    ry + 8.5 * s,
+                    1.24 * s,
+                    if sel { [0.06, 0.04, 0.02, 1.0] } else { [0.08, 0.09, 0.11, 1.0] },
+                );
+                let fx = rx + 12.0 * s;
+                let fw_bar = rw - 24.0 * s;
+                hud.rect(fx, ry + 36.0 * s, fw_bar, 8.0 * s, [0.06, 0.07, 0.08, 0.92]);
+                hud.rect(fx, ry + 36.0 * s, fw_bar * target_fuel, 8.0 * s, [0.92, 0.72, 0.24, 0.95]);
+                hud.rect(fx, ry + 36.0 * s, fw_bar * p.state.fuel.clamp(0.0, 1.0), 8.0 * s, [0.80, 0.84, 0.90, 0.95]);
             }
         }
     }
@@ -1868,15 +1911,15 @@ fn draw_pit_menu_overlay(
         "上下: 切换   左右: 调整   A/回车: 确认   B/ESC: 取消",
     );
     hud.text_center(
-        &hud.truncate_text(hint, 1.06 * s, mw - 18.0 * s),
+        &hud.truncate_text(hint, 1.08 * s, mw - 24.0 * s),
         mx + mw * 0.5,
         my + mh - 20.0 * s,
-        1.06 * s,
-        [0.74, 0.84, 0.96, 0.90],
+        1.08 * s,
+        [0.72, 0.74, 0.78, 0.90],
     );
 }
 
-/// Minimal broadcast-style replay playback transport overlay with authentic disc watermarks.
+/// Minimal broadcast-style GT4 replay playback transport overlay with smoked-glass chrome.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_replay_hud(
     hud: &mut Hud2D,
@@ -1907,18 +1950,17 @@ pub fn draw_replay_hud(
             1.22 * s,
             fw * 0.56,
         );
-        hud.text_shadow(&sub, 18.0 * ui_s, 42.0 * ui_s, 1.22 * s, [0.92, 0.95, 1.0, 0.94]);
+        hud.text_shadow(&sub, 18.0 * ui_s, 42.0 * ui_s, 1.22 * s, [0.92, 0.94, 0.96, 0.94]);
     } else {
-        hud.rect(20.0 * s, 18.0 * s, 290.0 * s, 54.0 * s, [0.04, 0.06, 0.11, 0.78]);
-        hud.rect(20.0 * s, 18.0 * s, 5.0 * s, 54.0 * s, [0.96, 0.24, 0.22, 0.96]);
-        let tag = format!("{}  |  {cam_label}", tr(zh, "REPLAY", "回放"));
-        hud.text_shadow(&tag, 34.0 * s, 25.0 * s, 1.55 * s, [1.0, 0.88, 0.34, 1.0]);
+        draw_gt4_glass_panel(hud, 20.0 * s, 18.0 * s, 296.0 * s, 54.0 * s, s, Some([0.92, 0.24, 0.20, 0.96]));
+        let tag = format!("{}  ·  {cam_label}", tr(zh, "REPLAY", "回放"));
+        hud.text_shadow(&tag, 34.0 * s, 25.0 * s, 1.52 * s, [0.96, 0.84, 0.44, 1.0]);
         let sub = hud.truncate_text(
             &format!("[{}/{}] {} — {}", car_idx + 1, car_count.max(1), car_name, course_name),
-            1.3 * s,
-            266.0 * s,
+            1.28 * s,
+            268.0 * s,
         );
-        hud.text_shadow(&sub, 34.0 * s, 48.0 * s, 1.3 * s, [0.88, 0.92, 0.98, 0.95]);
+        hud.text_shadow(&sub, 34.0 * s, 48.0 * s, 1.28 * s, [0.88, 0.90, 0.94, 0.95]);
     }
     if let Some(lg) = art.and_then(|a| a.logo_mini) {
         let lw = lg.w as f32 * 0.62 * ui_s;
@@ -1927,42 +1969,53 @@ pub fn draw_replay_hud(
     }
 
     if let Some(msg) = status {
-        hud.text_center(msg, fw * 0.5, 28.0 * s, 1.6 * s, [0.38, 0.96, 0.58, 1.0]);
+        let tw = (hud.text_width(msg, 1.48 * s) + 28.0 * s).clamp(140.0 * s, fw * 0.6);
+        draw_gt4_dark_pill(hud, (fw - tw) * 0.5, 22.0 * s, tw, 26.0 * s, Some([0.38, 0.90, 0.56, 0.90]));
+        hud.text_center(msg, fw * 0.5, 28.0 * s, 1.48 * s, [0.46, 0.96, 0.62, 1.0]);
     }
 
     let bw = (fw - 44.0 * s).max(200.0);
-    let bh = 58.0 * s;
+    let bh = 62.0 * s;
     let bx = 22.0 * s;
-    let by = fh - bh - 16.0 * s;
-    hud.rect(bx, by, bw, bh, [0.04, 0.06, 0.11, 0.82]);
-    hud.rect_outline(bx, by, bw, bh, 1.2, [0.24, 0.56, 0.92, 0.70]);
+    let by = fh - bh - 14.0 * s;
+    draw_gt4_glass_panel(hud, bx, by, bw, bh, s, None);
 
     let state_s = if paused { tr(zh, "PAUSED", "暂停") } else { tr(zh, "PLAY", "播放") };
-    let spd_s = format!("{speed:.2}x");
+    let pill_txt = format!("{state_s}  {speed:.2}x");
+    let pill_w = (hud.text_width(&pill_txt, 1.28 * s) + 22.0 * s).clamp(88.0 * s, 148.0 * s);
+    draw_gt4_metallic_pill(hud, bx + 12.0 * s, by + 7.0 * s, pill_w, 20.0 * s, !paused);
+    hud.text_center_plain_ttf(
+        &pill_txt,
+        bx + 12.0 * s + pill_w * 0.5,
+        by + 10.5 * s,
+        1.24 * s,
+        if !paused { [0.06, 0.04, 0.02, 1.0] } else { [0.08, 0.09, 0.11, 1.0] },
+    );
+
     let time_s = format!("{} / {}", format_lap_time(cursor_t), format_lap_time(duration));
-    hud.text_shadow(&format!("{state_s}  {spd_s}"), bx + 14.0 * s, by + 10.0 * s, 1.5 * s, [1.0, 1.0, 1.0, 1.0]);
-    hud.text_right(&time_s, bx + bw - 14.0 * s, by + 10.0 * s, 1.45 * s, [0.82, 0.90, 0.98, 0.95]);
+    hud.text_right(&time_s, bx + bw - 14.0 * s, by + 10.0 * s, 1.42 * s, [0.92, 0.93, 0.96, 0.96]);
 
     let px = bx + 14.0 * s;
-    let py = by + 32.0 * s;
+    let py = by + 34.0 * s;
     let pw = bw - 28.0 * s;
     let frac = if duration > 0.01 { (cursor_t / duration).clamp(0.0, 1.0) } else { 0.0 };
-    hud.rect(px, py, pw, 6.0 * s, [0.16, 0.22, 0.30, 0.92]);
-    hud.rect(px, py, pw * frac, 6.0 * s, [0.24, 0.74, 1.0, 0.98]);
+    hud.rect(px, py, pw, 5.5 * s, [0.18, 0.19, 0.22, 0.94]);
+    hud.rect(px, py, pw * frac, 5.5 * s, [0.90, 0.70, 0.28, 0.98]);
+    hud.circle(px + pw * frac, py + 2.75 * s, 4.5 * s, 12, [0.98, 0.92, 0.72, 1.0]);
 
     let hint = hud.truncate_text(
         tr(
             zh,
-            "A: PLAY/PAUSE  L/R: SPEED(SCRUB IF PAUSED)  L1/R1: LAP  U/D: CAR  Y: CAM  F: SAVE  H: HUD  B: EXIT",
+            "A: PLAY/PAUSE  L/R: SPEED  L1/R1: LAP  U/D: CAR  Y: CAM  F: SAVE  H: HUD  B: EXIT",
             "A: 播放/暂停  左右: 倍速(暂停时拖动)  L1/R1: 跳圈  上下: 切车  Y: 视角  B: 退出",
         ),
-        1.12 * s,
+        1.10 * s,
         pw,
     );
-    hud.text_center(&hint, fw * 0.5, by + 42.0 * s, 1.15 * s, [0.76, 0.84, 0.92, 0.88]);
+    hud.text_center(&hint, fw * 0.5, by + 44.0 * s, 1.10 * s, [0.74, 0.76, 0.80, 0.90]);
 }
 
-/// Compact B-Spec race director command bar (pace 1..=5, overtake toggle, 1x..3x speed).
+/// Authentic GT4 B-Spec race director command bar (5 metallic pace pills, overtake & speed badges).
 pub fn draw_bspec_hud(
     hud: &mut Hud2D,
     w: i32,
@@ -1975,35 +2028,61 @@ pub fn draw_bspec_hud(
     let fw = w as f32;
     let fh = h as f32;
     let s = (fh / 720.0).clamp(0.60, 1.5);
-    let bw = (380.0 * s).min(fw - 28.0 * s);
-    let bh = 50.0 * s;
+    let bw = (448.0 * s).min(fw - 24.0 * s);
+    let bh = 58.0 * s;
     let bx = (fw - bw) * 0.5;
-    let by = fh - bh - 126.0 * s;
-    hud.rect(bx, by, bw, bh, [0.04, 0.08, 0.16, 0.86]);
-    hud.rect_outline(bx, by, bw, bh, 1.4, [0.98, 0.78, 0.24, 0.90]);
-    hud.rect(bx, by, 5.0 * s, bh, [0.98, 0.72, 0.18, 1.0]);
-    let pace_lbl = match (pace.clamp(1, 5), zh) {
-        (1, false) => "1 SLOW",
-        (1, true) => "1 慢速",
-        (2, false) => "2 CRUISE",
-        (2, true) => "2 巡航",
-        (3, false) => "3 STEADY",
-        (3, true) => "3 稳定",
-        (4, false) => "4 FAST",
-        (4, true) => "4 提速",
-        (_, false) => "5 PUSH",
-        (_, true) => "5 全力",
-    };
-    let ot_lbl = if overtake { tr(zh, "OVERTAKE: ON", "超车: 开") } else { tr(zh, "OVERTAKE: OFF", "超车: 关") };
-    hud.text_shadow("B-SPEC", bx + 14.0 * s, by + 9.0 * s, 1.55 * s, [0.98, 0.82, 0.34, 1.0]);
-    hud.text_center(&format!("{pace_lbl}   |   {ot_lbl}"), bx + bw * 0.52, by + 9.0 * s, 1.4 * s, if overtake { [0.42, 0.96, 0.58, 1.0] } else { [0.92, 0.96, 1.0, 1.0] });
-    hud.text_right(&format!("{sim_speed}x"), bx + bw - 14.0 * s, by + 9.0 * s, 1.55 * s, [0.42, 0.84, 1.0, 1.0]);
+    let by = 78.0 * s;
+    draw_gt4_glass_panel(hud, bx, by, bw, bh, s, Some([0.90, 0.70, 0.24, 0.95]));
+
+    hud.text_shadow("B-SPEC", bx + 14.0 * s, by + 11.0 * s, 1.48 * s, [0.96, 0.84, 0.44, 1.0]);
+
+    // 5 metallic pace capsule pills (1..5), active pace lit in champagne-gold.
+    let active_pace = pace.clamp(1, 5);
+    let p_x0 = bx + 84.0 * s;
+    let p_w = 24.0 * s;
+    let p_h = 20.0 * s;
+    let p_gap = 4.0 * s;
+    for lvl in 1..=5u8 {
+        let px = p_x0 + (lvl - 1) as f32 * (p_w + p_gap);
+        let is_act = lvl == active_pace;
+        if is_act {
+            draw_gt4_metallic_pill(hud, px, by + 8.0 * s, p_w, p_h, true);
+            hud.text_center_plain_ttf(&lvl.to_string(), px + p_w * 0.5, by + 11.5 * s, 1.18 * s, [0.06, 0.04, 0.02, 1.0]);
+        } else {
+            draw_gt4_dark_pill(hud, px, by + 8.0 * s, p_w, p_h, None);
+            hud.text_center(&lvl.to_string(), px + p_w * 0.5, by + 11.5 * s, 1.18 * s, [0.76, 0.78, 0.82, 0.90]);
+        }
+    }
+
+    let ot_lbl = if overtake { tr(zh, "OVERTAKE", "超车: 开") } else { tr(zh, "HOLD", "超车: 关") };
+    let ot_x = p_x0 + 5.0 * (p_w + p_gap) + 8.0 * s;
+    let ot_w = 108.0 * s;
+    draw_gt4_metallic_pill(hud, ot_x, by + 8.0 * s, ot_w, p_h, overtake);
+    hud.text_center_plain_ttf(
+        &hud.truncate_text(ot_lbl, 1.10 * s, ot_w - 14.0 * s),
+        ot_x + ot_w * 0.5,
+        by + 11.5 * s,
+        1.10 * s,
+        if overtake { [0.06, 0.04, 0.02, 1.0] } else { [0.10, 0.11, 0.13, 1.0] },
+    );
+
+    let spd_w = 42.0 * s;
+    let spd_x = bx + bw - spd_w - 12.0 * s;
+    draw_gt4_metallic_pill(hud, spd_x, by + 8.0 * s, spd_w, p_h, sim_speed > 1);
+    hud.text_center_plain_ttf(
+        &format!("{sim_speed}x"),
+        spd_x + spd_w * 0.5,
+        by + 11.5 * s,
+        1.18 * s,
+        [0.06, 0.04, 0.02, 1.0],
+    );
+
     let hint = hud.truncate_text(
-        tr(zh, "L/R: PACE  ENTER/A: OVERTAKE  C/Y: CAM  R1/TAB: SPEED", "左右: 节奏  A: 超车  Y: 视角  R1: 倍速"),
-        1.12 * s,
+        tr(zh, "L/R: PACE  A: OVERTAKE  Y: CAM  R1: SPEED", "左右: 节奏  A: 超车  Y: 视角  R1: 倍速"),
+        1.08 * s,
         bw - 24.0 * s,
     );
-    hud.text_center(&hint, bx + bw * 0.5, by + 34.0 * s, 1.12 * s, [0.76, 0.84, 0.92, 0.90]);
+    hud.text_center(&hint, bx + bw * 0.5, by + 37.0 * s, 1.08 * s, [0.74, 0.76, 0.80, 0.90]);
 }
 
 // ---------------------------------------------------------------------------
@@ -2463,15 +2542,14 @@ pub fn draw_title_screen(hud: &mut Hud2D, w: i32, h: i32, art: &UiArt, st: &Titl
     );
 
     if st.options_open {
-        // Frosted charcoal-silver GT4 Options modal (matching disc `OptionPopup`).
-        let pw = (360.0 * ui_s).min(fw - 36.0 * ui_s);
-        let ph = 152.0 * ui_s;
+        // Smoked-black GT4 Options modal with champagne-gold active metallic pill (matches Pause Options).
+        let pw = (376.0 * ui_s).min(fw - 36.0 * ui_s);
+        let ph = 160.0 * ui_s;
         let px = (fw - pw) * 0.5;
         let py = cred_y - ph - 14.0 * ui_s;
-        hud.rect(px, py, pw, ph, [0.09, 0.10, 0.12, 0.94]);
-        hud.rect_outline(px, py, pw, ph, 1.2 * ui_s, [0.80, 0.82, 0.86, 0.72]);
-        hud.rect(px, py, pw, 2.5 * ui_s, [0.92, 0.93, 0.95, 0.90]);
-        hud.text_center(tr(zh, "OPTIONS", "系统选项"), fw * 0.5, py + 10.0 * ui_s, 1.45 * ui_s, [0.96, 0.97, 0.99, 1.0]);
+        draw_gt4_glass_panel(hud, px, py, pw, ph, ui_s, None);
+        hud.text_center(tr(zh, "OPTIONS", "系统选项"), fw * 0.5, py + 10.0 * ui_s, 1.42 * ui_s, [0.94, 0.95, 0.97, 1.0]);
+        hud.rect(px + 18.0 * ui_s, py + 31.0 * ui_s, pw - 36.0 * ui_s, 1.0, [0.64, 0.66, 0.72, 0.35]);
         let rows = [
             (tr(zh, "LANGUAGE", "界面语言"), if zh { "中文" } else { "ENGLISH" }),
             (tr(zh, "TRANSMISSION", "默认变速箱"), if st.auto_tx { tr(zh, "AUTOMATIC (AT)", "自动挡 (AT)") } else { tr(zh, "MANUAL (MT)", "手动挡 (MT)") }),
@@ -2479,18 +2557,24 @@ pub fn draw_title_screen(hud: &mut Hud2D, w: i32, h: i32, art: &UiArt, st: &Titl
             (tr(zh, "BACK", "返回主标题"), ""),
         ];
         for (i, (lbl, val)) in rows.iter().enumerate() {
-            let ry = py + 38.0 * ui_s + i as f32 * 26.0 * ui_s;
+            let ry = py + 39.0 * ui_s + i as f32 * 28.0 * ui_s;
             let sel = i == st.options_sel;
+            let pill_x = px + 16.0 * ui_s;
+            let pill_w = pw - 32.0 * ui_s;
+            let pill_h = 23.0 * ui_s;
             if sel {
-                hud.rect(px + 14.0 * ui_s, ry - 3.0 * ui_s, pw - 28.0 * ui_s, 23.0 * ui_s, [0.92, 0.93, 0.95, 0.95]);
-                hud.text_plain_ttf(lbl, px + 24.0 * ui_s, ry + 2.0 * ui_s, 1.15 * ui_s, [0.08, 0.09, 0.11, 1.0]);
+                draw_gt4_metallic_pill(hud, pill_x, ry, pill_w, pill_h, true);
+                hud.text_plain_ttf(lbl, pill_x + 14.0 * ui_s, ry + 4.5 * ui_s, 1.12 * ui_s, [0.06, 0.04, 0.02, 1.0]);
                 if !val.is_empty() {
-                    hud.text_right_plain_ttf(val, px + pw - 24.0 * ui_s, ry + 2.0 * ui_s, 1.15 * ui_s, [0.68, 0.42, 0.04, 1.0]);
+                    hud.text_right_plain_ttf(val, pill_x + pill_w - 14.0 * ui_s, ry + 4.5 * ui_s, 1.12 * ui_s, [0.14, 0.08, 0.02, 1.0]);
                 }
             } else {
-                hud.text_shadow(lbl, px + 24.0 * ui_s, ry + 2.0 * ui_s, 1.15 * ui_s, [0.88, 0.90, 0.93, 0.96]);
+                if i % 2 == 1 {
+                    hud.rect(pill_x + 6.0 * ui_s, ry, pill_w - 12.0 * ui_s, pill_h, [0.14, 0.145, 0.165, 0.40]);
+                }
+                hud.text_shadow(lbl, pill_x + 14.0 * ui_s, ry + 4.5 * ui_s, 1.12 * ui_s, [0.88, 0.90, 0.94, 0.96]);
                 if !val.is_empty() {
-                    hud.text_right(val, px + pw - 24.0 * ui_s, ry + 2.0 * ui_s, 1.15 * ui_s, [0.92, 0.78, 0.34, 0.96]);
+                    hud.text_right(val, pill_x + pill_w - 14.0 * ui_s, ry + 4.5 * ui_s, 1.12 * ui_s, [0.92, 0.78, 0.36, 0.96]);
                 }
             }
         }
@@ -2534,14 +2618,11 @@ pub fn draw_title_screen(hud: &mut Hud2D, w: i32, h: i32, art: &UiArt, st: &Titl
     hud.text_right(prev_lbl, box_x - 16.0 * ui_s, mid_y - 7.0 * ui_s, 1.05 * ui_s, [0.76, 0.78, 0.82, 0.52]);
     hud.text(next_lbl, box_x + box_w + 16.0 * ui_s, mid_y - 7.0 * ui_s, 1.05 * ui_s, [0.76, 0.78, 0.82, 0.52]);
 
-    hud.rect(box_x + 2.0 * ui_s, pill_y + 3.0 * ui_s, box_w, pill_h, [0.0, 0.0, 0.0, 0.45]);
-    hud.rect(box_x, pill_y, box_w, pill_h, [0.94, 0.95, 0.96, 0.96]);
-    hud.rect(box_x, pill_y, 5.0 * ui_s, pill_h * 0.5, [0.16, 0.34, 0.78, 1.0]);
-    hud.rect(box_x, pill_y + pill_h * 0.5, 5.0 * ui_s, pill_h * 0.5, [0.84, 0.16, 0.14, 1.0]);
-    hud.rect_outline(box_x, pill_y, box_w, pill_h, 1.0 * ui_s, [1.0, 1.0, 1.0, 0.95]);
+    // Active champagne-gold metallic capsule matching GT4's unified menu language.
+    draw_gt4_metallic_pill(hud, box_x, pill_y, box_w, pill_h, true);
 
     let active_lbl = tr(zh, items[sel].0, items[sel].1);
-    hud.text_center_plain_ttf(active_lbl, fw * 0.5, pill_y + 7.0 * ui_s, 1.65 * ui_s, [0.08, 0.09, 0.11, 1.0]);
+    hud.text_center_plain_ttf(active_lbl, fw * 0.5, pill_y + 7.5 * ui_s, 1.62 * ui_s, [0.06, 0.04, 0.02, 1.0]);
 
     // Real PS2 yellow 3D arrow cursor (`cursor.png`) pointing cleanly onto the active pill!
     let mut cur = Ps2Cursor::default();
@@ -2591,14 +2672,12 @@ pub fn draw_prize_reveal_screen(hud: &mut Hud2D, w: i32, h: i32, art: &UiArt, st
     let ev_fit = hud.truncate_text(st.event_name, 1.32 * s, fw - 48.0 * s);
     hud.text_center(&ev_fit, fw * 0.5, 58.0 * s, 1.32 * s, [0.88, 0.90, 0.94, 0.94]);
 
-    // Frosted silver-charcoal nameplate (matching GT4 GetCarRoot aesthetic).
+    // Smoked-black glass nameplate with champagne-gold top bar (matching GT4 GetCarRoot aesthetic).
     let card_w = (520.0 * s).min(fw - 32.0 * s);
     let card_h = 84.0 * s;
     let card_x = (fw - card_w) * 0.5;
     let card_y = fh - card_h - 46.0 * ui_s;
-    hud.rect(card_x, card_y, card_w, card_h, [0.08, 0.09, 0.11, 0.88]);
-    hud.rect(card_x, card_y, card_w, 2.5 * s, [0.92, 0.74, 0.22, 1.0]);
-    hud.rect_outline(card_x, card_y, card_w, card_h, 1.2, [0.82, 0.84, 0.88, 0.70]);
+    draw_gt4_glass_panel(hud, card_x, card_y, card_w, card_h, s, Some([0.92, 0.74, 0.24, 1.0]));
 
     let name_fit = hud.truncate_text(st.car_name, 2.15 * s, card_w - 28.0 * s);
     hud.text_center(&name_fit, fw * 0.5, card_y + 13.0 * s, 2.15 * s, [1.0, 1.0, 1.0, 1.0]);
@@ -2629,7 +2708,7 @@ pub fn draw_prize_reveal_screen(hud: &mut Hud2D, w: i32, h: i32, art: &UiArt, st
 /// Draw an authentic PS2 GT4 seamless rounded-cap metallic pill button:
 /// - `selected = true`: glossy champagne-gold pill (`#E6B658` -> `#9A661A`)
 /// - `selected = false`: brushed silver-grey pill (`#B8BDC4` -> `#7A8088`)
-fn draw_gt4_metallic_pill(hud: &mut Hud2D, x: f32, y: f32, w: f32, h: f32, selected: bool) {
+pub(crate) fn draw_gt4_metallic_pill(hud: &mut Hud2D, x: f32, y: f32, w: f32, h: f32, selected: bool) {
     let r = (h * 0.5).max(2.0);
     let cy = y + r;
     let body_x = x + r;
@@ -2660,10 +2739,10 @@ fn draw_gt4_metallic_pill(hud: &mut Hud2D, x: f32, y: f32, w: f32, h: f32, selec
     hud.circle(x + w - r, cy, r + 0.9, 16, rim);
     hud.rect(body_x, y - 0.9, body_w, h + 1.8, rim);
 
-    // Seamless vertical-gradient capsule body (horizontal slices follow the exact circular end
-    // profile so the metallic shading flows continuously across both rounded caps with zero seam).
+    // Seamless vertical-gradient capsule body (high-density slices follow the exact circular end
+    // profile so metallic shading flows smoothly across tall & short pills with zero stair-stepping).
     let ir = (r - 0.8).max(1.5);
-    let slices = 10usize;
+    let slices = ((ir * 1.45).ceil() as usize).clamp(14, 30);
     let lerp4 = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] {
         [
             a[0] + (b[0] - a[0]) * t,
@@ -2697,4 +2776,80 @@ fn draw_gt4_metallic_pill(hud: &mut Hud2D, x: f32, y: f32, w: f32, h: f32, selec
         gloss,
         [gloss[0], gloss[1], gloss[2], 0.0],
     );
+}
+
+/// Dark anodized titanium rounded pill for subtle HUD callouts, inactive pace buttons & toasts.
+pub(crate) fn draw_gt4_dark_pill(
+    hud: &mut Hud2D,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    accent: Option<[f32; 4]>,
+) {
+    let r = (h * 0.5).max(2.0);
+    let cy = y + r;
+    let body_x = x + r;
+    let body_w = (w - h).max(0.0);
+    let rim = accent.unwrap_or([0.52, 0.55, 0.60, 0.62]);
+
+    hud.circle(x + r, cy + 1.2, r + 0.9, 14, [0.0, 0.0, 0.0, 0.32]);
+    hud.circle(x + w - r, cy + 1.2, r + 0.9, 14, [0.0, 0.0, 0.0, 0.32]);
+    hud.rect(body_x, y + 0.4, body_w, h + 1.6, [0.0, 0.0, 0.0, 0.32]);
+
+    hud.circle(x + r, cy, r + 0.8, 14, rim);
+    hud.circle(x + w - r, cy, r + 0.8, 14, rim);
+    hud.rect(body_x, y - 0.8, body_w, h + 1.6, rim);
+
+    let ir = (r - 0.9).max(1.2);
+    let slices = ((ir * 1.25).ceil() as usize).clamp(10, 22);
+    let top = [0.16, 0.17, 0.20, 0.92];
+    let bot = [0.06, 0.065, 0.08, 0.94];
+    for i in 0..slices {
+        let f0 = i as f32 / slices as f32;
+        let f1 = (i + 1) as f32 / slices as f32;
+        let fm = (f0 + f1) * 0.5;
+        let dy_norm = (fm * 2.0 - 1.0).clamp(-1.0, 1.0);
+        let cap_x = (1.0 - dy_norm * dy_norm).max(0.0).sqrt() * ir;
+        let sy0 = cy - ir + f0 * (2.0 * ir);
+        let sh = (f1 - f0) * (2.0 * ir) + 0.35;
+        let c0 = [
+            top[0] + (bot[0] - top[0]) * f0,
+            top[1] + (bot[1] - top[1]) * f0,
+            top[2] + (bot[2] - top[2]) * f0,
+            top[3] + (bot[3] - top[3]) * f0,
+        ];
+        let c1 = [
+            top[0] + (bot[0] - top[0]) * f1,
+            top[1] + (bot[1] - top[1]) * f1,
+            top[2] + (bot[2] - top[2]) * f1,
+            top[3] + (bot[3] - top[3]) * f1,
+        ];
+        hud.rect_vgrad(body_x - cap_x, sy0, body_w + cap_x * 2.0, sh, c0, c1);
+    }
+}
+
+/// Authentic PS2 GT4 smoked-black vertical-gradient translucent glass card with soft drop shadow
+/// and brushed-silver (or custom accent) hairline bevel.
+pub(crate) fn draw_gt4_glass_panel(
+    hud: &mut Hud2D,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+    accent: Option<[f32; 4]>,
+) {
+    hud.rect(x + 2.5 * s, y + 4.0 * s, w, h, [0.0, 0.0, 0.0, 0.34]);
+    hud.rect_vgrad(
+        x,
+        y,
+        w,
+        h,
+        [0.075, 0.08, 0.092, 0.88],
+        [0.03, 0.032, 0.04, 0.92],
+    );
+    let top_bar = accent.unwrap_or([0.82, 0.84, 0.88, 0.72]);
+    hud.rect(x, y, w, (2.2 * s).max(1.5), top_bar);
+    hud.rect_outline(x, y, w, h, 1.0, [0.62, 0.64, 0.70, 0.42]);
 }

@@ -2962,7 +2962,7 @@ fn compute_ai_input(
     // Dense kinematic hairpin braking scan across 6..210 m ahead matched to physics grip & slope.
     let cond_grip = runway.condition.grip_multiplier();
     let grip = (r.specs.grip_scale * cond_grip).clamp(0.55, 1.45);
-    let a_lat_max = 6.0 * grip * (0.76 + 0.24 * eff_skill);
+    let a_lat_max = 5.55 * grip * (0.76 + 0.24 * eff_skill);
     let base_brake = (6.3 * grip * (0.78 + 0.22 * eff_skill)).clamp(4.2, 9.6);
     let mut v_target = 112.0 * eff_skill;
     let mut near_curv = 0.0f32;
@@ -3002,7 +3002,11 @@ fn compute_ai_input(
 
     // Above town speeds a short pursuit distance causes successive steering
     // corrections to overshoot, particularly when braking into a corner.
-    let lookahead = (8.0 + speed * 0.34 + (speed - 20.0).max(0.0) * 0.55).clamp(8.0, 45.0);
+    // On ultra-tight hairpins (radius < ~40 m, e.g. 20r60r), shorten lookahead
+    // slightly so the chord doesn't cut across the inside barrier.
+    let hairpin_k = 1.0 - ((near_curv - 0.024) * 14.0).clamp(0.0, 0.35);
+    let lookahead =
+        ((8.0 + speed * 0.34 + (speed - 20.0).max(0.0) * 0.55) * hairpin_k).clamp(6.0, 45.0);
     let Some(tgt_rp) = runway.sample_ribbon_at(r.v_coord + lookahead) else {
         return (DriveInput::default(), r.ai_lane_offset);
     };

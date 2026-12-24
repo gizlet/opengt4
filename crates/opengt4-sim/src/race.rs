@@ -652,18 +652,18 @@ impl RaceCamera {
         let raw_fwd = car.forward();
         if matches!(self.mode, RaceCameraMode::Chase | RaceCameraMode::ChaseFar) && !self.look_back
         {
-            // Authentic GT4 tight, planted chase follow (minimal drift sway).
+            // Planted GT4 chase follow with subtle slip-angle feel so cornering & braking read naturally.
             let goal = if car.speed_mps > 8.0 && car.forward_speed > 3.0 {
                 let vdir = normalize([car.vel[0], 0.0, car.vel[2]]);
                 normalize([
-                    raw_fwd[0] * 0.94 + vdir[0] * 0.06,
+                    raw_fwd[0] * 0.89 + vdir[0] * 0.11,
                     0.0,
-                    raw_fwd[2] * 0.94 + vdir[2] * 0.06,
+                    raw_fwd[2] * 0.89 + vdir[2] * 0.11,
                 ])
             } else {
                 raw_fwd
             };
-            let k_yaw = 1.0 - (-dt * 18.0).exp();
+            let k_yaw = 1.0 - (-dt * 13.5).exp();
             self.cam_fwd = normalize([
                 self.cam_fwd[0] + (goal[0] - self.cam_fwd[0]) * k_yaw,
                 0.0,
@@ -706,33 +706,35 @@ impl RaceCamera {
         let dive = if self.look_back { 0.0 } else { (-g_pull).max(0.0) };
         match self.mode {
             RaceCameraMode::Chase => {
-                // Classic low, tight GT4 chase perspective with dynamic G-force pull & FOV stretch.
-                let dist = (5.32 + speed_sense * 0.28 + g_pull * 0.28 + kick * 0.16).clamp(4.88, 5.95);
+                // Authentic PS2 GT4 low, level-horizon chase framing: reveals the full road and
+                // skyline ahead while keeping the rear bumper & brake lights cleanly visible above
+                // the slim bottom-center G-meter.
+                let dist = (5.72 + speed_sense * 0.28 + g_pull * 0.36 + kick * 0.16).clamp(5.12, 6.42);
                 let eye = [
                     car.pos[0] - fwd[0] * dist,
-                    car.pos[1] + 1.56 + speed_k * 0.04 - g_pull * 0.035,
+                    car.pos[1] + 1.46 + speed_k * 0.04 - g_pull * 0.045,
                     car.pos[2] - fwd[2] * dist,
                 ];
                 let tgt = [
                     car.pos[0] + fwd[0] * 9.0 + right[0] * lat_lead,
-                    car.pos[1] + 0.84 - dive * 0.08,
+                    car.pos[1] + 1.26 - dive * 0.11,
                     car.pos[2] + fwd[2] * 9.0 + right[2] * lat_lead,
                 ];
-                (eye, tgt, 44.0 + speed_sense * 10.5 + kick * 1.35)
+                (eye, tgt, (45.5 + speed_sense * 10.5 + kick * 1.35 - dive * 2.2).clamp(42.5, 59.0))
             }
             RaceCameraMode::ChaseFar => {
-                let dist = (6.32 + speed_sense * 0.42 + g_pull * 0.34 + kick * 0.18).clamp(5.85, 7.20);
+                let dist = (6.48 + speed_sense * 0.42 + g_pull * 0.42 + kick * 0.18).clamp(5.88, 7.38);
                 let eye = [
                     car.pos[0] - fwd[0] * dist,
-                    car.pos[1] + 1.88 + speed_k * 0.08 - g_pull * 0.04,
+                    car.pos[1] + 1.72 + speed_k * 0.08 - g_pull * 0.05,
                     car.pos[2] - fwd[2] * dist,
                 ];
                 let tgt = [
                     car.pos[0] + fwd[0] * 9.5 + right[0] * (lat_lead * 1.15),
-                    car.pos[1] + 1.02 - dive * 0.09,
+                    car.pos[1] + 1.40 - dive * 0.12,
                     car.pos[2] + fwd[2] * 9.5 + right[2] * (lat_lead * 1.15),
                 ];
-                (eye, tgt, 47.0 + speed_sense * 11.0 + kick * 1.45)
+                (eye, tgt, (48.0 + speed_sense * 11.0 + kick * 1.45 - dive * 2.2).clamp(45.0, 61.5))
             }
             RaceCameraMode::Hood => {
                 let eye = [
@@ -2960,7 +2962,7 @@ fn compute_ai_input(
     // Dense kinematic hairpin braking scan across 6..210 m ahead matched to physics grip & slope.
     let cond_grip = runway.condition.grip_multiplier();
     let grip = (r.specs.grip_scale * cond_grip).clamp(0.55, 1.45);
-    let a_lat_max = 6.0 * grip * (0.76 + 0.24 * eff_skill);
+    let a_lat_max = 5.55 * grip * (0.76 + 0.24 * eff_skill);
     let base_brake = (6.3 * grip * (0.78 + 0.22 * eff_skill)).clamp(4.2, 9.6);
     let mut v_target = 112.0 * eff_skill;
     let mut near_curv = 0.0f32;
@@ -3000,7 +3002,11 @@ fn compute_ai_input(
 
     // Above town speeds a short pursuit distance causes successive steering
     // corrections to overshoot, particularly when braking into a corner.
-    let lookahead = (8.0 + speed * 0.34 + (speed - 20.0).max(0.0) * 0.55).clamp(8.0, 45.0);
+    // On ultra-tight hairpins (radius < ~40 m, e.g. 20r60r), shorten lookahead
+    // slightly so the chord doesn't cut across the inside barrier.
+    let hairpin_k = 1.0 - ((near_curv - 0.024) * 14.0).clamp(0.0, 0.35);
+    let lookahead =
+        ((8.0 + speed * 0.34 + (speed - 20.0).max(0.0) * 0.55) * hairpin_k).clamp(6.0, 45.0);
     let Some(tgt_rp) = runway.sample_ribbon_at(r.v_coord + lookahead) else {
         return (DriveInput::default(), r.ai_lane_offset);
     };

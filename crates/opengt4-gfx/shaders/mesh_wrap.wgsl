@@ -126,25 +126,25 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
         let ndotl = max(dot(n, l), 0.0);
         let fill = max(dot(n, vec3<f32>(-l.x * 0.94, 0.34, -l.z * 0.94)), 0.0);
         let hemi = n.y * 0.5 + 0.5;
-        var sky_col = select(vec3<f32>(0.56, 0.62, 0.72), vec3<f32>(0.62, 0.70, 0.82), is_course);
-        var gnd_col = select(vec3<f32>(0.24, 0.25, 0.29), vec3<f32>(0.36, 0.34, 0.31), is_course);
-        var sun_col = vec3<f32>(1.06, 1.02, 0.95) * 0.98;
-        var fill_col = vec3<f32>(0.42, 0.48, 0.58) * 0.30;
+        var sky_col = select(vec3<f32>(0.42, 0.46, 0.52), vec3<f32>(0.62, 0.70, 0.82), is_course);
+        var gnd_col = select(vec3<f32>(0.17, 0.18, 0.21), vec3<f32>(0.36, 0.34, 0.31), is_course);
+        var sun_col = select(vec3<f32>(0.94, 0.91, 0.86) * 0.82, vec3<f32>(1.06, 1.02, 0.95) * 0.98, is_course);
+        var fill_col = select(vec3<f32>(0.36, 0.39, 0.44) * 0.24, vec3<f32>(0.42, 0.48, 0.58) * 0.30, is_course);
         if (is_outdoor && env_mode == 1) {
-            sky_col = vec3<f32>(0.44, 0.42, 0.58);
-            gnd_col = vec3<f32>(0.25, 0.21, 0.21);
-            sun_col = vec3<f32>(1.24, 0.86, 0.62) * 0.96;
-            fill_col = vec3<f32>(0.48, 0.38, 0.52) * 0.34;
+            sky_col = vec3<f32>(0.40, 0.38, 0.52);
+            gnd_col = vec3<f32>(0.21, 0.18, 0.18);
+            sun_col = vec3<f32>(1.16, 0.82, 0.58) * 0.86;
+            fill_col = vec3<f32>(0.44, 0.35, 0.48) * 0.28;
         } else if (is_outdoor && env_mode == 2) {
-            sky_col = vec3<f32>(0.26, 0.32, 0.48);
-            gnd_col = vec3<f32>(0.12, 0.13, 0.17);
-            sun_col = vec3<f32>(0.66, 0.72, 0.86) * 0.76;
-            fill_col = vec3<f32>(0.56, 0.44, 0.32) * 0.34;
+            sky_col = vec3<f32>(0.24, 0.29, 0.44);
+            gnd_col = vec3<f32>(0.11, 0.12, 0.16);
+            sun_col = vec3<f32>(0.64, 0.70, 0.84) * 0.72;
+            fill_col = vec3<f32>(0.54, 0.42, 0.30) * 0.30;
         } else if (is_outdoor && env_mode == 3) {
-            sky_col = vec3<f32>(0.60, 0.64, 0.68);
-            gnd_col = vec3<f32>(0.32, 0.34, 0.36);
-            sun_col = vec3<f32>(0.88, 0.92, 0.96) * 0.74;
-            fill_col = vec3<f32>(0.48, 0.52, 0.56) * 0.36;
+            sky_col = vec3<f32>(0.52, 0.55, 0.59);
+            gnd_col = vec3<f32>(0.26, 0.28, 0.30);
+            sun_col = vec3<f32>(0.84, 0.88, 0.92) * 0.68;
+            fill_col = vec3<f32>(0.44, 0.47, 0.51) * 0.30;
         }
         let ambient = mix(gnd_col, sky_col, hemi);
         lit = base * (ambient + sun_col * ndotl + fill_col * fill);
@@ -167,13 +167,21 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
             let env_v = clamp(0.5 - rv.y * 0.48, 0.02, 0.98);
             let env_refl = textureSample(u_env_tex, u_env_smp, vec2<f32>(env_u, env_v)).rgb;
             let coat = smoothstep(0.14, 0.85, spec_lum);
-            let refl_gain = (0.14 + fresnel * 0.78) * (0.04 + coat * 0.96);
+            let refl_gain = (0.14 + fresnel * 0.72) * (0.04 + coat * 0.96);
             lit = lit
-                + base * spec_lum * ndh8 * 0.24
-                + spec_rgb * ndh64 * 1.32
+                + base * spec_lum * ndh8 * 0.20
+                + spec_rgb * ndh64 * 1.18
                 + env_refl * refl_gain;
         }
         lit = lit + draw.emissive.rgb;
+        if (!is_course) {
+            let peak = max(lit.r, max(lit.g, lit.b));
+            if (peak > 0.72) {
+                let over = peak - 0.72;
+                let compressed = 0.72 + over / (1.0 + over * 1.45);
+                lit = lit * (compressed / peak);
+            }
+        }
         if (is_course || is_outdoor) {
             let fog_w = in.view_dir_fog.w * select(1.0, 0.65, !is_course);
             lit = mix(lit, frame.fog_color.rgb, fog_w);

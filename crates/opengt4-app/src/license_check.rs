@@ -89,7 +89,7 @@ pub fn run(
         {
             return Err(format!("{} selected the wrong test", test.code));
         }
-        let car = load_car_any(source, pack, catalog, &req.car_id, req.paint_idx, false)?;
+        let car = load_car_any(source, pack, catalog, Some(db), &req.car_id, req.paint_idx, false)?;
         let specs = resolve_car_specs(Some(db), car.name(), car.bounds(), car.wheels())
             .with_tuning(&req.tuning);
         if db

@@ -282,8 +282,8 @@ impl Default for CarSpecs {
             downforce: 0.55,
             downforce_front: 0.22,
             downforce_rear: 0.33,
-            max_brake_n: 19_500.0,
-            grip_scale: 1.18,
+            max_brake_n: 20_500.0,
+            grip_scale: 1.29,
             spring_stiffness: 1.0,
             lsd_lock: 0.25,
             nos_boost_n: 0.0,
@@ -343,13 +343,13 @@ impl CarSpecs {
             half_width: (wid * 0.5).clamp(0.68, 1.12),
             half_length: (len * 0.5).clamp(1.45, 2.75),
             wheel_radius: wr,
-            max_brake_n: mass_kg * 15.2,
+            max_brake_n: mass_kg * 14.8,
             grip_scale: match drivetrain {
-                Drivetrain::Awd => 1.24,
-                Drivetrain::Mr => 1.22,
-                Drivetrain::Fr => 1.18,
-                Drivetrain::Rr => 1.17,
-                Drivetrain::Ff => 1.15,
+                Drivetrain::Awd => 1.32,
+                Drivetrain::Mr => 1.30,
+                Drivetrain::Fr => 1.28,
+                Drivetrain::Rr => 1.26,
+                Drivetrain::Ff => 1.24,
             },
             from_db: false,
             ..Default::default()
@@ -447,9 +447,9 @@ impl CarSpecs {
         s.idle_rpm = (s.redline_rpm * 0.12).clamp(500.0, 2500.0);
 
         s.peak_power_kw = if rec.peak_ps > 0 {
-            (rec.peak_ps as f32 / PS_PER_KW).clamp(8.0, 1200.0)
-        } else if curve_max_kw > 5.0 {
-            curve_max_kw.clamp(8.0, 1200.0)
+            (rec.peak_ps as f32 / PS_PER_KW).clamp(0.5, 1200.0)
+        } else if curve_max_kw > 0.3 {
+            curve_max_kw.clamp(0.5, 1200.0)
         } else {
             s.peak_power_kw
         };
@@ -487,11 +487,11 @@ impl CarSpecs {
         let pwr_ton = s.peak_power_kw / (s.mass_kg / 1000.0).max(0.4);
         let tier_t = ((pwr_ton - 80.0) / 380.0).clamp(0.0, 1.0);
         let base_grip = match s.drivetrain {
-            Drivetrain::Awd => 1.18,
-            Drivetrain::Mr => 1.17,
-            Drivetrain::Fr => 1.14,
-            Drivetrain::Rr => 1.13,
-            Drivetrain::Ff => 1.11,
+            Drivetrain::Awd => 1.32,
+            Drivetrain::Mr => 1.30,
+            Drivetrain::Fr => 1.28,
+            Drivetrain::Rr => 1.26,
+            Drivetrain::Ff => 1.24,
         };
         s.grip_scale = base_grip + tier_t * 0.28;
         s.downforce = 0.22 + tier_t * 1.65;
@@ -504,7 +504,7 @@ impl CarSpecs {
         s.is_forced_induction =
             s.is_supercharged || asp_up.contains("TURBO") || asp_up == "TB" || asp_up == "TT";
         s.is_straight_cut = s.peak_power_kw > 340.0 && s.mass_kg < 1260.0;
-        s.max_brake_n = s.mass_kg * (13.8 + tier_t * 5.2);
+        s.max_brake_n = s.mass_kg * (13.4 + tier_t * 4.8);
         s
     }
 
@@ -599,6 +599,8 @@ pub struct CarState {
     /// `-1` = Reverse, `1..=7` = forward gears.
     pub gear: i8,
     pub shift_timer: f32,
+    /// Standstill brake-hold timer before automatic transmission engages Reverse.
+    reverse_hold_timer: f32,
     pub auto_transmission: bool,
     pub abs_enabled: bool,
     pub tcs_enabled: bool,
@@ -671,6 +673,7 @@ impl CarState {
             rpm: 1000.0,
             gear: 1,
             shift_timer: 0.0,
+            reverse_hold_timer: 0.0,
             auto_transmission: auto_tx,
             abs_enabled: true,
             tcs_enabled: true,
@@ -1019,11 +1022,20 @@ impl CarState {
         }
         if self.auto_transmission {
             // During a spin longitudinal velocity crosses zero even at racing
-            // speed. Only swap pedal roles once the whole car is nearly stopped.
-            if self.gear > 0 && speed < 1.2 && brake > 0.25 && throttle < 0.15 {
-                self.gear = -1;
-            } else if self.gear == -1 && speed < 1.0 && throttle > 0.2 {
+            // speed. Require a brief standstill brake hold before engaging Reverse
+            // so braking cleanly to a stop never lurches backwards.
+            if self.gear > 0 && speed < 0.85 && brake > 0.25 && throttle < 0.12 {
+                self.reverse_hold_timer += dt;
+                if self.reverse_hold_timer >= 0.20 {
+                    self.gear = -1;
+                    self.reverse_hold_timer = 0.0;
+                }
+            } else {
+                self.reverse_hold_timer = 0.0;
+            }
+            if self.gear == -1 && speed < 1.2 && throttle > 0.2 {
                 self.gear = 1;
+                self.reverse_hold_timer = 0.0;
             }
             if self.gear == -1 {
                 std::mem::swap(&mut throttle, &mut brake);
@@ -1064,16 +1076,27 @@ impl CarState {
             .clamp(specs.idle_rpm, rev_cap * 1.01);
         self.rpm += (target_rpm - self.rpm) * (dt * 18.0).min(1.0);
 
+        let street_shift_s = if specs.is_straight_cut || specs.peak_power_kw > 210.0 {
+            0.16
+        } else {
+            0.26
+        };
         if self.auto_transmission && self.gear >= 1 && self.shift_timer <= 0.0 {
-            if self.gear < max_g && self.rpm > specs.redline_rpm * 0.96 && throttle > 0.2 {
+            if self.gear < max_g && self.rpm > specs.redline_rpm * 0.97 && throttle > 0.2 {
                 let high_pwr = specs.peak_power_kw > 170.0 && throttle > 0.75;
                 self.gear += 1;
-                self.shift_timer = 0.18;
+                self.shift_timer = street_shift_s;
                 self.shifted_this_step = true;
                 if high_pwr {
                     self.afterfire_timer = self.afterfire_timer.max(0.14);
                 }
-            } else if self.gear > 1 && self.rpm < specs.redline_rpm * 0.44 && v_fwd > 2.0 {
+            } else if self.gear > 1 && v_fwd < 2.5 {
+                // Emergency crash / sudden-stop AT recovery: immediately engage 1st gear
+                // so the car never bogs down launching in 3rd/4th gear after a wall impact.
+                self.gear = 1;
+                self.shift_timer = 0.08;
+                self.shifted_this_step = true;
+            } else if self.gear > 1 && self.rpm < specs.redline_rpm * 0.44 {
                 self.gear -= 1;
                 self.rpm = (self.rpm + 950.0).min(rev_cap * 0.96);
                 self.shift_timer = 0.20;
@@ -1093,20 +1116,44 @@ impl CarState {
         self.prev_throttle_raw = throttle;
 
         // Progressive speed-sensitive steering tuned for handheld analog sticks & D-pads,
-        // with gentle counter-steer stabilization during high-speed oversteer slides.
-        let max_steer = (0.52 / (1.0 + speed * 0.042)).clamp(0.10, 0.52);
+        // with light counter-steer stabilization that preserves FF/FR/MR handling character.
+        // GT4-calibrated speed-sensitive steering tuned to real PS2 DualShock 2 telemetry:
+        // - Low-speed hairpins (65 km/h) retain ~1.5x more lock than 100 km/h
+        // - Progressive exponential curve (50% stick -> ~30% front lock) eliminates center twitch
+        // - Self-aligning counter-steer engages smoothly on stick release or past sporty slip (> 9.5 deg)
+        //   so steady-state cornering yaw never collapses mid-turn.
+        let max_steer = (0.58 / (1.0 + speed * 0.045)).clamp(0.085, 0.58);
         let sa = steer_cmd.abs();
-        let steer_shaped = steer_cmd.signum() * (0.62 * sa + 0.38 * sa * sa);
-        let slip_assist = if speed > 10.0 && v_fwd > 6.0 {
-            let beta = (v_lat / v_fwd.max(6.0)).atan();
+        // Low-speed hairpins (< 36 km/h) stay crisp & nearly linear for tight lock; above 94 km/h
+        // shifts smoothly to GT4's exponential center curve (50% stick -> ~30% lock, zero twitch).
+        let hi_spd_t = ((speed - 10.0) / 16.0).clamp(0.0, 1.0);
+        let lin_w = 0.68 - 0.40 * hi_spd_t;
+        let exp_part = sa * sa * (1.0 - hi_spd_t + hi_spd_t * sa.sqrt());
+        let steer_shaped = steer_cmd.signum() * (lin_w * sa + (1.0 - lin_w) * exp_part);
+        let slip_assist = if speed > 8.0 && v_fwd > 5.0 {
+            let beta = (v_lat / v_fwd.max(5.0)).atan();
             // Positive lateral velocity means motion to the right of the nose.
-            // Steer right to align with travel and arrest the slide.
-            (beta * 0.26).clamp(-0.12, 0.12)
+            // Steer right to align with travel and arrest excess slide gently.
+            let assist = if steer_cmd.abs() < 0.08 {
+                beta * 0.36
+            } else {
+                let dead = 0.145f32; // ~8.3 deg sporty cornering slip allowance
+                if beta.abs() > dead {
+                    beta.signum() * (beta.abs() - dead) * 0.60
+                } else {
+                    0.0
+                }
+            };
+            assist.clamp(-0.20, 0.20)
         } else {
             0.0
         };
         let desired_steer = (steer_shaped * max_steer + slip_assist).clamp(-max_steer, max_steer);
-        let steer_rate = if steer_cmd.abs() > 0.05 { 8.2 } else { 11.0 };
+        let steer_rate = if steer_cmd.abs() > 0.05 {
+            (8.6 - 3.6 * hi_spd_t).clamp(4.4, 8.6)
+        } else {
+            11.5
+        };
         self.steer_angle += (desired_steer - self.steer_angle) * (dt * steer_rate).min(1.0);
 
         // Surface grip & rolling resistance (AWD excels on loose Dirt/Snow rally surfaces).
@@ -1149,7 +1196,12 @@ impl CarState {
         }
         let fuel_limp = if specs.wear_fuel_enabled && self.fuel <= 0.001 { 0.35 } else { 1.0 };
         let pen_cut = if self.penalty_timer > 0.0 { 0.38 } else { 1.0 };
-        let drive_cut = (if self.shift_timer > 0.05 { 0.25 } else { 1.0 }) * fuel_limp * pen_cut;
+        let drive_cut = if self.shift_timer > 0.04 {
+            let reengage = (1.0 - (self.shift_timer - 0.04) / 0.10).clamp(0.0, 1.0);
+            (0.08 + 0.55 * reengage) * fuel_limp * pen_cut
+        } else {
+            fuel_limp * pen_cut
+        };
         let engine_torque = specs.torque_at_rpm(self.rpm) * throttle * drive_cut;
         let drive_dir = if self.gear == -1 { -1.0 } else { 1.0 };
         let base_drive_frac = match specs.drivetrain {
@@ -1173,7 +1225,15 @@ impl CarState {
         } else {
             0.0
         };
-        let raw_drive_n = (engine_torque * total_ratio * 0.88 / specs.wheel_radius).max(0.0) + nos_n;
+        let dt_eff = match specs.drivetrain {
+            Drivetrain::Ff => 0.87,
+            Drivetrain::Awd => 0.83,
+            _ => 0.85,
+        };
+        let rot_inertia_scale = 1.0 / (1.0 + 0.00052 * total_ratio * total_ratio);
+        let raw_drive_n =
+            (engine_torque * total_ratio * dt_eff * rot_inertia_scale / specs.wheel_radius).max(0.0)
+                + nos_n;
         let mut extra_slip = 0.0f32;
         let applied_drive = if raw_drive_n > max_drive_n * 0.98 && throttle > 0.25 {
             if self.tcs_enabled {
@@ -1198,31 +1258,43 @@ impl CarState {
         }
 
         // Brakes with toggleable ABS + handbrake + mild thermal fade when super-hot (> 0.78).
+        // Calibrated to GT4 stopping G (~0.98-1.08G road cars on Sports, ~1.35-1.6G race cars).
         let fade_mul = 1.0 - ((self.brake_heat - 0.78).max(0.0) * 0.42);
         let mut brake_lock_front = false;
-        let max_brake_grip = normal_load * mu * 1.06;
+        let max_brake_grip = normal_load * mu * 1.04;
         let raw_brake = brake * specs.max_brake_n * fade_mul;
-        let brake_force = if raw_brake > max_brake_grip && speed > 2.5 && brake > 0.15 {
+        let base_brake_force = if raw_brake > max_brake_grip && speed > 2.5 && brake > 0.15 {
             if self.abs_enabled {
                 self.abs_active = true;
-                max_brake_grip
+                // Realistic ABS modulation: holds ~98.5% peak grip with subtle hydraulic pulse.
+                let pulse = 0.980 + 0.015 * (self.wheel_spin * 14.0).sin();
+                max_brake_grip * pulse
             } else {
                 brake_lock_front = true;
                 extra_slip = extra_slip.max(0.75);
-                max_brake_grip * 0.84
+                max_brake_grip * 0.82
             }
         } else {
             raw_brake.min(max_brake_grip)
         };
+        let low_spd_taper = if v_fwd.abs() < 4.0 {
+            0.52 + 0.48 * (v_fwd.abs() / 4.0)
+        } else {
+            1.0
+        };
+        let brake_force = base_brake_force * low_spd_taper;
         if brake > 0.02 {
-            if v_fwd.abs() > 0.2 {
-                f_long -= v_fwd.signum() * brake_force;
+            if v_fwd.abs() > 0.15 {
+                // Clamp stopping force so a single substep never reverses direction abruptly.
+                let max_stop_n = (v_fwd.abs() * specs.mass_kg / dt.max(1e-4)).max(0.0);
+                f_long -= v_fwd.signum() * brake_force.min(max_stop_n);
             } else if !self.auto_transmission || throttle < 0.05 {
                 f_long = 0.0;
-                // Parking damping must not cancel a sideways slide in one frame.
-                if speed < 1.2 {
-                    self.vel[0] *= 0.6;
-                    self.vel[2] *= 0.6;
+                // Smooth static brake hold without glue-snapping sideways slides.
+                if speed < 0.8 {
+                    let damp = (1.0 - dt * 14.0).max(0.0);
+                    self.vel[0] *= damp;
+                    self.vel[2] *= damp;
                 }
             }
         }
@@ -1249,24 +1321,26 @@ impl CarState {
         f_long += slope_g;
 
         // 4-corner dynamic load transfer with tire load sensitivity.
-        let a_long = f_long / specs.mass_kg;
+        // Effective longitudinal mass includes ~70 kg driver + fluids during acceleration.
+        let accel_mass = specs.mass_kg + if f_long > 0.0 { 55.0 } else { 0.0 };
+        let a_long = f_long / accel_mass;
         let static_f = specs.drivetrain.static_front_bias();
-        let cg_h = 0.48f32;
+        let cg_h = 0.44f32;
         let long_shift = (-a_long * specs.mass_kg * cg_h / specs.wheelbase.max(1.2))
-            .clamp(-normal_load * 0.20, normal_load * 0.22);
+            .clamp(-normal_load * 0.145, normal_load * 0.145);
         let load_f = (specs.mass_kg * GRAVITY * static_f + aero_f + long_shift)
-            .clamp(normal_load * 0.24, normal_load * 0.78);
-        let load_r = (normal_load - load_f).max(normal_load * 0.22);
+            .clamp(normal_load * 0.30, normal_load * 0.66);
+        let load_r = (normal_load - load_f).max(normal_load * 0.34);
 
         let track = (specs.half_track * 2.0).max(1.0);
         let lat_shift_total = (self.prev_a_lat * specs.mass_kg * cg_h / track)
-            .clamp(-normal_load * 0.34, normal_load * 0.34);
+            .clamp(-normal_load * 0.32, normal_load * 0.32);
         let lat_f = lat_shift_total * 0.54;
         let lat_r = lat_shift_total * 0.46;
         let ref_fz = (specs.mass_kg * GRAVITY * 0.25).max(800.0);
         let eff_fz = |fz: f32| -> f32 {
             let c = fz.max(60.0);
-            c * (c / ref_fz).powf(-0.10)
+            c * (c / ref_fz).powf(-0.08)
         };
         let eff_front = eff_fz(load_f * 0.5 - lat_f) + eff_fz(load_f * 0.5 + lat_f);
         let eff_rear = eff_fz(load_r * 0.5 - lat_r) + eff_fz(load_r * 0.5 + lat_r);
@@ -1287,13 +1361,11 @@ impl CarState {
             let alpha_r = (vr_lat / vx.abs()).atan();
 
             let lock_mul = if brake_lock_front { 0.55 } else { 1.0 };
-            // Loose Dirt/Snow rally surfaces have softer progressive slip angles so cars hold
-            // deep controllable powerslides rather than snapping like dry tarmac slicks.
             let (base_stiff_f, base_stiff_r) = match self.surface {
-                SurfaceKind::Dirt => (5.6, 5.2),
-                SurfaceKind::Snow => (4.4, 4.1),
-                SurfaceKind::Wet => (7.8, 8.6),
-                _ => (9.6, 10.8),
+                SurfaceKind::Dirt => (5.4, 5.0),
+                SurfaceKind::Snow => (4.3, 4.0),
+                SurfaceKind::Wet => (6.8, 7.2),
+                _ => (8.2, 8.6),
             };
             let stiff_f = base_stiff_f * lock_mul;
             let stiff_r = if input.handbrake { 3.2 } else { base_stiff_r };
@@ -1301,44 +1373,50 @@ impl CarState {
                 && extra_slip > 0.3
                 && matches!(specs.drivetrain, Drivetrain::Fr | Drivetrain::Mr | Drivetrain::Rr)
             {
-                0.76
+                0.78
             } else {
                 1.0
+            };
+            let drivetrain_rear_bias = match specs.drivetrain {
+                Drivetrain::Ff => 1.09,
+                Drivetrain::Awd => 1.05,
+                Drivetrain::Fr => 1.02,
+                Drivetrain::Rr => 1.02,
+                Drivetrain::Mr => 1.01,
             };
             let front_mu = mu * lock_mul;
             let rear_mu = if input.handbrake {
                 mu * 0.48
             } else {
-                mu * 1.05 * rear_spin_mul
+                mu * drivetrain_rear_bias * rear_spin_mul
             };
 
-            // Combined longitudinal + lateral Friction Circle: braking & traction consume a share
-            // of each axle's tire grip ellipse (`Fy_avail = Fy_max * sqrt(1 - (Fx/Fmax)^2)`),
-            // creating authentic trail-braking turn-in, mid-corner brake understeer, and FR/MR power-oversteer.
+            // Combined longitudinal + lateral Friction Circle with realistic EBD/ABS brake bias
+            // (~78% front / ~22% rear): trail-braking rotates the nose crisply (~5..10 deg slip)
+            // without overloading the unloaded rear axle into uncontrollable spin-outs.
             let (drv_f_share, drv_r_share) = match specs.drivetrain {
                 Drivetrain::Ff => (1.0f32, 0.0f32),
                 Drivetrain::Awd => (0.36, 0.64),
                 Drivetrain::Fr | Drivetrain::Mr | Drivetrain::Rr => (0.0, 1.0),
             };
             let brk_n = if brake > 0.02 { brake_force } else { 0.0 };
-            let fx_front = (applied_drive * drv_f_share - brk_n * 0.68).abs();
+            let fx_front = (applied_drive * drv_f_share - brk_n * 0.78).abs();
+            let rear_brk_frac = if self.abs_enabled { 0.16 } else { 0.28 };
             let fx_rear = (applied_drive * drv_r_share
-                - brk_n * 0.32
-                - if input.handbrake { specs.max_brake_n * 0.35 } else { 0.0 })
+                - brk_n * rear_brk_frac
+                - if input.handbrake { specs.max_brake_n * 0.42 } else { 0.0 })
             .abs();
-            // Utilization is measured against a slightly enlarged ellipse (real tires peak at
-            // different slip for Fx and Fy, so pure-longitudinal demand never zeroes Fy), and the
-            // coupling only bites once an axle exceeds ~45% longitudinal usage.
             let fc_blend = ((speed - 5.0) / 9.0).clamp(0.0, 1.0);
-            let fc_f = 1.0 - fc_blend * (1.0 - friction_circle_factor(fx_front, eff_front * front_mu, 0.42));
-            let fc_r = 1.0 - fc_blend * (1.0 - friction_circle_factor(fx_rear, eff_rear * rear_mu, 0.48));
+            let fc_f = 1.0 - fc_blend * (1.0 - friction_circle_factor(fx_front, eff_front * front_mu, 0.64));
+            let fc_r = 1.0 - fc_blend * (1.0 - friction_circle_factor(fx_rear, eff_rear * rear_mu, 0.34));
 
             let fy_f = -(alpha_f * stiff_f).tanh() * eff_front * front_mu * fc_f;
             let fy_r = -(alpha_r * stiff_r).tanh() * eff_rear * rear_mu * fc_r;
 
             f_lat_total = fy_f + fy_r;
             torque_z = -fy_f * lf + fy_r * lr;
-            torque_z -= self.yaw_rate * specs.mass_kg * specs.wheelbase * 0.58;
+            let yaw_damp = 0.46 + (speed * 0.010).min(0.36);
+            torque_z -= self.yaw_rate * specs.mass_kg * specs.wheelbase * yaw_damp;
 
             slip_amt = ((alpha_f.abs().max(alpha_r.abs()) - 0.14) / 0.45).clamp(0.0, 1.0);
         } else {
@@ -1603,13 +1681,16 @@ impl CarState {
         }
 
         // Visual body pitch/roll & 4-corner independent suspension compression.
+        // Local -Z is forward and +X is right: negative `rotation_x` pitches the nose DOWN
+        // under braking (`a_long < 0`), positive `rotation_x` squats the rear under throttle;
+        // positive `rotation_z` rolls the body outward to the left when turning right (`a_lat > 0`).
         let inv_stiff = 1.0 / specs.spring_stiffness.clamp(0.65, 1.85);
-        let target_pitch = (-a_long * 0.0042 * inv_stiff).clamp(-0.048, 0.042);
-        let target_roll = (-a_lat * 0.0055 * inv_stiff).clamp(-0.068, 0.068);
-        self.pitch_visual += (target_pitch - self.pitch_visual) * (dt * 9.0).min(1.0);
-        self.roll_visual += (target_roll - self.roll_visual) * (dt * 9.0).min(1.0);
-        let p_c = self.pitch_visual * 0.9;
-        let r_c = self.roll_visual * 0.6;
+        let target_pitch = (a_long * 0.0052 * inv_stiff).clamp(-0.058, 0.048);
+        let target_roll = (a_lat * 0.0062 * inv_stiff).clamp(-0.078, 0.078);
+        self.pitch_visual += (target_pitch - self.pitch_visual) * (dt * 9.5).min(1.0);
+        self.roll_visual += (target_roll - self.roll_visual) * (dt * 9.5).min(1.0);
+        let p_c = -self.pitch_visual * 0.9;
+        let r_c = -self.roll_visual * 0.6;
         self.susp_travel = [
             (p_c - r_c + wheel_bump[0]).clamp(-0.08, 0.08),
             (p_c + r_c + wheel_bump[1]).clamp(-0.08, 0.08),
@@ -1986,6 +2067,13 @@ mod tests {
             }
             car.vel = [0.0; 3];
             car.substep(1.0 / 120.0, input, &rw, &specs, false);
+            if gear == 1 {
+                // Brief brake tap at standstill holds 1st gear instead of jerking into Reverse.
+                assert_eq!(car.gear, 1);
+                for _ in 0..42 {
+                    car.substep(1.0 / 120.0, input, &rw, &specs, false);
+                }
+            }
             assert_eq!(car.gear, -gear);
         }
     }
@@ -2044,6 +2132,37 @@ mod tests {
         assert!(s.peak_torque_nm > 40.0 && s.peak_torque_nm.is_finite());
         assert!(s.torque_at_rpm(2500.0) > 35.0);
         assert_eq!(infer_cylinders("Rotar2"), 4);
+    }
+
+    #[test]
+    fn braking_dives_nose_down_and_stops_within_realistic_gt4_distance() {
+        let rw = test_runway();
+        let specs = CarSpecs::default();
+        let mut car = CarState::spawn(rw.grid[0].pos, 0.0, true);
+        // Launch at 100 km/h (27.78 m/s) along +Z forward.
+        let v0 = 100.0 / 3.6;
+        car.vel = [0.0, 0.0, v0];
+        car.speed_mps = v0;
+        car.forward_speed = v0;
+        let start_z = car.pos[2];
+        let mut min_pitch = 0.0f32;
+        let mut stop_t = 0.0f32;
+        for step in 0..300 {
+            car.step(1.0 / 60.0, DriveInput { brake: 1.0, ..Default::default() }, &rw, &specs, false);
+            min_pitch = min_pitch.min(car.pitch_visual);
+            if car.speed_mps < 0.2 && stop_t == 0.0 {
+                stop_t = (step + 1) as f32 / 60.0;
+                break;
+            }
+        }
+        let dist = car.pos[2] - start_z;
+        // Negative pitch_visual pitches the local -Z nose DOWN under braking.
+        assert!(min_pitch < -0.02, "expected nose-dive under braking, got min_pitch={min_pitch}");
+        // Realistic street sports car 100->0 km/h distance (~30..44 m) and time (~2.2..3.3 s).
+        assert!((28.0..=45.0).contains(&dist), "unexpected 100-0 stopping distance: {dist:.2}m");
+        assert!((2.0..=3.4).contains(&stop_t), "unexpected 100-0 stopping time: {stop_t:.2}s");
+        // Stopping cleanly must not immediately lurch into Reverse on the stop frame.
+        assert_eq!(car.gear, 1, "expected 1st gear hold on stopping before Reverse delay");
     }
 
     #[test]

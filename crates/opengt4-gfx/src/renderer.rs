@@ -1697,35 +1697,45 @@ impl Renderer {
             let hx = gpu.body_size[0].max(1.5) * 0.61;
             let hz = gpu.body_size[2].max(3.2) * 0.55;
             let m = inst.shadow_matrix;
-            // Directional sun-projected contact shadow in world XZ on sunlit outdoor courses.
-            let (sox, soz, sh_alpha) = if !is_showroom && env.sky_mode <= 1 && env.sun_intensity > 0.1 {
-                let k = if env.sky_mode == 1 { 0.62 } else { 0.42 };
-                let sx = (-env.sun_dir[0] * k).clamp(-0.55, 0.55);
-                let sz = (-env.sun_dir[2] * k).clamp(-0.55, 0.55);
-                (sx, sz, if env.sky_mode == 1 { 0.68 } else { 0.76 })
-            } else if !is_showroom && env.sky_mode >= 2 {
-                (0.0, 0.0, 0.56)
-            } else {
-                (0.0, 0.0, 0.72)
-            };
-            let pt = |x: f32, y: f32, z: f32| {
-                let p = m.transform_point([x, y, z]);
-                [p[0] + sox, p[1], p[2] + soz]
-            };
+            // Tight under-chassis contact AO core directly beneath the car (no sun offset) so the
+            // rear bumper & tires stay firmly grounded on asphalt just like PS2 GT4.
+            let core_hx = gpu.body_size[0].max(1.5) * 0.54;
+            let core_hz = gpu.body_size[2].max(3.2) * 0.49;
+            let core_a = if is_showroom { 0.82 } else if env.sky_mode == 2 { 0.66 } else { 0.78 };
             if push_quad(
-                pt(-hx, 0.03, -hz),
-                pt(hx, 0.03, -hz),
-                pt(hx, 0.03, hz),
-                pt(-hx, 0.03, hz),
-                [0.0, 0.0, 0.0, sh_alpha],
+                m.transform_point([-core_hx, 0.026, -core_hz]),
+                m.transform_point([core_hx, 0.026, -core_hz]),
+                m.transform_point([core_hx, 0.026, core_hz]),
+                m.transform_point([-core_hx, 0.026, core_hz]),
+                [0.0, 0.0, 0.0, core_a],
             ) {
                 shadow_quads += 1;
+            }
+            // Directional sun-projected cast shadow in world XZ on sunlit outdoor courses.
+            if !is_showroom && env.sky_mode <= 1 && env.sun_intensity > 0.1 {
+                let k = if env.sky_mode == 1 { 0.58 } else { 0.40 };
+                let sox = (-env.sun_dir[0] * k).clamp(-0.52, 0.52);
+                let soz = (-env.sun_dir[2] * k).clamp(-0.52, 0.52);
+                let sh_alpha = if env.sky_mode == 1 { 0.48 } else { 0.56 };
+                let pt = |x: f32, y: f32, z: f32| {
+                    let p = m.transform_point([x, y, z]);
+                    [p[0] + sox, p[1], p[2] + soz]
+                };
+                if push_quad(
+                    pt(-hx, 0.030, -hz),
+                    pt(hx, 0.030, -hz),
+                    pt(hx, 0.030, hz),
+                    pt(-hx, 0.030, hz),
+                    [0.0, 0.0, 0.0, sh_alpha],
+                ) {
+                    shadow_quads += 1;
+                }
             }
             // Tight 4-wheel tire contact AO darkening for grounded road contact on hero & nearby cars.
             let ao_dist_sq = if low_q { 22.0 * 22.0 } else { 48.0 * 48.0 };
             if is_showroom || inst.is_hero || dist_sq <= ao_dist_sq {
                 let wp = gpu.wheels;
-                let w_ao = (sh_alpha * 0.78).min(0.62);
+                let w_ao = (core_a * 0.88).min(0.72);
                 for &(wx, wz, wr) in &[
                     (-wp.half_track, wp.front_z, wp.radius_front * 0.95),
                     (wp.half_track, wp.front_z, wp.radius_front * 0.95),
@@ -1765,24 +1775,24 @@ impl Renderer {
             let bz = gpu.rear_z_edge + 0.03;
             let m = inst.body_matrix;
             if inst.braking {
-                let halo_a = if env.sky_mode == 2 { 0.56 } else { 0.36 };
+                let halo_a = if env.sky_mode == 2 { 0.64 } else { 0.50 };
                 for &side in &[-bx, bx] {
-                    // Wide soft crimson halo + bright inner core.
+                    // Wide soft crimson-orange halo + vivid bright inner core matching PS2 GT4.
                     if push_quad(
                         m.transform_point([side - 0.36, by - 0.16, bz]),
                         m.transform_point([side + 0.36, by - 0.16, bz]),
                         m.transform_point([side + 0.36, by + 0.16, bz]),
                         m.transform_point([side - 0.36, by + 0.16, bz]),
-                        [1.35, 0.08, 0.05, halo_a],
+                        [1.45, 0.12, 0.05, halo_a],
                     ) {
                         brake_quads += 1;
                     }
                     if push_quad(
-                        m.transform_point([side - 0.17, by - 0.065, bz + 0.005]),
-                        m.transform_point([side + 0.17, by - 0.065, bz + 0.005]),
-                        m.transform_point([side + 0.17, by + 0.065, bz + 0.005]),
-                        m.transform_point([side - 0.17, by + 0.065, bz + 0.005]),
-                        [1.90, 0.28, 0.14, 0.88],
+                        m.transform_point([side - 0.18, by - 0.07, bz + 0.005]),
+                        m.transform_point([side + 0.18, by - 0.07, bz + 0.005]),
+                        m.transform_point([side + 0.18, by + 0.07, bz + 0.005]),
+                        m.transform_point([side - 0.18, by + 0.07, bz + 0.005]),
+                        [1.95, 0.32, 0.12, 0.94],
                     ) {
                         brake_quads += 1;
                     }
@@ -2819,9 +2829,10 @@ fn draw_sky(
             cam_fwd,
         }
     } else if is_showroom {
+        // Authentic PS2 GT4 neutral charcoal-silver photography cyclorama (zero blue wash).
         SkyUniforms {
-            top: [0.03, 0.05, 0.10, 4.0],
-            bottom: [0.048, 0.068, 0.112, 0.0],
+            top: [0.058, 0.060, 0.066, 4.0],
+            bottom: [0.140, 0.144, 0.152, 0.0],
             sun: [0.0; 4],
             cam_right,
             cam_up,
@@ -4081,26 +4092,26 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
         }
     }
 
-    // Outer chrome inlay ring, recessed LED channel, steel bevel, and studio infinity floor
-    // (opaque — naturally frames & clips the inverted car reflection inside `r <= 2.86`).
-    add_ring(&mut verts, &mut indices, segs, 0.002, 0.002, 2.86, 2.91, [0.74, 0.78, 0.86, 1.0], [0.56, 0.60, 0.68, 1.0], 0.96);
-    add_ring(&mut verts, &mut indices, segs, 0.002, -0.004, 2.91, 2.98, [0.06, 0.08, 0.12, 1.0], [0.04, 0.06, 0.10, 1.0], 0.22);
-    add_ring(&mut verts, &mut indices, segs, 0.002, -0.020, 3.16, 3.24, [0.28, 0.35, 0.46, 1.0], [0.17, 0.21, 0.28, 1.0], 0.72);
-    add_ring(&mut verts, &mut indices, segs, -0.020, -0.080, 3.24, 3.36, [0.16, 0.19, 0.25, 1.0], [0.06, 0.08, 0.12, 1.0], 0.56);
-    add_ring(&mut verts, &mut indices, segs, -0.080, -0.080, 3.36, 5.20, [0.052, 0.078, 0.128, 1.0], [0.036, 0.052, 0.088, 1.0], 0.12);
-    add_ring(&mut verts, &mut indices, segs, -0.080, -0.080, 5.20, 36.0, [0.036, 0.052, 0.088, 1.0], [0.030, 0.044, 0.076, 1.0], 0.0);
+    // Neutral charcoal photography studio floor with subtle brushed-titanium floor seam
+    // (matches PS2 GT4 showroom cyclorama without harsh sci-fi neon rings).
+    add_ring(&mut verts, &mut indices, segs, 0.002, 0.002, 2.86, 2.91, [0.46, 0.47, 0.49, 1.0], [0.34, 0.35, 0.37, 1.0], 0.72);
+    add_ring(&mut verts, &mut indices, segs, 0.002, -0.004, 2.91, 2.99, [0.08, 0.082, 0.088, 1.0], [0.065, 0.068, 0.074, 1.0], 0.18);
+    add_ring(&mut verts, &mut indices, segs, 0.002, -0.016, 3.12, 3.24, [0.18, 0.185, 0.195, 1.0], [0.13, 0.135, 0.142, 1.0], 0.45);
+    add_ring(&mut verts, &mut indices, segs, -0.016, -0.060, 3.24, 3.38, [0.12, 0.124, 0.132, 1.0], [0.09, 0.093, 0.099, 1.0], 0.25);
+    add_ring(&mut verts, &mut indices, segs, -0.060, -0.060, 3.38, 6.40, [0.095, 0.098, 0.105, 1.0], [0.070, 0.072, 0.078, 1.0], 0.06);
+    add_ring(&mut verts, &mut indices, segs, -0.060, -0.060, 6.40, 36.0, [0.070, 0.072, 0.078, 1.0], [0.048, 0.050, 0.055, 1.0], 0.0);
     let lit_count = indices.len() as u32;
 
-    // Separate unlit glowing cobalt-cyan LED accent ring (triggers crisp studio bloom).
+    // Subtle satin-silver inlay band (neutral studio tone, zero cyan glow).
     let led_offset = indices.len();
-    add_ring(&mut verts, &mut indices, segs, 0.003, 0.005, 2.98, 3.04, [0.12, 0.28, 0.48, 1.0], [0.28, 0.78, 1.0, 1.0], 0.0);
-    add_ring(&mut verts, &mut indices, segs, 0.005, 0.005, 3.04, 3.16, [0.45, 0.88, 1.0, 1.0], [0.22, 0.68, 1.0, 1.0], 0.0);
+    add_ring(&mut verts, &mut indices, segs, 0.002, 0.003, 2.99, 3.04, [0.18, 0.185, 0.195, 1.0], [0.34, 0.35, 0.37, 1.0], 0.0);
+    add_ring(&mut verts, &mut indices, segs, 0.003, 0.003, 3.04, 3.12, [0.38, 0.39, 0.41, 1.0], [0.22, 0.225, 0.24, 1.0], 0.0);
     let led_count = (indices.len() - led_offset) as u32;
 
-    // Translucent smoked-glass inner turntable deck (blended over the inverted car reflection).
+    // Translucent smoked-charcoal satin studio deck (soft subtle reflection, never glassy-blue).
     let glass_offset = indices.len();
-    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 0.0, 1.55, [0.09, 0.11, 0.16, 0.54], [0.07, 0.09, 0.13, 0.68], 0.72);
-    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 1.55, 2.86, [0.07, 0.09, 0.13, 0.68], [0.05, 0.07, 0.10, 0.94], 0.64);
+    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 0.0, 1.55, [0.12, 0.124, 0.132, 0.68], [0.105, 0.108, 0.115, 0.78], 0.45);
+    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 1.55, 2.86, [0.105, 0.108, 0.115, 0.78], [0.088, 0.091, 0.098, 0.94], 0.38);
     let glass_count = (indices.len() - glass_offset) as u32;
 
     let draws = vec![
@@ -4113,7 +4124,7 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
             max_grad: [1.0, 1.0],
             alpha_mode: 0,
             diffuse: [1.0; 4],
-            specular: [0.72, 0.76, 0.84],
+            specular: [0.46, 0.47, 0.50],
             emissive: [0.0; 3],
             unlit: false,
             bounds: Aabb::EMPTY,
@@ -4130,7 +4141,7 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
             alpha_mode: 0,
             diffuse: [1.0; 4],
             specular: [0.0; 3],
-            emissive: [0.18, 0.52, 0.82],
+            emissive: [0.04, 0.042, 0.048],
             unlit: true,
             bounds: Aabb::EMPTY,
             bounds_radius: f32::INFINITY,
@@ -4145,7 +4156,7 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
             max_grad: [1.0, 1.0],
             alpha_mode: 2,
             diffuse: [1.0; 4],
-            specular: [0.78, 0.86, 0.96],
+            specular: [0.48, 0.50, 0.54],
             emissive: [0.0; 3],
             unlit: false,
             bounds: Aabb::EMPTY,
@@ -4262,25 +4273,22 @@ fn upload_env_map_texture(gpu: &mut GfxDevice, mode: usize) -> TextureId {
                     [c[0] + h * 0.24, c[1] + h * 0.26, c[2] + h * 0.29]
                 }
                 4 => {
-                    // Auto-show studio: dark glossy cobalt dome, razor-sharp overhead white softbox
-                    // light bars, and glowing cyan turntable LED rim reflection below horizon.
-                    let dome = lerp3([0.10, 0.13, 0.20], [0.26, 0.32, 0.44], smooth(-0.15, 0.55, ry));
-                    let floor = [0.05, 0.07, 0.11];
+                    // Authentic GT4 neutral photography studio: matte charcoal cyclorama + soft
+                    // neutral-white overhead softboxes and clean silver horizon strip (no cyan LED).
+                    let dome = lerp3([0.14, 0.145, 0.155], [0.24, 0.245, 0.26], smooth(-0.15, 0.55, ry));
+                    let floor = [0.075, 0.078, 0.084];
                     let mut c = lerp3(floor, dome, smooth(-0.10, 0.08, ry));
-                    // Overhead twin long studio softbox light panels (iconic automotive showroom gleam).
                     let sb1 = (1.0 - smooth(0.06, 0.14, (ry - 0.62).abs()))
                         * (1.0 - smooth(0.12, 0.22, (u - 0.26).abs()));
                     let sb2 = (1.0 - smooth(0.05, 0.12, (ry - 0.44).abs()))
                         * (1.0 - smooth(0.10, 0.18, (u - 0.74).abs()));
                     let sb3 = (1.0 - smooth(0.04, 0.11, (ry - 0.26).abs()))
                         * (1.0 - smooth(0.07, 0.13, (u - 0.48).abs()));
-                    let soft = (sb1 * 1.25 + sb2 * 1.05 + sb3 * 0.85).min(1.4);
-                    // Crisp horizontal studio accent bar + cyan turntable LED bounce.
-                    let rim_w = (1.0 - smooth(0.0, 0.08, (ry - 0.08).abs())) * 0.42;
-                    let cyan_led = (1.0 - smooth(0.0, 0.11, (ry + 0.10).abs())) * 0.68;
-                    c[0] += soft * 0.96 + rim_w * 0.85 + cyan_led * 0.16;
-                    c[1] += soft * 0.98 + rim_w * 0.92 + cyan_led * 0.72;
-                    c[2] += soft * 1.00 + rim_w * 1.00 + cyan_led * 1.00;
+                    let soft = (sb1 * 0.92 + sb2 * 0.78 + sb3 * 0.62).min(1.05);
+                    let rim_w = (1.0 - smooth(0.0, 0.09, (ry - 0.08).abs())) * 0.34;
+                    c[0] += soft * 0.96 + rim_w * 0.88;
+                    c[1] += soft * 0.97 + rim_w * 0.90;
+                    c[2] += soft * 0.99 + rim_w * 0.92;
                     c
                 }
                 5 => {

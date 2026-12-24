@@ -706,33 +706,35 @@ impl RaceCamera {
         let dive = if self.look_back { 0.0 } else { (-g_pull).max(0.0) };
         match self.mode {
             RaceCameraMode::Chase => {
-                // Classic low, tight GT4 chase perspective with dynamic G-force pull & braking dive.
-                let dist = (5.32 + speed_sense * 0.28 + g_pull * 0.36 + kick * 0.16).clamp(4.78, 6.02);
+                // Authentic PS2 GT4 low, level-horizon chase framing: reveals the full road and
+                // skyline ahead while keeping the rear bumper & brake lights cleanly visible above
+                // the slim bottom-center G-meter.
+                let dist = (5.72 + speed_sense * 0.28 + g_pull * 0.36 + kick * 0.16).clamp(5.12, 6.42);
                 let eye = [
                     car.pos[0] - fwd[0] * dist,
-                    car.pos[1] + 1.56 + speed_k * 0.04 - g_pull * 0.045,
+                    car.pos[1] + 1.46 + speed_k * 0.04 - g_pull * 0.045,
                     car.pos[2] - fwd[2] * dist,
                 ];
                 let tgt = [
                     car.pos[0] + fwd[0] * 9.0 + right[0] * lat_lead,
-                    car.pos[1] + 0.84 - dive * 0.11,
+                    car.pos[1] + 1.26 - dive * 0.11,
                     car.pos[2] + fwd[2] * 9.0 + right[2] * lat_lead,
                 ];
-                (eye, tgt, (44.0 + speed_sense * 10.5 + kick * 1.35 - dive * 2.2).clamp(41.5, 58.0))
+                (eye, tgt, (45.5 + speed_sense * 10.5 + kick * 1.35 - dive * 2.2).clamp(42.5, 59.0))
             }
             RaceCameraMode::ChaseFar => {
-                let dist = (6.32 + speed_sense * 0.42 + g_pull * 0.42 + kick * 0.18).clamp(5.74, 7.26);
+                let dist = (6.48 + speed_sense * 0.42 + g_pull * 0.42 + kick * 0.18).clamp(5.88, 7.38);
                 let eye = [
                     car.pos[0] - fwd[0] * dist,
-                    car.pos[1] + 1.88 + speed_k * 0.08 - g_pull * 0.05,
+                    car.pos[1] + 1.72 + speed_k * 0.08 - g_pull * 0.05,
                     car.pos[2] - fwd[2] * dist,
                 ];
                 let tgt = [
                     car.pos[0] + fwd[0] * 9.5 + right[0] * (lat_lead * 1.15),
-                    car.pos[1] + 1.02 - dive * 0.12,
+                    car.pos[1] + 1.40 - dive * 0.12,
                     car.pos[2] + fwd[2] * 9.5 + right[2] * (lat_lead * 1.15),
                 ];
-                (eye, tgt, (47.0 + speed_sense * 11.0 + kick * 1.45 - dive * 2.2).clamp(44.5, 61.0))
+                (eye, tgt, (48.0 + speed_sense * 11.0 + kick * 1.45 - dive * 2.2).clamp(45.0, 61.5))
             }
             RaceCameraMode::Hood => {
                 let eye = [

@@ -371,6 +371,8 @@ struct AppArgs {
     skip_countdown: bool,
     start_paused: bool,
     start_title: bool,
+    start_bumper: bool,
+    start_braking: bool,
     no_audio: bool,
     no_bgm: bool,
     prefer_lod: bool,
@@ -421,6 +423,8 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
         skip_countdown: false,
         start_paused: false,
         start_title: false,
+        start_bumper: false,
+        start_braking: false,
         no_audio: false,
         no_bgm: false,
         prefer_lod: false,
@@ -517,6 +521,8 @@ fn parse_app_args(args: &[String]) -> Result<AppArgs, String> {
             "--skip-countdown" => cfg.skip_countdown = true,
             "--paused" => cfg.start_paused = true,
             "--title" => cfg.start_title = true,
+            "--bumper" => cfg.start_bumper = true,
+            "--braking" => cfg.start_braking = true,
             "--no-audio" => cfg.no_audio = true,
             "--no-bgm" => cfg.no_bgm = true,
             "--quality" => {
@@ -1711,9 +1717,22 @@ fn run_game(
             if rm == RaceMode::TimeTrial {
                 sess.best_ghost = load_ghost_for_course(save_writes, &catalog.courses[course_idx]);
             }
-            sess.camera.mode = camera_mode;
+            sess.camera.mode = if cfg.start_bumper {
+                RaceCameraMode::Bumper
+            } else {
+                camera_mode
+            };
             let p_state = sess.player().state;
             sess.camera.snap_to(&p_state);
+            if cfg.start_braking {
+                sess.phase = RacePhase::Racing;
+                for _ in 0..150 {
+                    sess.update(1.0 / 60.0, DriveInput { throttle: 1.0, ..Default::default() });
+                }
+                for _ in 0..32 {
+                    sess.update(1.0 / 60.0, DriveInput { brake: 1.0, ..Default::default() });
+                }
+            }
             if cfg.start_paused {
                 sess.phase = RacePhase::Paused;
             }
@@ -4102,13 +4121,10 @@ fn project_sun_screen(
 }
 
 fn prepare_mirror_pose(renderer: &mut Renderer, sess: &RaceSession) -> bool {
-    let cam_wants_mirror = if renderer.quality == QualityPreset::Handheld {
-        // On handheld GPUs, auto-show the 160x48 alternating-frame rearview mirror in
-        // Bumper/Hood views (matching PS2 GT4) while keeping Chase view unobstructed & fast.
-        matches!(sess.camera.mode, RaceCameraMode::Bumper | RaceCameraMode::Hood)
-    } else {
-        true
-    };
+    // Match authentic PS2 GT4: show the live rearview mirror in Bumper and Hood views only,
+    // keeping Chase views unobstructed with full skyline visibility on all quality presets.
+    let cam_wants_mirror =
+        matches!(sess.camera.mode, RaceCameraMode::Bumper | RaceCameraMode::Hood);
     let show = renderer.mirror_enabled
         && cam_wants_mirror
         && !sess.camera.look_back

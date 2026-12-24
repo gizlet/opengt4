@@ -58,25 +58,25 @@ fn vs_main(in: VsIn) -> VsOut {
     let fill = max(dot(wn, vec3<f32>(-l.x * 0.94, 0.34, -l.z * 0.94)), 0.0);
     let hemi = wn.y * 0.5 + 0.5;
 
-    var sky_col = vec3<f32>(0.56, 0.62, 0.72);
-    var gnd_col = vec3<f32>(0.24, 0.25, 0.29);
-    var sun_col = vec3<f32>(1.06, 1.02, 0.95) * 0.98;
-    var fill_col = vec3<f32>(0.42, 0.48, 0.58) * 0.30;
+    var sky_col = vec3<f32>(0.42, 0.46, 0.52);
+    var gnd_col = vec3<f32>(0.17, 0.18, 0.21);
+    var sun_col = vec3<f32>(0.94, 0.91, 0.86) * 0.82;
+    var fill_col = vec3<f32>(0.36, 0.39, 0.44) * 0.24;
     if (is_outdoor && env_mode == 1) {
-        sky_col = vec3<f32>(0.44, 0.42, 0.58);
-        gnd_col = vec3<f32>(0.25, 0.21, 0.21);
-        sun_col = vec3<f32>(1.24, 0.86, 0.62) * 0.96;
-        fill_col = vec3<f32>(0.48, 0.38, 0.52) * 0.34;
+        sky_col = vec3<f32>(0.40, 0.38, 0.52);
+        gnd_col = vec3<f32>(0.21, 0.18, 0.18);
+        sun_col = vec3<f32>(1.16, 0.82, 0.58) * 0.86;
+        fill_col = vec3<f32>(0.44, 0.35, 0.48) * 0.28;
     } else if (is_outdoor && env_mode == 2) {
-        sky_col = vec3<f32>(0.26, 0.32, 0.48);
-        gnd_col = vec3<f32>(0.12, 0.13, 0.17);
-        sun_col = vec3<f32>(0.66, 0.72, 0.86) * 0.76;
-        fill_col = vec3<f32>(0.56, 0.44, 0.32) * 0.34;
+        sky_col = vec3<f32>(0.24, 0.29, 0.44);
+        gnd_col = vec3<f32>(0.11, 0.12, 0.16);
+        sun_col = vec3<f32>(0.64, 0.70, 0.84) * 0.72;
+        fill_col = vec3<f32>(0.54, 0.42, 0.30) * 0.30;
     } else if (is_outdoor && env_mode == 3) {
-        sky_col = vec3<f32>(0.60, 0.64, 0.68);
-        gnd_col = vec3<f32>(0.32, 0.34, 0.36);
-        sun_col = vec3<f32>(0.88, 0.92, 0.96) * 0.74;
-        fill_col = vec3<f32>(0.48, 0.52, 0.56) * 0.36;
+        sky_col = vec3<f32>(0.52, 0.55, 0.59);
+        gnd_col = vec3<f32>(0.26, 0.28, 0.30);
+        sun_col = vec3<f32>(0.84, 0.88, 0.92) * 0.68;
+        fill_col = vec3<f32>(0.44, 0.47, 0.51) * 0.30;
     }
 
     let base_col = in.color.rgb * (255.0 / 128.0) * draw.diffuse.rgb;

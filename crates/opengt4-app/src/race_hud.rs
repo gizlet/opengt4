@@ -312,9 +312,12 @@ pub fn draw_authentic_top_headers(
     ly + 66.0 * ui_s
 }
 
-/// Draw the iconic GT4 twin-pod analog gauge cluster (`panel_base.png` + `speed_*.png` +
-/// `rev_*.png` + `pedals.png` + `gear_base.png` + `tire_wear.png` + `fuel_a*` + `nos_a*` +
-/// `boost.png` + `g_meter_base.png` + `g_meter_point.png`).
+/// Draw the authentic GT4 HUD bottom instrument layout:
+/// - **Chase / ChaseFar**: unobstructed split PS2 GT4 Chase HUD — bottom-left vertical red/blue
+///   Brake/Throttle bars + compact tire/fuel/assist indicators, bottom-center slim G-force bar,
+///   bottom-right gear badge + digital speed + segmented horizontal digital tachometer bar.
+/// - **Bumper / Hood**: iconic centered twin-pod analog gauge cluster (`panel_base.png` +
+///   `speed_*.png` + `rev_*.png` + `pedals.png` + `gear_base.png` + `tire_wear.png` + `g_meter`).
 /// Returns the cluster top Y coordinate so overlays (grid card / pit banner) avoid overlap.
 pub fn draw_authentic_gauge_cluster(
     hud: &mut Hud2D,
@@ -324,6 +327,12 @@ pub fn draw_authentic_gauge_cluster(
     art: &RaceHudArt,
     zh: bool,
 ) -> f32 {
+    if matches!(
+        race.camera.mode,
+        opengt4_sim::race::RaceCameraMode::Chase | opengt4_sim::race::RaceCameraMode::ChaseFar
+    ) {
+        return draw_authentic_chase_hud(hud, fw, fh, race, art, zh);
+    }
     let ui_s = (fh / 480.0).clamp(0.85, 2.2);
     let p = race.player();
     let st = p.state;
@@ -678,4 +687,267 @@ fn draw_gauge_needle(
     // Metallic dark hub cap.
     hud.circle(cx, cy, 4.8 * ui_s, 14, [0.16, 0.18, 0.22, 0.98]);
     hud.circle(cx, cy, 2.2 * ui_s, 10, [0.68, 0.72, 0.78, 0.96]);
+}
+
+/// Authentic PS2 GT4 split Chase-Cam HUD:
+/// leaves the entire rear bumper, license plate, and brake lights 100% unobstructed while
+/// placing vertical red/blue Brake/Throttle bars + compact tires/fuel/assist lamps bottom-left,
+/// the slim lateral G-meter bottom-center, and gear + digital speed + 32-segment digital RPM bar
+/// bottom-right (matching real PS2 GT4 Chase view).
+fn draw_authentic_chase_hud(
+    hud: &mut Hud2D,
+    fw: f32,
+    fh: f32,
+    race: &RaceSession,
+    art: &RaceHudArt,
+    zh: bool,
+) -> f32 {
+    let ui_s = (fh / 480.0).clamp(0.85, 2.2);
+    let p = race.player();
+    let st = p.state;
+
+    // Soft bottom vignette band so edge HUD instruments stay crisp over bright or dark roads.
+    hud.rect_vgrad(
+        0.0,
+        fh - 68.0 * ui_s,
+        fw,
+        68.0 * ui_s,
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.46],
+    );
+
+    // === 1. Bottom-Left: Vertical Brake (red) & Throttle (ice-blue) Pedals ===
+    let pd_w = 22.0 * ui_s;
+    let pd_h = 56.0 * ui_s;
+    let pd_x = 16.0 * ui_s;
+    let pd_y = fh - pd_h - 14.0 * ui_s;
+    hud.rect(pd_x + 1.0 * ui_s, pd_y + 2.0 * ui_s, pd_w - 2.0 * ui_s, pd_h - 4.0 * ui_s, [0.03, 0.04, 0.06, 0.62]);
+    let bar_h = pd_h - 8.0 * ui_s;
+    let brk_frac = st.brake_applied.clamp(0.0, 1.0);
+    let thr_frac = st.throttle_applied.clamp(0.0, 1.0);
+    let brk_fill = bar_h * brk_frac;
+    let thr_fill = bar_h * thr_frac;
+    // Straight vertical solid gradient bars inside `pedals.png` matching real PS2 GT4 Chase HUD
+    // (`pedal_bar.png` is a curved arc for analog pods, so Chase view uses clean straight bars).
+    if brk_frac > 0.01 {
+        hud.rect_vgrad(
+            pd_x + 2.5 * ui_s,
+            pd_y + 4.0 * ui_s + (bar_h - brk_fill),
+            6.5 * ui_s,
+            brk_fill,
+            [1.0, 0.28, 0.18, 0.98],
+            [0.84, 0.08, 0.06, 0.98],
+        );
+    }
+    if thr_frac > 0.01 {
+        hud.rect_vgrad(
+            pd_x + 13.0 * ui_s,
+            pd_y + 4.0 * ui_s + (bar_h - thr_fill),
+            6.5 * ui_s,
+            thr_fill,
+            [0.80, 0.94, 1.0, 0.98],
+            [0.44, 0.72, 0.98, 0.98],
+        );
+    }
+    if let Some(pd) = art.pedals {
+        hud.sprite(pd.tex, pd_x, pd_y, pd_w, pd_h, 0.0, 0.0, 1.0, 1.0, [1.0, 1.0, 1.0, 0.92]);
+    }
+
+    // Compact 4-tire thermal/wear silhouette beside pedals (leaves center car zone wide open).
+    let tw_w = 27.0 * ui_s;
+    let tw_h = 46.0 * ui_s;
+    let tw_x = pd_x + pd_w + 10.0 * ui_s;
+    let tw_y = fh - tw_h - 14.0 * ui_s;
+    let wheel_boxes = [(0.03, 0.08), (0.76, 0.08), (0.03, 0.63), (0.76, 0.63)];
+    for (c, &(wx, wy)) in wheel_boxes.iter().enumerate() {
+        let tc = st.tire_temp_c[c];
+        let col = if tc < 55.0 {
+            [0.36, 0.74, 1.0, 0.95]
+        } else if tc < 98.0 {
+            [0.34, 0.92, 0.50, 0.95]
+        } else if tc < 116.0 {
+            [1.0, 0.74, 0.18, 0.95]
+        } else {
+            [1.0, 0.22, 0.18, 0.98]
+        };
+        let rx = tw_x + wx * tw_w;
+        let ry = tw_y + wy * tw_h;
+        let rw = 0.21 * tw_w;
+        let rh = 0.28 * tw_h;
+        let fill = if race.wear_fuel_enabled { rh * st.tire_wear[c].clamp(0.0, 1.0) } else { rh };
+        hud.rect(rx, ry, rw, rh, [0.06, 0.08, 0.12, 0.82]);
+        hud.rect(rx, ry + (rh - fill), rw, fill, col);
+    }
+    if let Some(tw_sp) = art.tire_wear {
+        hud.sprite(tw_sp.tex, tw_x, tw_y, tw_w, tw_h, 0.0, 0.0, 1.0, 1.0, [0.90, 0.94, 1.0, 0.92]);
+    }
+
+    // Segmented horizontal fuel bar (when enabled) or surface warning + classic GT4 warning lamps.
+    let info_x = tw_x + tw_w + 8.0 * ui_s;
+    let seg_y = fh - 48.0 * ui_s;
+    if race.wear_fuel_enabled {
+        let fuel_segs = 8usize;
+        let lit_segs = ((st.fuel.clamp(0.0, 1.0) * fuel_segs as f32).ceil() as usize).min(fuel_segs);
+        let seg_col = if st.fuel < 0.18 {
+            [1.0, 0.28, 0.20, 0.98]
+        } else {
+            [0.64, 0.82, 1.0, 0.95]
+        };
+        for i in 0..fuel_segs {
+            let sx = info_x + i as f32 * 7.5 * ui_s;
+            let col = if i < lit_segs { seg_col } else { [0.14, 0.16, 0.20, 0.55] };
+            hud.rect(sx, seg_y, 5.5 * ui_s, 8.0 * ui_s, col);
+        }
+    } else if st.surface != SurfaceKind::Asphalt {
+        let (surf_txt, surf_col) = match st.surface {
+            SurfaceKind::Curb => (if zh { "路肩" } else { "CURB" }, [1.0, 0.80, 0.26, 0.95]),
+            SurfaceKind::Wet => (if zh { "湿地" } else { "WET" }, [0.46, 0.84, 1.0, 0.95]),
+            SurfaceKind::Dirt => (if zh { "砂石" } else { "DIRT" }, [0.90, 0.68, 0.40, 0.95]),
+            SurfaceKind::Snow => (if zh { "冰雪" } else { "SNOW" }, [0.84, 0.94, 1.0, 0.95]),
+            SurfaceKind::OffTrack => (if zh { "草地" } else { "OFF" }, [1.0, 0.42, 0.30, 0.96]),
+            SurfaceKind::Asphalt => ("", [1.0; 4]),
+        };
+        hud.text_shadow(surf_txt, info_x, seg_y - 2.0 * ui_s, 1.05 * ui_s, surf_col);
+    }
+    let lamp_y = fh - 32.0 * ui_s;
+    let lamp_sz = 16.0 * ui_s;
+    if let Some(asm) = art.sign_asm {
+        let col = if st.tcs_active {
+            [1.0, 0.80, 0.18, 1.0]
+        } else if st.tcs_enabled {
+            [0.86, 0.90, 0.96, 0.72]
+        } else {
+            [0.45, 0.48, 0.52, 0.24]
+        };
+        hud.sprite(asm.tex, info_x, lamp_y, lamp_sz, lamp_sz, 0.0, 0.0, 1.0, 1.0, col);
+    }
+    if let Some(brk) = art.sign_brake {
+        let col = if st.abs_active {
+            [1.0, 0.28, 0.18, 1.0]
+        } else if st.abs_enabled {
+            [0.86, 0.90, 0.96, 0.72]
+        } else {
+            [0.45, 0.48, 0.52, 0.24]
+        };
+        hud.sprite(brk.tex, info_x + 20.0 * ui_s, lamp_y, lamp_sz, lamp_sz, 0.0, 0.0, 1.0, 1.0, col);
+    }
+    if let Some(oil) = art.sign_oil {
+        let hot = st.rpm > p.specs.redline_rpm * 0.98 || st.fuel < 0.08;
+        let col = if hot {
+            [1.0, 0.62, 0.14, 0.98]
+        } else {
+            [0.72, 0.76, 0.82, 0.52]
+        };
+        hud.sprite(oil.tex, info_x + 40.0 * ui_s, lamp_y + 1.0 * ui_s, lamp_sz, lamp_sz * 0.85, 0.0, 0.0, 1.0, 1.0, col);
+    }
+
+    // === 2. Bottom-Center: Ultra-slim Lateral G-Force Bar directly below rear bumper ===
+    if let Some(gb) = art.g_meter_base {
+        let gw = gb.w as f32 * 0.90 * ui_s;
+        let gh = gb.h as f32 * 0.88 * ui_s;
+        let gx = (fw - gw) * 0.5;
+        let gy = fh - gh - 4.0 * ui_s;
+        hud.sprite(gb.tex, gx, gy, gw, gh, 0.0, 0.0, 1.0, 1.0, [1.0, 1.0, 1.0, 0.86]);
+        let g_norm = (st.g_lat / 2.0).clamp(-1.0, 1.0);
+        let px = gx + gw * (0.5 + g_norm * 0.44);
+        let py = gy + gh * 0.36;
+        if let Some(pt) = art.g_meter_point {
+            let pw = pt.w as f32 * 1.05 * ui_s;
+            let ph = pt.h as f32 * 1.05 * ui_s;
+            hud.sprite(pt.tex, px - pw * 0.5, py - ph * 0.5, pw, ph, 0.0, 0.0, 1.0, 1.0, [0.76, 0.92, 1.0, 1.0]);
+        } else {
+            hud.circle(px, py, 3.0 * ui_s, 10, [0.76, 0.92, 1.0, 1.0]);
+        }
+    }
+
+    // === 3. Bottom-Right: Compact Gear Box + Digital Speed + 32-Segment Digital Tachometer ===
+    let rx = fw - 16.0 * ui_s;
+    let max_rpm = (p.specs.redline_rpm * 1.18).max(p.specs.rev_limit_rpm).max(4000.0);
+    let rpm_frac = (st.rpm / max_rpm).clamp(0.0, 1.0);
+    let red_frac = (p.specs.redline_rpm / max_rpm).clamp(0.68, 0.88);
+    let near_redline = st.rpm >= p.specs.redline_rpm * 0.96
+        && st.gear >= 1
+        && st.gear < p.specs.max_gear() as i8
+        && race.phase == RacePhase::Racing;
+    let shift_flash = near_redline && ((race.race_clock * 11.0) as u32) % 2 == 0;
+
+    // 32-segment horizontal digital RPM strip along the bottom-right edge (exact GT4 signature).
+    let seg_count = 32usize;
+    let bar_w = 166.0 * ui_s;
+    let bar_x = rx - bar_w;
+    let bar_y = fh - 22.0 * ui_s;
+    let bar_h_rpm = 8.0 * ui_s;
+    let step = bar_w / seg_count as f32;
+    let tick_w = (step * 0.68).max(1.5);
+    let red_start_seg = ((red_frac * seg_count as f32).floor() as usize).clamp(1, seg_count - 1);
+    let lit_rpm_segs = ((rpm_frac * seg_count as f32).round() as usize).min(seg_count);
+    // Crisp redline accent line directly above the redline zone ticks (just like PS2 GT4).
+    let red_x = bar_x + red_start_seg as f32 * step;
+    hud.rect(red_x, bar_y - 3.0 * ui_s, rx - red_x, 2.0 * ui_s, [0.92, 0.16, 0.14, 0.92]);
+    for i in 0..seg_count {
+        let sx = bar_x + i as f32 * step;
+        let col = if i < lit_rpm_segs {
+            if i >= red_start_seg {
+                [1.0, 0.24, 0.16, 1.0]
+            } else {
+                [0.72, 0.88, 1.0, 0.96]
+            }
+        } else {
+            [0.08, 0.10, 0.14, 0.56]
+        };
+        hud.rect(sx, bar_y, tick_w, bar_h_rpm, col);
+    }
+
+    // Gear badge + smoked digital speed plate right above the segmented RPM strip.
+    let spd_w = 90.0 * ui_s;
+    let spd_h = 26.0 * ui_s;
+    let spd_x = rx - spd_w;
+    let spd_y = bar_y - spd_h - 6.0 * ui_s;
+    hud.rect(spd_x, spd_y, spd_w, spd_h, [0.03, 0.04, 0.06, 0.64]);
+    let kmh_str = format!("{}", st.speed_kmh().max(0.0).round() as i32);
+    hud.race_num_right(1, &kmh_str, rx - 32.0 * ui_s, spd_y + 2.0 * ui_s, 22.0 * ui_s, [0.76, 0.90, 1.0, 1.0]);
+    hud.text_plain_ttf("km/h", rx - 29.0 * ui_s, spd_y + 13.0 * ui_s, 0.84 * ui_s, [0.76, 0.82, 0.88, 0.92]);
+
+    let gb_w = 24.0 * ui_s;
+    let gb_h = 26.0 * ui_s;
+    let gb_x = spd_x - gb_w - 6.0 * ui_s;
+    let gb_y = spd_y;
+    if let Some(gb) = art.gear_base {
+        let tint = if shift_flash { [1.0, 0.44, 0.24, 0.98] } else { [0.80, 0.86, 0.96, 0.92] };
+        hud.sprite(gb.tex, gb_x, gb_y, gb_w, gb_h, 0.0, 0.0, 1.0, 1.0, tint);
+    } else {
+        hud.rect(gb_x, gb_y, gb_w, gb_h, [0.55, 0.62, 0.72, 0.82]);
+    }
+    hud.race_num_center(
+        5,
+        st.gear_label(),
+        gb_x + gb_w * 0.5,
+        gb_y + 1.0 * ui_s,
+        22.0 * ui_s,
+        if shift_flash { [1.0, 0.98, 0.86, 1.0] } else { [0.08, 0.10, 0.14, 1.0] },
+    );
+    // Subtle shift-up LED dot to the left of the gear badge (exact PS2 GT4 detail).
+    let dot_col = if shift_flash {
+        [1.0, 0.24, 0.16, 1.0]
+    } else {
+        [0.06, 0.07, 0.09, 0.78]
+    };
+    hud.circle(gb_x - 8.0 * ui_s, gb_y + gb_h - 6.0 * ui_s, 3.0 * ui_s, 10, dot_col);
+
+    // Optional compact Boost / NOS micro-bars tucked neatly above the speed readout.
+    let mut aux_y = spd_y - 9.0 * ui_s;
+    if p.specs.is_forced_induction {
+        let b_norm = ((st.boost_bar + 0.55) / 1.85).clamp(0.0, 1.0);
+        hud.rect(spd_x, aux_y, spd_w, 4.5 * ui_s, [0.04, 0.05, 0.08, 0.65]);
+        hud.rect(spd_x, aux_y, spd_w * b_norm, 4.5 * ui_s, [1.0, 0.64, 0.22, 0.92]);
+        aux_y -= 7.0 * ui_s;
+    }
+    if p.specs.nos_boost_n > 1.0 {
+        let n_norm = st.nos_remaining.clamp(0.0, 1.0);
+        hud.rect(spd_x, aux_y, spd_w, 4.5 * ui_s, [0.04, 0.05, 0.08, 0.65]);
+        let nc = if st.nos_active { [0.44, 0.98, 1.0, 1.0] } else { [0.24, 0.68, 1.0, 0.92] };
+        hud.rect(spd_x, aux_y, spd_w * n_norm, 4.5 * ui_s, nc);
+    }
+
+    spd_y - 12.0 * ui_s
 }

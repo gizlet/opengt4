@@ -1240,13 +1240,20 @@ pub fn draw_race_hud_ex(
         }
     }
 
-    // Aerodynamic Slipstream Draft Pill (cleanly above the bottom gauge cluster, zero overlap).
+    // Aerodynamic Slipstream Draft Pill (cleanly above bottom HUD, clear of car bumper in Chase).
     if race.phase == RacePhase::Racing && st.slipstream_factor > 0.22 {
         let a = ((st.slipstream_factor - 0.20) / 0.80).clamp(0.35, 1.0);
         let dw = 126.0 * s;
         let dh = 24.0 * s;
         let dx = (fw - dw) * 0.5;
-        let dy = fh - 142.0 * s;
+        let dy = if matches!(
+            race.camera.mode,
+            opengt4_sim::race::RaceCameraMode::Chase | opengt4_sim::race::RaceCameraMode::ChaseFar
+        ) {
+            86.0 * s
+        } else {
+            fh - 142.0 * s
+        };
         hud.rect(dx, dy, dw, dh, [0.02, 0.14, 0.24, 0.82 * a]);
         hud.rect_outline(dx, dy, dw, dh, 1.3, [0.26, 0.88, 1.0, 0.96 * a]);
         hud.text_center(
@@ -1275,109 +1282,76 @@ pub fn draw_race_hud_ex(
         draw_pit_menu_overlay(hud, fw, fh, s, race, zh);
     }
 
-    // Authentic GT4 frosted charcoal-silver Pause Overlay (compact 6-row primary view +
-    // clean two-column Options sub-panel, high-contrast pearl-white active pill with dark ink).
+    // Authentic PS2 GT4 smoked-black borderless Pause Overlay with champagne-gold active pill
+    // and brushed-silver metallic pills (matching real PS2 GT4 pause overlay + compact Options).
     if race.phase == RacePhase::Paused {
-        hud.rect(0.0, 0.0, fw, fh, [0.02, 0.02, 0.03, 0.56]);
+        hud.rect(0.0, 0.0, fw, fh, [0.01, 0.015, 0.02, 0.42]);
         let narrow = fw <= 700.0;
         if !extras.pause_options {
             let items: [&str; PAUSE_ITEM_COUNT] = [
-                tr(zh, "RESUME RACE", "继续比赛"),
-                tr(zh, "RESTART", "重新开始"),
-                tr(zh, "INSTANT REPLAY", "即时回放"),
-                tr(zh, "OPTIONS", "驾驶与画面设置"),
-                tr(zh, "EXIT TO MENU", "返回展厅"),
-                tr(zh, "QUIT GAME", "退出游戏"),
+                tr(zh, "Resume", "继续比赛"),
+                tr(zh, "Restart", "重新开始"),
+                tr(zh, "Instant Replay", "即时回放"),
+                tr(zh, "Options", "选项设置"),
+                tr(zh, "Exit to Menu", "返回展厅"),
+                tr(zh, "Quit", "退出游戏"),
             ];
-            let mw = if narrow { 368.0 * s } else { 408.0 * s };
-            let hdr_h = 54.0 * s;
-            let row_h = 40.0 * s;
-            let foot_h = 34.0 * s;
-            let mh = hdr_h + 16.0 * s + PAUSE_ITEM_COUNT as f32 * row_h + foot_h;
+            let mw = if narrow { 296.0 * s } else { 336.0 * s };
+            let hdr_h = 38.0 * s;
+            let row_h = 36.0 * s;
+            let foot_h = 26.0 * s;
+            let mh = hdr_h + 8.0 * s + PAUSE_ITEM_COUNT as f32 * row_h + foot_h;
             let mx = (fw - mw) * 0.5;
-            let my = (fh - mh) * 0.5;
+            let my = (fh - mh) * 0.46;
 
-            // Subtle drop shadow + smoked charcoal-glass card + brushed-silver hairline frame.
-            hud.rect(mx + 4.0 * s, my + 6.0 * s, mw, mh, [0.0, 0.0, 0.0, 0.48]);
-            hud.rect(mx, my, mw, mh, [0.09, 0.10, 0.12, 0.92]);
-            hud.rect(mx, my, mw, hdr_h, [0.14, 0.14, 0.16, 0.98]);
-            // Signature GT blue/red accent bar on header left edge.
-            hud.rect(mx, my, 5.0 * s, hdr_h * 0.5, [0.14, 0.36, 0.80, 1.0]);
-            hud.rect(mx, my + hdr_h * 0.5, 5.0 * s, hdr_h * 0.5, [0.84, 0.18, 0.16, 1.0]);
-            hud.rect(mx, my + hdr_h, mw, 1.2, [0.76, 0.78, 0.82, 0.45]);
-            hud.rect_outline(mx, my, mw, mh, 1.2, [0.78, 0.80, 0.84, 0.58]);
-
-            hud.text_shadow(
-                tr(zh, "PAUSED", "比赛暂停"),
-                mx + 20.0 * s,
-                my + 15.0 * s,
-                2.35 * s,
-                [0.96, 0.97, 0.99, 1.0],
+            // Soft drop shadow + borderless smoked-black translucent glass card (real PS2 GT4 look).
+            hud.rect(mx + 3.0 * s, my + 5.0 * s, mw, mh, [0.0, 0.0, 0.0, 0.36]);
+            hud.rect_vgrad(
+                mx,
+                my,
+                mw,
+                mh,
+                [0.05, 0.052, 0.06, 0.84],
+                [0.02, 0.022, 0.028, 0.88],
             );
-            let cname_fit = hud.truncate_text(&race.course_name, 1.35 * s, mw * 0.48);
-            hud.text_right(
-                &cname_fit,
-                mx + mw - 18.0 * s,
-                my + 20.0 * s,
-                1.35 * s,
-                [0.74, 0.76, 0.80, 0.92],
+
+            hud.text_center(
+                tr(zh, "PAUSED", "暂停"),
+                fw * 0.5,
+                my + 10.0 * s,
+                1.95 * s,
+                [0.64, 0.66, 0.70, 0.96],
             );
 
             for (i, label) in items.iter().enumerate() {
-                let ry = my + hdr_h + 10.0 * s + i as f32 * row_h;
+                let ry = my + hdr_h + 2.0 * s + i as f32 * row_h;
                 let sel = i == pause_sel.min(PAUSE_ITEM_COUNT - 1);
-                let pill_x = mx + 16.0 * s;
-                let pill_w = mw - 32.0 * s;
-                let pill_h = row_h - 7.0 * s;
-                if sel {
-                    hud.rect(pill_x, ry, pill_w, pill_h, [0.93, 0.94, 0.96, 0.97]);
-                    hud.rect(pill_x, ry, 5.0 * s, pill_h, [0.86, 0.64, 0.16, 1.0]);
-                    hud.text_plain_ttf(
-                        label,
-                        pill_x + 18.0 * s,
-                        ry + 9.0 * s,
-                        1.85 * s,
-                        [0.08, 0.09, 0.11, 1.0],
-                    );
-                    if i == 3 {
-                        hud.text_right_plain_ttf(
-                            ">",
-                            pill_x + pill_w - 14.0 * s,
-                            ry + 9.0 * s,
-                            1.85 * s,
-                            [0.42, 0.44, 0.48, 1.0],
-                        );
-                    }
+                let pill_x = mx + 22.0 * s;
+                let pill_w = mw - 44.0 * s;
+                let pill_h = row_h - 8.0 * s;
+                draw_gt4_metallic_pill(hud, pill_x, ry, pill_w, pill_h, sel);
+                let txt = if i == 3 {
+                    format!("{label}  >")
                 } else {
-                    hud.rect(pill_x, ry, pill_w, pill_h, [0.14, 0.15, 0.18, 0.52]);
-                    hud.text_shadow(
-                        label,
-                        pill_x + 18.0 * s,
-                        ry + 9.0 * s,
-                        1.78 * s,
-                        [0.86, 0.88, 0.92, 0.94],
-                    );
-                    if i == 3 {
-                        hud.text_right(
-                            ">",
-                            pill_x + pill_w - 14.0 * s,
-                            ry + 9.0 * s,
-                            1.78 * s,
-                            [0.62, 0.64, 0.68, 0.85],
-                        );
-                    }
-                }
+                    (*label).to_string()
+                };
+                let ty = ry + (pill_h - 15.0 * s) * 0.5;
+                hud.text_center_plain_ttf(
+                    &txt,
+                    fw * 0.5,
+                    ty,
+                    1.78 * s,
+                    if sel { [0.06, 0.04, 0.02, 1.0] } else { [0.08, 0.09, 0.11, 1.0] },
+                );
             }
 
-            let fy = my + mh - foot_h;
-            hud.rect(mx, fy, mw, foot_h, [0.05, 0.055, 0.065, 0.96]);
-            hud.rect(mx, fy, mw, 1.0, [0.40, 0.42, 0.46, 0.45]);
+            let fy = my + mh - foot_h + 4.0 * s;
             hud.text_center(
-                tr(zh, "D-PAD: SELECT   A: CONFIRM   B/START: RESUME", "方向: 选择   A: 确认   B/START: 继续"),
+                tr(zh, "A: SELECT   B / START: RESUME", "A: 确认   B / START: 继续"),
                 fw * 0.5,
-                fy + 10.0 * s,
-                1.22 * s,
-                [0.72, 0.75, 0.80, 0.90],
+                fy,
+                1.12 * s,
+                [0.68, 0.70, 0.75, 0.84],
             );
         } else {
             let on = tr(zh, "ON", "开");
@@ -1385,83 +1359,84 @@ pub fn draw_race_hud_ex(
             let scale_pct = (render_scale.clamp(0.5, 1.0) * 100.0).round() as u32;
             let opt_rows: [(&str, String, bool); PAUSE_OPT_ITEM_COUNT] = [
                 (
-                    tr(zh, "GEARBOX", "变速箱"),
-                    if st.auto_transmission { tr(zh, "AUTO (AT)", "自动 (AT)") } else { tr(zh, "MANUAL (MT)", "手动 (MT)") }.to_string(),
+                    tr(zh, "Gearbox", "变速箱"),
+                    if st.auto_transmission { tr(zh, "Auto (AT)", "自动 (AT)") } else { tr(zh, "Manual (MT)", "手动 (MT)") }.to_string(),
                     true,
                 ),
                 (tr(zh, "TCS", "牵引力 TCS"), if st.tcs_enabled { on } else { off }.to_string(), true),
                 (tr(zh, "ABS", "防抱死 ABS"), if st.abs_enabled { on } else { off }.to_string(), true),
-                (tr(zh, "RENDER SCALE", "渲染精度"), format!("{scale_pct}%"), true),
+                (tr(zh, "Render Scale", "渲染精度"), format!("{scale_pct}%"), true),
                 (
-                    tr(zh, "QUALITY", "画质预设"),
+                    tr(zh, "Quality", "画质预设"),
                     if extras.quality_label.is_empty() { "AUTO" } else { extras.quality_label }.to_string(),
                     true,
                 ),
-                (tr(zh, "MIRROR", "后视镜"), if extras.mirror_on { on } else { off }.to_string(), true),
-                (tr(zh, "PERF HUD", "性能监测条"), if extras.show_fps { on } else { off }.to_string(), true),
-                (tr(zh, "LANGUAGE", "界面语言"), if zh { "中文" } else { "ENGLISH" }.to_string(), true),
-                (tr(zh, "AUDIO", "声音"), if muted { tr(zh, "MUTED", "静音") } else { on }.to_string(), true),
-                (tr(zh, "NEXT BGM", "切换配乐"), bgm_label.unwrap_or("--").to_string(), false),
-                (tr(zh, "BACK", "返回暂停菜单"), String::new(), false),
+                (tr(zh, "Mirror", "车头后视镜"), if extras.mirror_on { on } else { off }.to_string(), true),
+                (tr(zh, "Perf HUD", "性能监测条"), if extras.show_fps { on } else { off }.to_string(), true),
+                (tr(zh, "Language", "界面语言"), if zh { "中文" } else { "English" }.to_string(), true),
+                (tr(zh, "Audio", "声音"), if muted { tr(zh, "Muted", "静音") } else { on }.to_string(), true),
+                (tr(zh, "Next BGM", "切换配乐"), bgm_label.unwrap_or("--").to_string(), false),
+                (tr(zh, "Back", "返回暂停菜单"), String::new(), false),
             ];
-            let mw = if narrow { 460.0 * s } else { 520.0 * s };
-            let hdr_h = 50.0 * s;
+            let mw = if narrow { 440.0 * s } else { 500.0 * s };
+            let hdr_h = 44.0 * s;
             let row_h = 33.0 * s;
-            let foot_h = 32.0 * s;
-            let mh = hdr_h + 14.0 * s + PAUSE_OPT_ITEM_COUNT as f32 * row_h + foot_h;
+            let foot_h = 28.0 * s;
+            let mh = hdr_h + 10.0 * s + PAUSE_OPT_ITEM_COUNT as f32 * row_h + foot_h;
             let mx = (fw - mw) * 0.5;
             let my = (fh - mh) * 0.5;
 
-            hud.rect(mx + 4.0 * s, my + 6.0 * s, mw, mh, [0.0, 0.0, 0.0, 0.48]);
-            hud.rect(mx, my, mw, mh, [0.09, 0.10, 0.12, 0.94]);
-            hud.rect(mx, my, mw, hdr_h, [0.14, 0.14, 0.16, 0.98]);
-            hud.rect(mx, my, 5.0 * s, hdr_h, [0.86, 0.64, 0.16, 1.0]);
-            hud.rect(mx, my + hdr_h, mw, 1.2, [0.76, 0.78, 0.82, 0.45]);
-            hud.rect_outline(mx, my, mw, mh, 1.2, [0.78, 0.80, 0.84, 0.58]);
-            hud.text_shadow(
-                tr(zh, "RACE OPTIONS", "驾驶与画面设置"),
-                mx + 20.0 * s,
-                my + 14.0 * s,
-                2.15 * s,
-                [0.96, 0.97, 0.99, 1.0],
+            hud.rect(mx + 3.0 * s, my + 5.0 * s, mw, mh, [0.0, 0.0, 0.0, 0.38]);
+            hud.rect_vgrad(
+                mx,
+                my,
+                mw,
+                mh,
+                [0.06, 0.064, 0.074, 0.88],
+                [0.025, 0.028, 0.035, 0.92],
+            );
+            hud.rect(mx + 18.0 * s, my + hdr_h - 1.0, mw - 36.0 * s, 1.0, [0.58, 0.60, 0.65, 0.35]);
+            hud.text_center(
+                tr(zh, "OPTIONS", "选项设置"),
+                fw * 0.5,
+                my + 12.0 * s,
+                1.95 * s,
+                [0.86, 0.88, 0.92, 0.98],
             );
 
             for (i, (label, val, toggle)) in opt_rows.iter().enumerate() {
-                let ry = my + hdr_h + 8.0 * s + i as f32 * row_h;
+                let ry = my + hdr_h + 6.0 * s + i as f32 * row_h;
                 let sel = i == extras.pause_opt_sel.min(PAUSE_OPT_ITEM_COUNT - 1);
-                let pill_x = mx + 14.0 * s;
-                let pill_w = mw - 28.0 * s;
-                let pill_h = row_h - 5.0 * s;
+                let pill_x = mx + 18.0 * s;
+                let pill_w = mw - 36.0 * s;
+                let pill_h = row_h - 6.0 * s;
                 if sel {
-                    hud.rect(pill_x, ry, pill_w, pill_h, [0.93, 0.94, 0.96, 0.97]);
-                    hud.rect(pill_x, ry, 4.5 * s, pill_h, [0.86, 0.64, 0.16, 1.0]);
-                    hud.text_plain_ttf(label, pill_x + 16.0 * s, ry + 7.0 * s, 1.55 * s, [0.08, 0.09, 0.11, 1.0]);
+                    draw_gt4_metallic_pill(hud, pill_x, ry, pill_w, pill_h, true);
+                    hud.text_plain_ttf(label, pill_x + 18.0 * s, ry + 6.0 * s, 1.52 * s, [0.06, 0.04, 0.02, 1.0]);
                     if !val.is_empty() {
                         let vtxt = if *toggle { format!("< {val} >") } else { val.clone() };
-                        let fit = hud.truncate_text(&vtxt, 1.55 * s, pill_w * 0.48);
-                        hud.text_right_plain_ttf(&fit, pill_x + pill_w - 14.0 * s, ry + 7.0 * s, 1.55 * s, [0.58, 0.36, 0.04, 1.0]);
+                        let fit = hud.truncate_text(&vtxt, 1.52 * s, pill_w * 0.48);
+                        hud.text_right_plain_ttf(&fit, pill_x + pill_w - 18.0 * s, ry + 6.0 * s, 1.52 * s, [0.12, 0.07, 0.01, 1.0]);
                     }
                 } else {
                     if i % 2 == 0 {
-                        hud.rect(pill_x, ry, pill_w, pill_h, [0.13, 0.14, 0.17, 0.40]);
+                        hud.rect(pill_x + 6.0 * s, ry, pill_w - 12.0 * s, pill_h, [0.12, 0.13, 0.16, 0.38]);
                     }
-                    hud.text_shadow(label, pill_x + 16.0 * s, ry + 7.0 * s, 1.52 * s, [0.82, 0.85, 0.90, 0.94]);
+                    hud.text_shadow(label, pill_x + 18.0 * s, ry + 6.0 * s, 1.50 * s, [0.84, 0.86, 0.90, 0.94]);
                     if !val.is_empty() {
-                        let fit = hud.truncate_text(val, 1.52 * s, pill_w * 0.48);
-                        hud.text_right(&fit, pill_x + pill_w - 14.0 * s, ry + 7.0 * s, 1.52 * s, [0.94, 0.80, 0.38, 0.95]);
+                        let fit = hud.truncate_text(val, 1.50 * s, pill_w * 0.48);
+                        hud.text_right(&fit, pill_x + pill_w - 18.0 * s, ry + 6.0 * s, 1.50 * s, [0.92, 0.76, 0.34, 0.96]);
                     }
                 }
             }
 
-            let fy = my + mh - foot_h;
-            hud.rect(mx, fy, mw, foot_h, [0.05, 0.055, 0.065, 0.96]);
-            hud.rect(mx, fy, mw, 1.0, [0.40, 0.42, 0.46, 0.45]);
+            let fy = my + mh - foot_h + 5.0 * s;
             hud.text_center(
                 tr(zh, "LEFT/RIGHT: ADJUST   A: TOGGLE   B: BACK", "左右: 调整   A: 切换   B: 返回"),
                 fw * 0.5,
-                fy + 9.0 * s,
-                1.20 * s,
-                [0.72, 0.75, 0.80, 0.90],
+                fy,
+                1.14 * s,
+                [0.68, 0.70, 0.76, 0.86],
             );
         }
     }
@@ -2648,5 +2623,78 @@ pub fn draw_prize_reveal_screen(hud: &mut Hud2D, w: i32, h: i32, art: &UiArt, st
         fh - bot_h + 10.0 * ui_s,
         1.18 * ui_s,
         [0.96, 0.92, 0.70, blink],
+    );
+}
+
+/// Draw an authentic PS2 GT4 seamless rounded-cap metallic pill button:
+/// - `selected = true`: glossy champagne-gold pill (`#E6B658` -> `#9A661A`)
+/// - `selected = false`: brushed silver-grey pill (`#B8BDC4` -> `#7A8088`)
+fn draw_gt4_metallic_pill(hud: &mut Hud2D, x: f32, y: f32, w: f32, h: f32, selected: bool) {
+    let r = (h * 0.5).max(2.0);
+    let cy = y + r;
+    let body_x = x + r;
+    let body_w = (w - h).max(0.0);
+
+    let (rim, top, bot, gloss) = if selected {
+        (
+            [0.24, 0.14, 0.03, 0.96],
+            [0.92, 0.72, 0.34, 0.98],
+            [0.54, 0.34, 0.08, 0.98],
+            [1.00, 0.92, 0.68, 0.42],
+        )
+    } else {
+        (
+            [0.14, 0.15, 0.18, 0.92],
+            [0.78, 0.80, 0.84, 0.96],
+            [0.44, 0.47, 0.51, 0.96],
+            [0.96, 0.98, 1.00, 0.34],
+        )
+    };
+
+    // Subtle dark drop shadow + outer beveled capsule rim.
+    hud.circle(x + r, cy + 1.5, r + 1.1, 16, [0.0, 0.0, 0.0, 0.36]);
+    hud.circle(x + w - r, cy + 1.5, r + 1.1, 16, [0.0, 0.0, 0.0, 0.36]);
+    hud.rect(body_x, y + 0.5, body_w, h + 2.0, [0.0, 0.0, 0.0, 0.36]);
+
+    hud.circle(x + r, cy, r + 0.9, 16, rim);
+    hud.circle(x + w - r, cy, r + 0.9, 16, rim);
+    hud.rect(body_x, y - 0.9, body_w, h + 1.8, rim);
+
+    // Seamless vertical-gradient capsule body (horizontal slices follow the exact circular end
+    // profile so the metallic shading flows continuously across both rounded caps with zero seam).
+    let ir = (r - 0.8).max(1.5);
+    let slices = 10usize;
+    let lerp4 = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            a[3] + (b[3] - a[3]) * t,
+        ]
+    };
+    for i in 0..slices {
+        let f0 = i as f32 / slices as f32;
+        let f1 = (i + 1) as f32 / slices as f32;
+        let fm = (f0 + f1) * 0.5;
+        let dy_norm = (fm * 2.0 - 1.0).clamp(-1.0, 1.0);
+        let cap_x = (1.0 - dy_norm * dy_norm).max(0.0).sqrt() * ir;
+        let sy0 = cy - ir + f0 * (2.0 * ir);
+        let sh = (f1 - f0) * (2.0 * ir) + 0.35;
+        let sx = body_x - cap_x;
+        let sw = body_w + cap_x * 2.0;
+        let c0 = lerp4(top, bot, f0);
+        let c1 = lerp4(top, bot, f1);
+        hud.rect_vgrad(sx, sy0, sw, sh, c0, c1);
+    }
+
+    // Upper horizontal glossy highlight bar (follows inner pill contour cleanly).
+    let gh = (h * 0.30).max(2.0);
+    hud.rect_vgrad(
+        body_x - ir * 0.52,
+        y + 2.2,
+        body_w + ir * 1.04,
+        gh,
+        gloss,
+        [gloss[0], gloss[1], gloss[2], 0.0],
     );
 }

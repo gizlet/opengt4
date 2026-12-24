@@ -125,6 +125,49 @@ impl Default for WheelPlacement {
     }
 }
 
+impl WheelPlacement {
+    /// Override heuristic wheel estimates with exact factory axle, track, and tire dimensions
+    /// from `SpecDB` (`CHASSIS.dbt` + `FRONTTIRE`/`REARTIRE` → `TIRESIZE.dbt`).
+    ///
+    /// GT4 `CAR4` car bodies are authored with `(0, 0, 0)` at the wheelbase midpoint, so
+    /// `±wheelbase_mm / 2000` aligns directly with every vehicle's front and rear wheel arches
+    /// (including Kei cars, hatchbacks, wagons, and vintage vehicles whose closed wheelwells
+    /// or wide side mirrors mislead vertex-gap heuristics).
+    pub fn refine_from_specdb(&mut self, rec: &crate::specdb::CarSpecRecord, bounds: Aabb) {
+        if (1200..=4500).contains(&rec.wheelbase_mm) {
+            let half_wb = rec.wheelbase_mm as f32 * 0.0005;
+            if !bounds.is_valid()
+                || (-half_wb >= bounds.min[2] - 0.35 && half_wb <= bounds.max[2] + 0.35)
+            {
+                self.front_z = -half_wb;
+                self.rear_z = half_wb;
+            }
+        }
+        if (360..=1350).contains(&rec.front_tire_diam_mm) {
+            self.radius_front = (rec.front_tire_diam_mm as f32 * 0.0005).clamp(0.18, 0.68);
+        }
+        if (360..=1350).contains(&rec.rear_tire_diam_mm) {
+            self.radius_rear = (rec.rear_tire_diam_mm as f32 * 0.0005).clamp(0.18, 0.68);
+        }
+        if (40..=450).contains(&rec.front_tire_width_mm) {
+            self.width_front = (rec.front_tire_width_mm as f32 * 0.001).clamp(0.045, 0.42);
+        }
+        if (40..=450).contains(&rec.rear_tire_width_mm) {
+            self.width_rear = (rec.rear_tire_width_mm as f32 * 0.001).clamp(0.045, 0.44);
+        }
+        if (900..=2600).contains(&rec.front_width_mm) {
+            let rw = if (900..=2600).contains(&rec.rear_width_mm) {
+                rec.rear_width_mm as f32
+            } else {
+                rec.front_width_mm as f32
+            };
+            let outer_half = 0.5 * (rec.front_width_mm as f32 + rw) * 0.0005;
+            let avg_w = 0.5 * (self.width_front + self.width_rear);
+            self.half_track = (outer_half - avg_w * 0.50).clamp(0.45, 1.15);
+        }
+    }
+}
+
 /// Complete decoded vehicle asset from a `CAR4` file (body, optional wheel meshes,
 /// factory paint variation count, and detected wheel hub layout).
 #[derive(Debug, Clone)]
@@ -727,7 +770,7 @@ fn estimate_wheel_placement(
     skip: &[usize],
     bounds: Aabb,
 ) -> WheelPlacement {
-    // Compute robust body width/length excluding side mirrors (y > 0.85) and stray wing verts.
+    // Compute robust lower-body width/length excluding side mirrors (y > 0.58) and stray wing verts.
     let mut xs_body = Vec::new();
     let mut zs_body = Vec::new();
     for (si, shape) in body.shapes.iter().enumerate() {
@@ -737,7 +780,7 @@ fn estimate_wheel_placement(
         for pkt in &shape.packets {
             for v in &pkt.vertices {
                 if v.pos[0].abs() < 1.35 && v.pos[1] >= 0.05 && v.pos[1] <= 1.8 && v.pos[2].abs() < 3.4 {
-                    if v.pos[1] <= 0.80 && v.pos[0].abs() >= 0.25 {
+                    if v.pos[1] <= 0.58 && v.pos[0].abs() >= 0.25 {
                         xs_body.push(v.pos[0].abs());
                     }
                     if v.pos[1] <= 0.85 {
@@ -749,43 +792,43 @@ fn estimate_wheel_placement(
     }
     let half_w = if xs_body.len() >= 16 {
         xs_body.sort_by(f32::total_cmp);
-        xs_body[(xs_body.len() * 92) / 100].clamp(0.62, 1.08)
+        xs_body[(xs_body.len() * 92) / 100].clamp(0.56, 1.08)
     } else {
-        (0.5 * bounds.size()[0]).clamp(0.62, 1.08)
+        (0.5 * bounds.size()[0]).clamp(0.56, 1.08)
     };
     let (z_min, z_max) = if zs_body.len() >= 16 {
         zs_body.sort_by(f32::total_cmp);
         let lo = zs_body[zs_body.len() / 50];
         let hi = zs_body[(zs_body.len() * 49) / 50];
-        if hi - lo >= 2.4 { (lo, hi) } else { (bounds.min[2], bounds.max[2]) }
+        if hi - lo >= 2.0 { (lo, hi) } else { (bounds.min[2], bounds.max[2]) }
     } else {
         (bounds.min[2], bounds.max[2])
     };
-    let len = (z_max - z_min).clamp(2.8, 5.4);
+    let len = (z_max - z_min).clamp(2.1, 5.6);
 
-    let mut diam_f = 0.62f32;
-    let mut diam_r = 0.63f32;
+    let mut diam_f = 0.60f32;
+    let mut diam_r = 0.60f32;
     if car_data.len() >= 0xA0 {
         let df = r_f32(car_data, 0x98);
         let dr = r_f32(car_data, 0x9C);
-        if (0.48..=0.72).contains(&df) {
+        if (0.38..=1.05).contains(&df) {
             diam_f = df;
         }
-        if (0.48..=0.78).contains(&dr) {
-            diam_r = dr.clamp(diam_f * 0.96, diam_f * 1.12);
+        if (0.38..=1.05).contains(&dr) {
+            diam_r = dr.clamp(diam_f * 0.94, diam_f * 1.12);
         } else {
             diam_r = diam_f;
         }
     }
-    let rf = (diam_f * 0.5).clamp(0.24, 0.36);
-    let rr = (diam_r * 0.5).clamp(0.24, 0.38);
+    let rf = (diam_f * 0.5).clamp(0.19, 0.52);
+    let rr = (diam_r * 0.5).clamp(0.19, 0.52);
 
-    // Locate each wheel-arch opening along the lower outer fender by finding the midpoint of the
-    // longest contiguous open span (empty or min_y > 0.36 m) bounded by low bumper/sill geometry.
-    let f_lo = z_min + len * 0.08;
-    let f_hi = z_min + len * 0.38;
-    let r_lo = z_max - len * 0.38;
-    let r_hi = z_max - len * 0.08;
+    // Locate each wheel-arch opening along the lower outer fender within realistic overhang bands
+    // (`0.06..0.30 * len`), avoiding the flat mid-door span (`0.32..0.50 * len`).
+    let f_lo = z_min + len * 0.06;
+    let f_hi = z_min + len * 0.30;
+    let r_lo = z_max - len * 0.30;
+    let r_hi = z_max - len * 0.06;
     let x_thresh = half_w * 0.80;
 
     let find_arch_z = |lo: f32, hi: f32, fallback: f32, wheel_r: f32| -> f32 {
@@ -851,8 +894,13 @@ fn estimate_wheel_placement(
         best_z.clamp(lo + 0.06, hi - 0.06)
     };
 
-    let front_z = find_arch_z(f_lo, f_hi, z_min + len * 0.21, rf);
-    let rear_z = find_arch_z(r_lo, r_hi, z_max - len * 0.20, rr);
+    let mut front_z = find_arch_z(f_lo, f_hi, z_min + len * 0.19, rf);
+    let mut rear_z = find_arch_z(r_lo, r_hi, z_max - len * 0.19, rr);
+    if rear_z - front_z < len * 0.48 {
+        let half_wb = (len * 0.31).clamp(0.75, 1.65);
+        front_z = -half_wb;
+        rear_z = half_wb;
+    }
     let width_front = (rf * 0.70).clamp(0.18, 0.28);
     let width_rear = (rr * 0.76).clamp(0.19, 0.31);
 
@@ -2047,6 +2095,39 @@ mod tests {
         assert_eq!(sub.indices.len(), 6);
         assert_eq!(sub.tex_id, 1);
         assert_eq!(sub.material_id, 1);
+    }
+
+    #[test]
+    fn refine_wheel_placement_from_specdb_fixes_short_overhang_kei_car() {
+        let mut wp = WheelPlacement {
+            front_z: -0.58,
+            rear_z: 0.47,
+            half_track: 0.63,
+            radius_front: 0.31,
+            radius_rear: 0.31,
+            width_front: 0.22,
+            width_rear: 0.24,
+        };
+        let rec = crate::specdb::CarSpecRecord {
+            wheelbase_mm: 2330,
+            front_width_mm: 1394,
+            rear_width_mm: 1399,
+            front_tire_diam_mm: 521,
+            rear_tire_diam_mm: 521,
+            front_tire_width_mm: 135,
+            rear_tire_width_mm: 135,
+            ..Default::default()
+        };
+        let bounds = Aabb {
+            min: [-0.875, -0.05, -1.613],
+            max: [0.875, 1.13, 1.585],
+        };
+        wp.refine_from_specdb(&rec, bounds);
+        assert!((wp.front_z + 1.165).abs() < 1e-4);
+        assert!((wp.rear_z - 1.165).abs() < 1e-4);
+        assert!((wp.radius_front - 0.2605).abs() < 1e-3);
+        assert!((wp.width_front - 0.135).abs() < 1e-3);
+        assert!((wp.half_track - 0.63075).abs() < 2e-3);
     }
 
     #[test]

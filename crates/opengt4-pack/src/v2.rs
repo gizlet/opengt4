@@ -507,6 +507,7 @@ pub fn pack_source_v2(
     // 2. Bake cars (atlas + optional QEM lod1 + normalized OEM wheels).
     let mut packed_cars: Vec<String> = Vec::new();
     let mut mesh_bytes = 0u64;
+    let specdb = opengt4_formats::specdb::SpecDatabase::load(source).ok().flatten();
     let max_paints = opts.max_paints.max(1);
     for (id, vfs_path) in &car_ids {
         step += 1;
@@ -517,9 +518,12 @@ pub fn pack_source_v2(
         if let Some((comp, _, _)) = source.file_size(vfs_path) {
             report.source_bytes += comp;
         }
-        let Ok(base_car) = mdls::parse_car_asset(id, &raw, 0, false) else {
+        let Ok(mut base_car) = mdls::parse_car_asset(id, &raw, 0, false) else {
             continue;
         };
+        if let Some(rec) = specdb.as_ref().and_then(|db| db.car(id)) {
+            base_car.wheels.refine_from_specdb(rec, base_car.bounds);
+        }
         let n_paints = base_car.paint_count.min(max_paints).max(1);
         let mut paints = Vec::with_capacity(n_paints);
         let skip: HashSet<usize> = base_car.skip_body_shapes.iter().copied().collect();

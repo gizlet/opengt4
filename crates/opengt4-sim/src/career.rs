@@ -948,6 +948,19 @@ pub enum CourseCategory {
     City,
     DirtSnow,
     Wet,
+    Special,
+}
+
+/// True for license-only / Coffee Break / drag / straight test-strip venues that should stay out
+/// of default Arcade & Track Day racing lists while remaining playable via License Tests or the
+/// explicit `Special` category.
+pub fn is_special_training_course(code: &str) -> bool {
+    let lc = code.to_ascii_lowercase();
+    let base = lc.strip_prefix("r_").unwrap_or(&lc);
+    base.starts_with("gymkhana")
+        || base.starts_with("testcourse_")
+        || base.ends_with("_slalom")
+        || matches!(base, "lasvegas" | "20r60r" | "kashiwa")
 }
 
 impl CourseCategory {
@@ -957,7 +970,8 @@ impl CourseCategory {
             Self::Real => Self::City,
             Self::City => Self::DirtSnow,
             Self::DirtSnow => Self::Wet,
-            Self::Wet => Self::All,
+            Self::Wet => Self::Special,
+            Self::Special => Self::All,
         }
     }
 
@@ -973,18 +987,23 @@ impl CourseCategory {
             (Self::DirtSnow, true) => "沙雪",
             (Self::Wet, false) => "WET",
             (Self::Wet, true) => "雨战",
+            (Self::Special, false) => "SPECIAL",
+            (Self::Special, true) => "特训",
         }
     }
 
     pub fn matches(self, course_code: &str) -> bool {
         if self == Self::All {
-            return true;
+            return !is_special_training_course(course_code);
         }
         classify_course_category(course_code) == self
     }
 }
 
 pub fn classify_course_category(code: &str) -> CourseCategory {
+    if is_special_training_course(code) {
+        return CourseCategory::Special;
+    }
     let lc = code.to_ascii_lowercase();
     if lc.contains("wet") || lc.contains("rain") {
         return CourseCategory::Wet;
@@ -996,7 +1015,7 @@ pub fn classify_course_category(code: &str) -> CourseCategory {
     }
     for kw in [
         "hongkong", "seoul", "tokyo", "newyork", "seattle", "paris", "opera", "citta", "costa",
-        "capri", "assisi", "route", "special", "monaco", "lasvegas", "r246", "cote", "george",
+        "capri", "assisi", "route", "special", "monaco", "r246", "cote", "george", "akasaka",
     ] {
         if lc.contains(kw) {
             return CourseCategory::City;
@@ -1391,5 +1410,29 @@ mod tests {
         // No disc data: falls back to the tier model.
         t.medal_times_sec = None;
         assert_eq!(license_test_parameters_for(&t, 2_000.0), license_test_parameters(2_000.0, 1, 10));
+    }
+
+    #[test]
+    fn special_training_courses_are_filtered_from_default_racing_lists() {
+        for special in [
+            "gymkhana",
+            "gymkhana_maze",
+            "gymkhana_spiral_r",
+            "testcourse_100m",
+            "testcourse_1000m",
+            "fisco_slalom",
+            "lasvegas",
+            "20r60r",
+            "r_20r60r",
+            "kashiwa",
+        ] {
+            assert!(is_special_training_course(special), "{special} should be special");
+            assert!(!CourseCategory::All.matches(special), "All must hide {special}");
+            assert!(CourseCategory::Special.matches(special), "Special must include {special}");
+        }
+        for racing in ["circuit_a", "city_route", "wet_circuit", "testcourse", "r_circuit_a"] {
+            assert!(!is_special_training_course(racing), "{racing} should be regular");
+            assert!(CourseCategory::All.matches(racing), "All must include {racing}");
+        }
     }
 }

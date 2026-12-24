@@ -375,14 +375,18 @@ impl GtModeController {
     }
 
     fn trackday_courses(&self, courses: &[String]) -> Vec<String> {
-        let cat = match self.tab % 5 {
+        let cat = match self.tab % 6 {
             1 => CourseCategory::Real,
             2 => CourseCategory::City,
             3 => CourseCategory::DirtSnow,
             4 => CourseCategory::Wet,
+            5 => CourseCategory::Special,
             _ => CourseCategory::All,
         };
-        courses.iter().filter(|c| cat.matches(c)).cloned().collect()
+        let mut list: Vec<String> = courses.iter().filter(|c| cat.matches(c)).cloned().collect();
+        // List forward circuits ahead of `r_*` reverse layouts so iconic tracks come first.
+        list.sort_by(|a, b| a.starts_with("r_").cmp(&b.starts_with("r_")).then_with(|| a.cmp(b)));
+        list
     }
 
     pub fn refresh_replays(&mut self, dir: Option<&Path>) {
@@ -988,10 +992,10 @@ impl GtModeController {
             }
             GtSubPage::TrackDay => {
                 if inp.left || inp.tab_prev {
-                    self.tab = (self.tab + 4) % 5;
+                    self.tab = (self.tab + 5) % 6;
                     self.sel = 0;
                 } else if inp.right || inp.tab_next {
-                    self.tab = (self.tab + 1) % 5;
+                    self.tab = (self.tab + 1) % 6;
                     self.sel = 0;
                 }
                 let list = self.trackday_courses(courses);
@@ -1511,11 +1515,11 @@ impl GtModeController {
             }
             GtSubPage::TrackDay => {
                 let cat_tabs = if zh {
-                    vec!["全部".into(), "真实赛道".into(), "街道赛".into(), "沙雪拉力".into(), "雨战".into()]
+                    vec!["全部".into(), "真实赛道".into(), "街道赛".into(), "沙雪拉力".into(), "雨战".into(), "特训".into()]
                 } else {
-                    vec!["ALL".into(), "CIRCUITS".into(), "CITY".into(), "DIRT/SNOW".into(), "WET".into()]
+                    vec!["ALL".into(), "CIRCUITS".into(), "CITY".into(), "DIRT/SNOW".into(), "WET".into(), "SPECIAL".into()]
                 };
-                tabs = Some(GtTabBar { labels: cat_tabs, active: self.tab % 5 });
+                tabs = Some(GtTabBar { labels: cat_tabs, active: self.tab % 6 });
                 let list = self.trackday_courses(courses);
                 if list.is_empty() {
                     let mut it = GtListItem::simple(

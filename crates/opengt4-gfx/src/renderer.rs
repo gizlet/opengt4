@@ -4081,26 +4081,26 @@ fn build_turntable(gpu: &mut GfxDevice) -> GpuMesh {
         }
     }
 
-    // Outer chrome inlay ring, recessed LED channel, steel bevel, and studio infinity floor
-    // (opaque — naturally frames & clips the inverted car reflection inside `r <= 2.86`).
-    add_ring(&mut verts, &mut indices, segs, 0.002, 0.002, 2.86, 2.91, [0.74, 0.78, 0.86, 1.0], [0.56, 0.60, 0.68, 1.0], 0.96);
-    add_ring(&mut verts, &mut indices, segs, 0.002, -0.004, 2.91, 2.98, [0.06, 0.08, 0.12, 1.0], [0.04, 0.06, 0.10, 1.0], 0.22);
-    add_ring(&mut verts, &mut indices, segs, 0.002, -0.020, 3.16, 3.24, [0.28, 0.35, 0.46, 1.0], [0.17, 0.21, 0.28, 1.0], 0.72);
-    add_ring(&mut verts, &mut indices, segs, -0.020, -0.080, 3.24, 3.36, [0.16, 0.19, 0.25, 1.0], [0.06, 0.08, 0.12, 1.0], 0.56);
-    add_ring(&mut verts, &mut indices, segs, -0.080, -0.080, 3.36, 5.20, [0.052, 0.078, 0.128, 1.0], [0.036, 0.052, 0.088, 1.0], 0.12);
-    add_ring(&mut verts, &mut indices, segs, -0.080, -0.080, 5.20, 36.0, [0.036, 0.052, 0.088, 1.0], [0.030, 0.044, 0.076, 1.0], 0.0);
+    // Outer brushed-chrome inlay ring, recessed shadow seam, graphite bevel, and neutral studio
+    // infinity floor (opaque — frames & clips the inverted car reflection inside `r <= 2.86`).
+    add_ring(&mut verts, &mut indices, segs, 0.002, 0.002, 2.86, 2.91, [0.76, 0.77, 0.80, 1.0], [0.54, 0.56, 0.60, 1.0], 0.94);
+    add_ring(&mut verts, &mut indices, segs, 0.002, -0.005, 2.91, 2.99, [0.05, 0.055, 0.065, 1.0], [0.035, 0.04, 0.05, 1.0], 0.20);
+    add_ring(&mut verts, &mut indices, segs, 0.002, -0.020, 3.12, 3.24, [0.24, 0.25, 0.28, 1.0], [0.14, 0.15, 0.17, 1.0], 0.70);
+    add_ring(&mut verts, &mut indices, segs, -0.020, -0.080, 3.24, 3.38, [0.12, 0.13, 0.15, 1.0], [0.05, 0.055, 0.065, 1.0], 0.52);
+    add_ring(&mut verts, &mut indices, segs, -0.080, -0.080, 3.38, 5.40, [0.058, 0.062, 0.072, 1.0], [0.040, 0.044, 0.052, 1.0], 0.10);
+    add_ring(&mut verts, &mut indices, segs, -0.080, -0.080, 5.40, 36.0, [0.040, 0.044, 0.052, 1.0], [0.032, 0.035, 0.042, 1.0], 0.0);
     let lit_count = indices.len() as u32;
 
-    // Separate unlit glowing cobalt-cyan LED accent ring (triggers crisp studio bloom).
+    // Subtle pearl-silver studio rim light (replaces harsh sci-fi cyan ring with GT4 showroom polish).
     let led_offset = indices.len();
-    add_ring(&mut verts, &mut indices, segs, 0.003, 0.005, 2.98, 3.04, [0.12, 0.28, 0.48, 1.0], [0.28, 0.78, 1.0, 1.0], 0.0);
-    add_ring(&mut verts, &mut indices, segs, 0.005, 0.005, 3.04, 3.16, [0.45, 0.88, 1.0, 1.0], [0.22, 0.68, 1.0, 1.0], 0.0);
+    add_ring(&mut verts, &mut indices, segs, 0.002, 0.004, 2.99, 3.04, [0.22, 0.24, 0.28, 1.0], [0.68, 0.72, 0.78, 1.0], 0.0);
+    add_ring(&mut verts, &mut indices, segs, 0.004, 0.004, 3.04, 3.12, [0.80, 0.83, 0.88, 1.0], [0.46, 0.50, 0.56, 1.0], 0.0);
     let led_count = (indices.len() - led_offset) as u32;
 
-    // Translucent smoked-glass inner turntable deck (blended over the inverted car reflection).
+    // Translucent smoked-graphite glass inner turntable deck (blended over inverted reflection).
     let glass_offset = indices.len();
-    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 0.0, 1.55, [0.09, 0.11, 0.16, 0.54], [0.07, 0.09, 0.13, 0.68], 0.72);
-    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 1.55, 2.86, [0.07, 0.09, 0.13, 0.68], [0.05, 0.07, 0.10, 0.94], 0.64);
+    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 0.0, 1.55, [0.08, 0.085, 0.10, 0.50], [0.065, 0.07, 0.085, 0.66], 0.74);
+    add_ring(&mut verts, &mut indices, segs, 0.0, 0.0, 1.55, 2.86, [0.065, 0.07, 0.085, 0.66], [0.045, 0.05, 0.06, 0.92], 0.66);
     let glass_count = (indices.len() - glass_offset) as u32;
 
     let draws = vec![

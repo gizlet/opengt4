@@ -284,6 +284,16 @@ pub struct CarSpecRecord {
     pub height_mm: u16,
     pub wheelbase_mm: u16,
     pub mass_kg: u16,
+    /// Outer tire-sidewall width at front/rear axles from `CHASSIS.dbt` (mm).
+    pub front_width_mm: u16,
+    pub rear_width_mm: u16,
+    /// Stock chassis ride height from `CHASSIS.dbt` (mm).
+    pub ride_height_mm: u16,
+    /// Stock tire outer diameter & section width decoded from `FRONTTIRE`/`REARTIRE` → `TIRESIZE.dbt` (mm).
+    pub front_tire_diam_mm: u16,
+    pub rear_tire_diam_mm: u16,
+    pub front_tire_width_mm: u16,
+    pub rear_tire_width_mm: u16,
     /// `0=FR, 1=FF, 2=AWD, 3=MR, 4=RR`.
     pub drivetrain_code: u8,
     pub gear_ratios_x1000: [u16; 7],
@@ -691,6 +701,49 @@ impl SpecDatabase {
         let dt_tbl = read_gtdb("DRIVETRAIN.dbt");
         let ge_tbl = read_gtdb("GEAR.dbt");
         let gc_tbl = read_gtdb("GENERIC_CAR.dbt");
+        let ft_tbl = read_gtdb("FRONTTIRE.dbt");
+        let rt_tbl = read_gtdb("REARTIRE.dbt");
+        let ts_tbl = read_gtdb("TIRESIZE.dbt");
+        let index_tire_by_car = |entries: Option<Vec<IdIndexEntry>>, prefix: &str| {
+            let mut map: HashMap<String, u32> = HashMap::new();
+            if let Some(es) = entries {
+                for e in es {
+                    if let Some(rest) = e.label.strip_prefix(prefix) {
+                        if let Some((car_lbl, suffix)) = rest.rsplit_once('_') {
+                            if suffix == "a" || !map.contains_key(car_lbl) {
+                                map.insert(car_lbl.to_string(), e.row_id);
+                            }
+                        }
+                    }
+                }
+            }
+            map
+        };
+        let ft_by_car = index_tire_by_car(read_gtid("FRONTTIRE.idi"), "ft_");
+        let rt_by_car = index_tire_by_car(read_gtid("REARTIRE.idi"), "rt_");
+        let decode_tire_mm = |row_id: u32, tbl: Option<&GtdbTable>| -> Option<(u16, u16)> {
+            let r = tbl?.get(row_id)?;
+            if r.len() < 4 {
+                return None;
+            }
+            let ts_id = read_u32(r, 0);
+            let ts = ts_tbl.as_ref()?.get(ts_id)?;
+            if ts.len() < 4 {
+                return None;
+            }
+            let aspect_pct = ts[0] as f32 * 5.0;
+            let rim_raw = ts[2] as f32;
+            let width_mm = ts[3] as f32 * 5.0;
+            if width_mm < 20.0 || rim_raw < 5.0 {
+                return None;
+            }
+            let rim_in = if rim_raw >= 80.0 { rim_raw * 0.1 } else { rim_raw };
+            let diam_mm = (rim_in * 25.4 + 2.0 * width_mm * (aspect_pct * 0.01)).round();
+            if !(300.0..=1500.0).contains(&diam_mm) {
+                return None;
+            }
+            Some((diam_mm as u16, width_mm.round() as u16))
+        };
 
         // Load localized career UI text (`projects/gtmode/*/rtext.rt2`) if present.
         let mut tuners: HashMap<String, String> = HashMap::new();
@@ -796,6 +849,13 @@ impl SpecDatabase {
                 height_mm: 0,
                 wheelbase_mm: 0,
                 mass_kg: 0,
+                front_width_mm: 0,
+                rear_width_mm: 0,
+                ride_height_mm: 0,
+                front_tire_diam_mm: 0,
+                rear_tire_diam_mm: 0,
+                front_tire_width_mm: 0,
+                rear_tire_width_mm: 0,
                 drivetrain_code: 0,
                 gear_ratios_x1000: [0; 7],
                 gear_count: 0,
@@ -860,6 +920,23 @@ impl SpecDatabase {
                         rec.wheelbase_mm = read_u16(r, 4);
                         rec.mass_kg = read_u16(r, 6);
                     }
+                    if r.len() >= 32 {
+                        rec.front_width_mm = read_u16(r, 18);
+                        rec.rear_width_mm = read_u16(r, 20);
+                        rec.ride_height_mm = read_u16(r, 30);
+                    }
+                }
+            }
+            if let Some(&frid) = ft_by_car.get(&gc.label) {
+                if let Some((d, w)) = decode_tire_mm(frid, ft_tbl.as_ref()) {
+                    rec.front_tire_diam_mm = d;
+                    rec.front_tire_width_mm = w;
+                }
+            }
+            if let Some(&rrid) = rt_by_car.get(&gc.label) {
+                if let Some((d, w)) = decode_tire_mm(rrid, rt_tbl.as_ref()) {
+                    rec.rear_tire_diam_mm = d;
+                    rec.rear_tire_width_mm = w;
                 }
             }
 

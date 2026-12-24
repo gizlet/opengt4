@@ -104,7 +104,8 @@ pub struct ShowroomUiState<'a> {
 }
 
 pub const SHOWROOM_ROWS: usize = 9;
-pub const PAUSE_ITEM_COUNT: usize = 14;
+pub const PAUSE_ITEM_COUNT: usize = 6;
+pub const PAUSE_OPT_ITEM_COUNT: usize = 11;
 
 #[inline]
 fn tr<'a>(zh: bool, en: &'a str, cn: &'a str) -> &'a str {
@@ -197,10 +198,17 @@ pub fn draw_showroom_ui_with_art(
         hud.rect(28.0 * s, 20.0 * s, 5.0 * s, 28.0 * s, [0.88, 0.68, 0.18, 1.0]);
         hud.text_shadow("OPENGT4", 44.0 * s, 18.0 * s, 3.4 * s, [0.96, 0.97, 0.98, 1.0]);
     }
+    let show_serial = !st.disc_serial.is_empty() && st.disc_serial != "LOCAL-PACK";
     let badge = if zh {
-        format!("{}  |  {} 车  |  {} 赛道", st.disc_serial, st.car_count, st.course_count)
+        if show_serial {
+            format!("{}  ·  {} 台车  ·  {} 条赛道", st.disc_serial, st.car_count, st.course_count)
+        } else {
+            format!("{} 台车  ·  {} 条赛道", st.car_count, st.course_count)
+        }
+    } else if show_serial {
+        format!("{}  ·  {} CARS  ·  {} COURSES", st.disc_serial, st.car_count, st.course_count)
     } else {
-        format!("{}  |  {} CARS  |  {} COURSES", st.disc_serial, st.car_count, st.course_count)
+        format!("{} CARS  ·  {} COURSES", st.car_count, st.course_count)
     };
     hud.text_right(&badge, fw - 24.0 * s, 22.0 * s, 1.50 * s, [0.82, 0.84, 0.88, 0.92]);
 
@@ -424,17 +432,19 @@ pub fn draw_showroom_ui_with_art(
         hud.text_right(&fit, sx + sw - 14.0 * s, ry, 1.45 * s, [0.95, 0.97, 1.0, 1.0]);
     }
 
-    // Compact 2D course contour preview directly beneath the spec card on desktop/wide view.
+    // Compact 2D course contour preview directly beneath the spec card (all screen sizes).
     if let Some(pts) = st.course_contour {
-        if pts.len() >= 4 && !narrow {
+        if pts.len() >= 4 {
+            let cw = if narrow { 112.0 * s } else { 132.0 * s };
+            let ch = if narrow { 66.0 * s } else { 80.0 * s };
             crate::gtmode_ui::draw_course_contour(
                 hud,
-                sx + sw - 128.0 * s,
+                sx + sw - cw,
                 sy + sh + 10.0 * s,
-                128.0 * s,
-                78.0 * s,
+                cw,
+                ch,
                 pts,
-                [0.36, 0.84, 1.0, 0.92],
+                [0.92, 0.94, 0.98, 0.92],
             );
         }
     }
@@ -490,6 +500,9 @@ pub struct HudExtras<'a> {
     pub sun_screen: Option<[f32; 3]>,
     pub hide_hud: bool,
     pub race_hud: Option<&'a RaceHudArt>,
+    pub pause_options: bool,
+    pub pause_opt_sel: usize,
+    pub show_fps: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1262,70 +1275,193 @@ pub fn draw_race_hud_ex(
         draw_pit_menu_overlay(hud, fw, fh, s, race, zh);
     }
 
-    // Pause menu overlay.
+    // Authentic GT4 frosted charcoal-silver Pause Overlay (compact 6-row primary view +
+    // clean two-column Options sub-panel, high-contrast pearl-white active pill with dark ink).
     if race.phase == RacePhase::Paused {
-        let on = tr(zh, "ON", "开");
-        let off = tr(zh, "OFF", "关");
-        let scale_pct = (render_scale.clamp(0.5, 1.0) * 100.0).round() as u32;
-        let items: [(String, bool); PAUSE_ITEM_COUNT] = [
-            (tr(zh, "RESUME", "继续比赛").to_string(), false),
-            (tr(zh, "RESTART RACE", "重新开始").to_string(), false),
-            (tr(zh, "INSTANT REPLAY", "即时回放").to_string(), false),
-            (
-                format!(
-                    "{}: {}",
-                    tr(zh, "GEARBOX", "变速箱"),
-                    if st.auto_transmission { tr(zh, "AUTO (AT)", "自动") } else { tr(zh, "MANUAL (MT)", "手动") }
-                ),
-                true,
-            ),
-            (format!("{}: {}", tr(zh, "TCS", "牵引力 TCS"), if st.tcs_enabled { on } else { off }), true),
-            (format!("{}: {}", tr(zh, "ABS", "防抱死 ABS"), if st.abs_enabled { on } else { off }), true),
-            (format!("{}: {}%", tr(zh, "RENDER SCALE", "渲染精度"), scale_pct), true),
-            (
-                format!(
-                    "{}: {}",
-                    tr(zh, "QUALITY", "画质预设"),
-                    if extras.quality_label.is_empty() { "AUTO" } else { extras.quality_label }
-                ),
-                true,
-            ),
-            (
-                format!("{}: {}", tr(zh, "MIRROR", "后视镜"), if extras.mirror_on { on } else { off }),
-                true,
-            ),
-            (format!("{}: {}", tr(zh, "LANGUAGE", "界面语言"), if zh { "中文" } else { "EN" }), true),
-            (format!("{}: {}", tr(zh, "AUDIO", "音频"), if muted { tr(zh, "MUTE", "静音") } else { on }), true),
-            (tr(zh, "NEXT BGM TRACK", "下一首配乐").to_string(), false),
-            (tr(zh, "BACK TO SHOWROOM", "返回展厅").to_string(), false),
-            (tr(zh, "QUIT", "退出").to_string(), false),
-        ];
-        hud.rect(0.0, 0.0, fw, fh, [0.02, 0.03, 0.06, 0.62]);
-        let mw = 392.0 * s;
-        let row_h = 29.5 * s;
-        let mh = 64.0 * s + PAUSE_ITEM_COUNT as f32 * row_h;
-        let mx = (fw - mw) * 0.5;
-        let my = (fh - mh) * 0.5;
-        hud.rect(mx, my, mw, mh, [0.05, 0.08, 0.14, 0.94]);
-        hud.rect_outline(mx, my, mw, mh, 2.0, [0.22, 0.60, 0.98, 0.9]);
-        hud.text_center(tr(zh, "PAUSED", "已暂停"), fw * 0.5, my + 16.0 * s, 3.0 * s, [1.0, 1.0, 1.0, 1.0]);
-        for (i, (item, toggle)) in items.iter().enumerate() {
-            let ry = my + 54.0 * s + i as f32 * row_h;
-            let sel = i == pause_sel;
-            if sel {
-                hud.rect(mx + 14.0 * s, ry, mw - 28.0 * s, row_h - 5.0 * s, [0.16, 0.52, 0.92, 0.92]);
+        hud.rect(0.0, 0.0, fw, fh, [0.02, 0.02, 0.03, 0.56]);
+        let narrow = fw <= 700.0;
+        if !extras.pause_options {
+            let items: [&str; PAUSE_ITEM_COUNT] = [
+                tr(zh, "RESUME RACE", "继续比赛"),
+                tr(zh, "RESTART", "重新开始"),
+                tr(zh, "INSTANT REPLAY", "即时回放"),
+                tr(zh, "OPTIONS", "驾驶与画面设置"),
+                tr(zh, "EXIT TO MENU", "返回展厅"),
+                tr(zh, "QUIT GAME", "退出游戏"),
+            ];
+            let mw = if narrow { 368.0 * s } else { 408.0 * s };
+            let hdr_h = 54.0 * s;
+            let row_h = 40.0 * s;
+            let foot_h = 34.0 * s;
+            let mh = hdr_h + 16.0 * s + PAUSE_ITEM_COUNT as f32 * row_h + foot_h;
+            let mx = (fw - mw) * 0.5;
+            let my = (fh - mh) * 0.5;
+
+            // Subtle drop shadow + smoked charcoal-glass card + brushed-silver hairline frame.
+            hud.rect(mx + 4.0 * s, my + 6.0 * s, mw, mh, [0.0, 0.0, 0.0, 0.48]);
+            hud.rect(mx, my, mw, mh, [0.09, 0.10, 0.12, 0.92]);
+            hud.rect(mx, my, mw, hdr_h, [0.14, 0.14, 0.16, 0.98]);
+            // Signature GT blue/red accent bar on header left edge.
+            hud.rect(mx, my, 5.0 * s, hdr_h * 0.5, [0.14, 0.36, 0.80, 1.0]);
+            hud.rect(mx, my + hdr_h * 0.5, 5.0 * s, hdr_h * 0.5, [0.84, 0.18, 0.16, 1.0]);
+            hud.rect(mx, my + hdr_h, mw, 1.2, [0.76, 0.78, 0.82, 0.45]);
+            hud.rect_outline(mx, my, mw, mh, 1.2, [0.78, 0.80, 0.84, 0.58]);
+
+            hud.text_shadow(
+                tr(zh, "PAUSED", "比赛暂停"),
+                mx + 20.0 * s,
+                my + 15.0 * s,
+                2.35 * s,
+                [0.96, 0.97, 0.99, 1.0],
+            );
+            let cname_fit = hud.truncate_text(&race.course_name, 1.35 * s, mw * 0.48);
+            hud.text_right(
+                &cname_fit,
+                mx + mw - 18.0 * s,
+                my + 20.0 * s,
+                1.35 * s,
+                [0.74, 0.76, 0.80, 0.92],
+            );
+
+            for (i, label) in items.iter().enumerate() {
+                let ry = my + hdr_h + 10.0 * s + i as f32 * row_h;
+                let sel = i == pause_sel.min(PAUSE_ITEM_COUNT - 1);
+                let pill_x = mx + 16.0 * s;
+                let pill_w = mw - 32.0 * s;
+                let pill_h = row_h - 7.0 * s;
+                if sel {
+                    hud.rect(pill_x, ry, pill_w, pill_h, [0.93, 0.94, 0.96, 0.97]);
+                    hud.rect(pill_x, ry, 5.0 * s, pill_h, [0.86, 0.64, 0.16, 1.0]);
+                    hud.text_plain_ttf(
+                        label,
+                        pill_x + 18.0 * s,
+                        ry + 9.0 * s,
+                        1.85 * s,
+                        [0.08, 0.09, 0.11, 1.0],
+                    );
+                    if i == 3 {
+                        hud.text_right_plain_ttf(
+                            ">",
+                            pill_x + pill_w - 14.0 * s,
+                            ry + 9.0 * s,
+                            1.85 * s,
+                            [0.42, 0.44, 0.48, 1.0],
+                        );
+                    }
+                } else {
+                    hud.rect(pill_x, ry, pill_w, pill_h, [0.14, 0.15, 0.18, 0.52]);
+                    hud.text_shadow(
+                        label,
+                        pill_x + 18.0 * s,
+                        ry + 9.0 * s,
+                        1.78 * s,
+                        [0.86, 0.88, 0.92, 0.94],
+                    );
+                    if i == 3 {
+                        hud.text_right(
+                            ">",
+                            pill_x + pill_w - 14.0 * s,
+                            ry + 9.0 * s,
+                            1.78 * s,
+                            [0.62, 0.64, 0.68, 0.85],
+                        );
+                    }
+                }
             }
-            let disp = if sel && *toggle {
-                format!("< {item} >")
-            } else {
-                item.clone()
-            };
+
+            let fy = my + mh - foot_h;
+            hud.rect(mx, fy, mw, foot_h, [0.05, 0.055, 0.065, 0.96]);
+            hud.rect(mx, fy, mw, 1.0, [0.40, 0.42, 0.46, 0.45]);
             hud.text_center(
-                &disp,
+                tr(zh, "D-PAD: SELECT   A: CONFIRM   B/START: RESUME", "方向: 选择   A: 确认   B/START: 继续"),
                 fw * 0.5,
-                ry + 9.0 * s,
-                1.65 * s,
-                if sel { [1.0, 1.0, 1.0, 1.0] } else { [0.80, 0.86, 0.94, 0.92] },
+                fy + 10.0 * s,
+                1.22 * s,
+                [0.72, 0.75, 0.80, 0.90],
+            );
+        } else {
+            let on = tr(zh, "ON", "开");
+            let off = tr(zh, "OFF", "关");
+            let scale_pct = (render_scale.clamp(0.5, 1.0) * 100.0).round() as u32;
+            let opt_rows: [(&str, String, bool); PAUSE_OPT_ITEM_COUNT] = [
+                (
+                    tr(zh, "GEARBOX", "变速箱"),
+                    if st.auto_transmission { tr(zh, "AUTO (AT)", "自动 (AT)") } else { tr(zh, "MANUAL (MT)", "手动 (MT)") }.to_string(),
+                    true,
+                ),
+                (tr(zh, "TCS", "牵引力 TCS"), if st.tcs_enabled { on } else { off }.to_string(), true),
+                (tr(zh, "ABS", "防抱死 ABS"), if st.abs_enabled { on } else { off }.to_string(), true),
+                (tr(zh, "RENDER SCALE", "渲染精度"), format!("{scale_pct}%"), true),
+                (
+                    tr(zh, "QUALITY", "画质预设"),
+                    if extras.quality_label.is_empty() { "AUTO" } else { extras.quality_label }.to_string(),
+                    true,
+                ),
+                (tr(zh, "MIRROR", "后视镜"), if extras.mirror_on { on } else { off }.to_string(), true),
+                (tr(zh, "PERF HUD", "性能监测条"), if extras.show_fps { on } else { off }.to_string(), true),
+                (tr(zh, "LANGUAGE", "界面语言"), if zh { "中文" } else { "ENGLISH" }.to_string(), true),
+                (tr(zh, "AUDIO", "声音"), if muted { tr(zh, "MUTED", "静音") } else { on }.to_string(), true),
+                (tr(zh, "NEXT BGM", "切换配乐"), bgm_label.unwrap_or("--").to_string(), false),
+                (tr(zh, "BACK", "返回暂停菜单"), String::new(), false),
+            ];
+            let mw = if narrow { 460.0 * s } else { 520.0 * s };
+            let hdr_h = 50.0 * s;
+            let row_h = 33.0 * s;
+            let foot_h = 32.0 * s;
+            let mh = hdr_h + 14.0 * s + PAUSE_OPT_ITEM_COUNT as f32 * row_h + foot_h;
+            let mx = (fw - mw) * 0.5;
+            let my = (fh - mh) * 0.5;
+
+            hud.rect(mx + 4.0 * s, my + 6.0 * s, mw, mh, [0.0, 0.0, 0.0, 0.48]);
+            hud.rect(mx, my, mw, mh, [0.09, 0.10, 0.12, 0.94]);
+            hud.rect(mx, my, mw, hdr_h, [0.14, 0.14, 0.16, 0.98]);
+            hud.rect(mx, my, 5.0 * s, hdr_h, [0.86, 0.64, 0.16, 1.0]);
+            hud.rect(mx, my + hdr_h, mw, 1.2, [0.76, 0.78, 0.82, 0.45]);
+            hud.rect_outline(mx, my, mw, mh, 1.2, [0.78, 0.80, 0.84, 0.58]);
+            hud.text_shadow(
+                tr(zh, "RACE OPTIONS", "驾驶与画面设置"),
+                mx + 20.0 * s,
+                my + 14.0 * s,
+                2.15 * s,
+                [0.96, 0.97, 0.99, 1.0],
+            );
+
+            for (i, (label, val, toggle)) in opt_rows.iter().enumerate() {
+                let ry = my + hdr_h + 8.0 * s + i as f32 * row_h;
+                let sel = i == extras.pause_opt_sel.min(PAUSE_OPT_ITEM_COUNT - 1);
+                let pill_x = mx + 14.0 * s;
+                let pill_w = mw - 28.0 * s;
+                let pill_h = row_h - 5.0 * s;
+                if sel {
+                    hud.rect(pill_x, ry, pill_w, pill_h, [0.93, 0.94, 0.96, 0.97]);
+                    hud.rect(pill_x, ry, 4.5 * s, pill_h, [0.86, 0.64, 0.16, 1.0]);
+                    hud.text_plain_ttf(label, pill_x + 16.0 * s, ry + 7.0 * s, 1.55 * s, [0.08, 0.09, 0.11, 1.0]);
+                    if !val.is_empty() {
+                        let vtxt = if *toggle { format!("< {val} >") } else { val.clone() };
+                        let fit = hud.truncate_text(&vtxt, 1.55 * s, pill_w * 0.48);
+                        hud.text_right_plain_ttf(&fit, pill_x + pill_w - 14.0 * s, ry + 7.0 * s, 1.55 * s, [0.58, 0.36, 0.04, 1.0]);
+                    }
+                } else {
+                    if i % 2 == 0 {
+                        hud.rect(pill_x, ry, pill_w, pill_h, [0.13, 0.14, 0.17, 0.40]);
+                    }
+                    hud.text_shadow(label, pill_x + 16.0 * s, ry + 7.0 * s, 1.52 * s, [0.82, 0.85, 0.90, 0.94]);
+                    if !val.is_empty() {
+                        let fit = hud.truncate_text(val, 1.52 * s, pill_w * 0.48);
+                        hud.text_right(&fit, pill_x + pill_w - 14.0 * s, ry + 7.0 * s, 1.52 * s, [0.94, 0.80, 0.38, 0.95]);
+                    }
+                }
+            }
+
+            let fy = my + mh - foot_h;
+            hud.rect(mx, fy, mw, foot_h, [0.05, 0.055, 0.065, 0.96]);
+            hud.rect(mx, fy, mw, 1.0, [0.40, 0.42, 0.46, 0.45]);
+            hud.text_center(
+                tr(zh, "LEFT/RIGHT: ADJUST   A: TOGGLE   B: BACK", "左右: 调整   A: 切换   B: 返回"),
+                fw * 0.5,
+                fy + 9.0 * s,
+                1.20 * s,
+                [0.72, 0.75, 0.80, 0.90],
             );
         }
     }
@@ -2323,14 +2459,24 @@ pub fn draw_title_screen(hud: &mut Hud2D, w: i32, h: i32, art: &UiArt, st: &Titl
     let cred_y = fh - cred_h;
     hud.rect(0.0, cred_y, fw, cred_h, [0.0, 0.0, 0.0, 1.0]);
     hud.rect(0.0, cred_y, fw, 1.0 * ui_s, [0.26, 0.27, 0.30, 1.0]);
+    let show_serial = !st.disc_serial.is_empty() && st.disc_serial != "LOCAL-PACK";
+    let info = if zh {
+        if show_serial {
+            format!("{}  ·  {} 台车  ·  {} 条赛道", st.disc_serial, st.car_count, st.course_count)
+        } else {
+            format!("{} 台车  ·  {} 条赛道", st.car_count, st.course_count)
+        }
+    } else if show_serial {
+        format!("{}  ·  {} CARS  ·  {} COURSES", st.disc_serial, st.car_count, st.course_count)
+    } else {
+        format!("{} CARS  ·  {} COURSES", st.car_count, st.course_count)
+    };
     if let Some(mini) = art.title_mini_logo {
         let mh = 22.0 * ui_s;
         let mw = mh * (mini.w as f32 / mini.h.max(1) as f32);
         hud.sprite(mini.tex, 16.0 * ui_s, cred_y + 10.0 * ui_s, mw, mh, 0.0, 0.0, 1.0, 1.0, [0.92, 0.93, 0.95, 0.90]);
-        let info = format!("{}  |  {} CARS  |  {} COURSES", st.disc_serial, st.car_count, st.course_count);
         hud.text_plain_ttf(&info, 24.0 * ui_s + mw, cred_y + 15.0 * ui_s, 0.95 * ui_s, [0.68, 0.70, 0.74, 0.92]);
     } else {
-        let info = format!("{}  |  {} CARS  |  {} COURSES", st.disc_serial, st.car_count, st.course_count);
         hud.text_plain_ttf(&info, 18.0 * ui_s, cred_y + 15.0 * ui_s, 0.95 * ui_s, [0.68, 0.70, 0.74, 0.92]);
     }
     hud.text_right_plain_ttf(
